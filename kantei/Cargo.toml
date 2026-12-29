@@ -1,21 +1,20 @@
 [package]
 name = "kantei"
-version = "0.13.0"
-edition = "2024"
-
-[profile.dev]
-debug = 1
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
-anyhow = "1"
-clap = { version = "4", features = ["derive"] }
-ignore = "0.4"
-kagami = { git = "https://github.com/mekugi-harness/kagami", tag = "v0.14.1", default-features = false }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+anyhow.workspace = true
+clap.workspace = true
+ignore.workspace = true
+kagami = { path = "../kagami", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
 time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["full"] }
-toml = "0.9"
+toml.workspace = true
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 libc = "0.2"

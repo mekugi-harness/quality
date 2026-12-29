@@ -1,6 +1,7 @@
 /target
 /dist
 /.worktrees
-/.kagami
 node_modules/
 **/__pycache__/
+**/.kagami/
+/kantei/investigation/
