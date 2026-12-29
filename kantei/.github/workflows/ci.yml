@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check runtime & Rust
+        run: |
+          if [ -f package.json ]; then
+            bun install --frozen-lockfile
+            bun run check
+            bun test
+          fi
+          if [ -f Cargo.toml ]; then
+            cargo fmt --all --check
+            cargo clippy --all-targets -- -D warnings
+            cargo test
+          fi

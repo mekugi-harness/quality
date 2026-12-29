@@ -1,0 +1,41 @@
+diff --git a/lib/css/declaration/property-manager/utilities/CSSValueFormatter.js b/lib/css/declaration/property-manager/utilities/CSSValueFormatter.js
+--- a/lib/css/declaration/property-manager/utilities/CSSValueFormatter.js
++++ b/lib/css/declaration/property-manager/utilities/CSSValueFormatter.js
+@@ -1,6 +1,6 @@
+ import CSSStringUtility from './CSSStringUtility.js';
+ const COLOR_REGEXP = /^#([0-9a-fA-F]{3,4}){1,2}$|^(rgba?|hsla?)\((.*)\)$/;
+-const LENGTH_REGEXP = /^(0|[-+]?[0-9]*\.?[0-9]+)(in|cm|em|mm|pt|pc|px|ex|rem|vh|vw|ch|vw|vh|vmin|vmax|Q)$/;
++const LENGTH_REGEXP = /^(0|[-+]?[0-9]*\.?[0-9]+)(in|cm|em|mm|pt|pc|px|ex|rem|ch|[dsl]?v(?:w|h|min|max|i|b)|Q)$/;
+ const PERCENTAGE_REGEXP = /^[-+]?[0-9]*\.?[0-9]+%$/;
+ const DEGREE_REGEXP = /^[0-9]+deg$/;
+ const URL_REGEXP = /^url\(\s*([^)]*)\s*\)$/;
+diff --git a/lib/match-media/MediaQueryList.js b/lib/match-media/MediaQueryList.js
+--- a/lib/match-media/MediaQueryList.js
++++ b/lib/match-media/MediaQueryList.js
+@@ -87,7 +87,7 @@
+     addEventListener(type, listener) {
+         super.addEventListener(type, listener);
+         if (type === 'change') {
+-            let matchesState = false;
++            let matchesState = this.matches;
+             const resizeListener = () => {
+                 const matches = this.matches;
+                 if (matches !== matchesState) {
+diff --git a/lib/nodes/html-html-element/HTMLHtmlElement.js b/lib/nodes/html-html-element/HTMLHtmlElement.js
+--- a/lib/nodes/html-html-element/HTMLHtmlElement.js
++++ b/lib/nodes/html-html-element/HTMLHtmlElement.js
+@@ -5,5 +5,13 @@
+  * @see https://developer.mozilla.org/en-US/docs/Web/API/HTMLHtmlElement
+  */
+ export default class HTMLHtmlElement extends HTMLElement {
++    get clientWidth() {
++        const view = this.ownerDocument.defaultView;
++        return view?.document.documentElement === this ? view.innerWidth : super.clientWidth;
++    }
++    get clientHeight() {
++        const view = this.ownerDocument.defaultView;
++        return view?.document.documentElement === this ? view.innerHeight : super.clientHeight;
++    }
+ }
+ //# sourceMappingURL=HTMLHtmlElement.js.map
+\ No newline at end of file

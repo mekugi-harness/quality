@@ -1,0 +1,165 @@
+# ADR-0002: Executable Proof (Repro Test) Sandboxing & Polyglot Test Discovery
+
+> **Status:** Proposed
+> **Date:** 2026-11-27
+> **Context:** [SPEC-0001](SPEC-0001-product-and-architecture.md), [CLI contract](CONTRACT-cli-and-output.md) and host resource limits.
+
+## 1. Context & Problem
+
+`CONTRACT-cli-and-output.md` enforces two hard guarantees:
+
+1. **No proof, no block:** Blocking findings must be backed by a verified `repro_test` (or a strictly scoped `reachability_trace`).
+2. **Read-only working tree:** `kantei run` must never mutate the user's working tree, git index, or uncommitted files.
+
+Account for these host constraints:
+
+- **Host resources and storage:** A RAM-backed `/tmp` may not have room
+  for Rust targets or other large build outputs. Use disk-backed storage.
+- **Isolation:** Check the host for Docker and available sandbox features.
+- **Toolchains:** Resolve project-local runners (such as Vitest and
+  pytest) from the checkout instead of assuming global installations.
+- **Two distinct threat models:** Local pre-PR checks run on the developer's own trusted repo where sub-30s warm-cache iteration is essential, whereas CI / external-fork PR reviews execute untrusted `build.rs`, `go generate`, `postinstall`, or `conftest.py` code that must never touch host files or the network.
+
+This ADR defines a two-tier sandbox architecture, deterministic polyglot targeted test discovery, and the differential proof verification contract.
+
+## 2. Decision: Two-Tier Isolation Architecture
+
+`kantei` supports two explicit execution tiers selected via `--sandbox <auto|worktree|container>` (with `auto` resolving to `worktree` for local interactive runs on owned repos and `container` whenever `CI=true` or `--untrusted` is set).
+
+### 2.1 Tier 1 — Fast Isolated Git Worktree (Trusted Local Repos)
+
+- **Location (never tmpfs/RAM):** Detached worktrees use locked reusable slots on disk-backed storage:
+  `<repo>/.worktrees/kantei-<kind>-slot-<n>` when `.worktrees/` is already gitignored, or `$XDG_CACHE_HOME/kantei/worktrees/<repo-hash>/kantei-<kind>-slot-<n>` otherwise (falling back to ephemeral `<repo>/.worktrees/kantei-<kind>-tmp-<pid>-<nanos>` only when all slots are busy or no cache directory is available).
+  Repro, static-gate and UI slots reuse locked paths for external caches.
+  Each checkout and its Git registration last only for the lease.
+- **Disk-headroom preflight:** Check free space on the target filesystem
+  before creating a worktree. Below a configurable floor (default 2 GiB),
+  return `incomplete` (exit 3) rather than filling the disk.
+- **Warm cache reuse:** Reuse local dependency/build caches without polluting the user's primary checkout:
+  - Rust: local locked slots use an external Cargo target directory per
+    slot under `$XDG_CACHE_HOME/kantei/repro-targets/`. Ephemeral checkouts
+    and containers do not allocate persistent slot caches.
+  - Go: host `GOCACHE` and `GOMODCACHE` (with `-count=1` to bypass test-result caching).
+  - TS/JS: read-only symlink/copy of `node_modules` (or `bun` cache) without running install scripts.
+  - Python: existing project `.venv` or `UV_CACHE_DIR` with `--offline --no-sync`.
+- **Host-level containment:** Execute the test command inside a dedicated process group (`setsid`), wrapped with `timeout --kill-after=5s <budget>`. When `bwrap` is present and compatible with the target toolchain, optionally run with `--unshare-net` to prevent accidental external network calls during repro execution.
+
+### 2.2 Tier 2 — Hardened Container Sandbox (CI & Untrusted Diffs)
+
+Container invariants:
+
+- **Network isolation:** `--network none` (strictly offline; repro execution performs zero LLM calls and needs no egress proxy).
+- **Capability & privilege stripping:** `--cap-drop ALL` and `--security-opt no-new-privileges`.
+- **Process and resource limits:** `--pids-limit 512`, `--cpus 4` and
+  `--memory 4g` (configurable via CLI).
+- **Filesystem discipline:** `--read-only` container root with disk-backed bind mounts for the prepared worktree checkout and build scratch (never unbounded tmpfs; at most a capped `--tmpfs /tmp:size=256m,noexec,nosuid` for transient sockets/locks).
+- **Trusted host-side checkout:** Materialize `base` and `head` on the
+  host with Git config, hooks and filters disabled before mounting the
+  trees into the container.
+- **Ownership and OOM classification:** Tag containers with
+  `--label kantei.owner=<run-id>`. Omit `--rm` so the harness can inspect
+  `State.OOMKilled` and exit status before running `docker rm --force`
+  and verifying absence.
+- **Direct Docker CLI over `sbx`:** v0.1 invokes `docker` directly rather than `sbx` (Docker Sandboxes) to avoid daemon/template overhead, preserve exact `--network none` / `--cap-drop ALL` / `OOMKilled` introspection, and keep CI portable.
+
+## 3. Polyglot Targeted Test Runner Discovery
+
+Place the repro in a consumer package that exercises the defect. The
+runner walks up from the test file to the nearest matching manifest.
+If the patch does not identify a single test file or Rust test module,
+the search starts at the finding's file instead.
+
+- **Rust:** `Cargo.toml` selects `cargo test` with the package name when
+  available. For recognized targets, add `--lib` or `--test <target>`.
+  A single detected test function supplies the name filter.
+- **Go:** `go.mod` selects `go test -race -count=1` on the package.
+  Detected test names supply an anchored `-run` filter.
+- **JS/TS:** `package.json` selects the local `node_modules/.bin/vitest run`
+  if present, otherwise `bun test`. Pass the test file paths.
+- **Python:** `pyproject.toml` or `pytest.ini` selects `.venv/bin/pytest`
+  if present, otherwise `pytest` on PATH. Use `-q`, test file paths and
+  a `-k` expression for detected test functions.
+
+Use one identifiable test. Without a file or name filter the runner can
+execute the wider suite, which can include unrelated failures.
+
+### Repro Placement & Invariant Rules
+
+1. Repro code is written exclusively inside the isolated worktree as a uniquely named test (`review_harness_repro_<id>`), never modifying tracked production files.
+2. Repros must exercise real public/module entry points and respect caller invariants (never using reflection, `unsafe`, or test-only backdoors to fabricate states unreachable from real callers).
+
+## 4. Strict Proof Verification Contract
+
+### 4.1 Differential Base vs. Head Oracle
+
+A candidate `repro_test` is marked `proof.verified = true` **if and only if**:
+
+1. **`head` execution (mandatory):** The repro compiles/loads cleanly and **fails** with the claimed assertion, panic, data race, or error signature.
+   - Compile errors, import errors, missing fixtures, timeouts and
+     `OOMKilled` count as `unverified_repro`, never as proof of a defect.
+2. **`base` differential execution:**
+   - **Modified behavior (symbol/interface exists on `base`):** The identical repro MUST **pass on `base`**, proving the PR introduced a regression rather than flagging a pre-existing behavior or broken test.
+   - **New code (`inapplicable_new_code`):** If `base..head` diff + `kagami` confirm the target symbol/endpoint did not exist on `base`, the `base` check is recorded as `inapplicable_new_code` and the verified `head` failure suffices.
+3. **Post-fix verification (when paired with a fixer round):** The identical repro MUST **pass** on the patched tree without weakening or editing the repro assertion.
+
+### 4.2 Timeouts & Guaranteed Cleanup
+
+- **Execution budget:** `90s` per differential attempt. Checkout,
+  container startup and tests on both revisions draw from that budget.
+  Override with `--repro-timeout` for cold builds. The initial attempt
+  and one repair share the review deadline. Local metadata operations
+  and cleanup are not subject to a hard wall-clock limit.
+- **Worktree timeout:** `timeout` sends `SIGTERM` to the test process
+  group and escalates to `SIGKILL` after five seconds if needed.
+- **Container timeout:** At the host deadline, Kantei sends `SIGKILL`
+  to the Docker CLI process group without a grace period. After checking
+  for an out-of-memory kill, it attempts `docker rm --force`.
+- **Guaranteed teardown:** `SIGINT`, `SIGTERM`, and normal exit handlers MUST:
+  1. Kill any remaining child process groups.
+  2. Remove all run-owned containers (`docker rm --force`) and verify absence.
+  3. Remove every leased checkout with `git worktree remove --force`
+     before releasing its slot lock. External caches survive cleanup.
+  Leftover ephemeral worktrees or containers from a crashed run are swept on the next startup only if their owner PID is dead and their name matches `kantei-*`.
+
+### 4.3 Fallback Rules: When `reachability_trace` Is Accepted
+
+By default (`--verify-repro never`), require a source trace for every
+channel. Do not execute or promote test patches.
+
+With `--verify-repro auto`, require reproduction for local control flow
+on the host platform. For other targets, this mode permits
+`reachability_trace` only under these conditions:
+
+1. **Eligible defect class:** The finding falls into an inherently non-unit-testable category:
+   - Cross-process / cross-language wire contract (`Rust <-> Go <-> Svelte` where no single test runner spans both sides).
+   - Non-deterministic OS/signal/PTY/seccomp/TOCTOU lifecycle race.
+   - CI workflow, Dockerfile, or supply-chain/configuration defect.
+   - External-boundary security gap requiring infrastructure unavailable offline.
+2. **Grounded hop-by-hop trace:** The trace gives an explicit `entry_point -> call_path -> failing_state` with exact `file:line` citations corroborated by `kagami blast-radius` where every hop exists on `head` and no intermediate guard blocks the path.
+3. **Explicit reason:** The Falsifier supplies a schema-valid
+   `repro_infeasible_reason`.
+
+If `--verify-repro always` is set, findings lacking an executed, verified `repro_test` are never promoted to `blocking_findings` (they are recorded in `rejected_findings` with `unverified_repro`).
+
+## 5. Rejected Alternatives
+
+1. **Worktrees on tmpfs:** A single Rust build can exhaust the memory
+   available to a RAM-backed temporary directory.
+2. **In-place execution via `git stash`:** Rejected because it violates the read-only working-tree contract, breaks concurrent IDE/language-server locks, and risks data loss on crash.
+3. **Running full test suites for repros:** Rejected because full Rust/Go/WebUI suites take minutes per candidate and destroy pre-PR latency; targeted single-test invocation keeps verification in the 5–30s range.
+4. **Requiring `sbx` daemon for v0.1:** Rejected because direct `docker` CLI already provides deterministic `--network none`, `--cap-drop ALL`, `--pids-limit`, and `OOMKilled` inspection with zero extra daemon dependency.
+5. **Accepting a trace instead of an enabled local reproduction:**
+   With executable proof enabled, require a test for host-local control
+   flow because of the 33.3% noise rate in the `mekugi` audit. The default
+   source-only review checks cited paths instead.
+
+## 6. Concrete Invariants
+
+1. **Zero working-tree mutation:** User checkout, git index, and untracked files are never modified; all worktrees live under `<repo>/.worktrees/` on disk, never tmpfs.
+2. **No silent offline network leaks:** Tier 2 containers always run with `--network none --cap-drop ALL --security-opt no-new-privileges --pids-limit 512`.
+3. **Compile/setup errors are never defect proofs:** Only a clean assertion/panic/race failure on `head` (paired with `base` pass or `inapplicable_new_code`) sets `proof.verified = true`.
+4. **No leaked worktrees or containers:** Owned containers and worktrees are forcibly cleaned up and verified absent on normal exit, timeout, or signal.
+5. **Single-test execution only:** Repro commands must always pass a targeted package/file/test filter; full-suite execution is forbidden in the proof gate.
+6. **Strict fallback gate:** With executable proof enabled, local control
+   flow findings require reproduction on the target platform.
+
