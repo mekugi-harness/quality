@@ -28,9 +28,7 @@ pub fn extract_with_control(
     let tree = parse_with_control(&mut parser, src, control)
         .map_err(|err| parse_failure_to_anyhow(err, "Go", rel_path, control))?;
 
-    let is_test_file = rel_path.ends_with("_test.go")
-        || rel_path.starts_with("testsupport/")
-        || rel_path.contains("/testsupport/");
+    let is_test_file = super::is_test_path(rel_path);
     let dir_prefix = rel_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
     let mut pkg = dir_prefix.to_string();
     let mut imports = Vec::new();
@@ -848,7 +846,7 @@ pub fn extract_with_control(
         lang: Language::Go,
         blake3: blake3_hex,
         package_or_module: pkg,
-        is_test_file: rel_path.ends_with("_test.go"),
+        is_test_file,
         is_generated: false,
         imports,
         symbols,

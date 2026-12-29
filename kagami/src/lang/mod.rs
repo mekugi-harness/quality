@@ -19,6 +19,56 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tree_sitter::{Node, ParseOptions, ParseState, Parser, Point, Tree};
 
+/// Conventional test filename, independent of directory and module gates.
+/// A fixture under tests/ may be test-only without being a test suite.
+pub fn is_test_filename(name: &str) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    match ext {
+        "go" => stem.ends_with("_test"),
+        "py" => stem.ends_with("_test") || stem.starts_with("test_"),
+        "rs" => stem.ends_with("_test") || stem.ends_with("_tests") || stem == "tests",
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => {
+            stem.ends_with(".test")
+                || stem.ends_with("_test")
+                || stem.ends_with(".spec")
+                || stem.ends_with("_spec")
+        }
+        "sh" | "bash" => stem
+            .split(['.', '-', '_'])
+            .any(|part| matches!(part, "test" | "tests")),
+        _ => false,
+    }
+}
+
+/// Test conventions for repository-relative paths. A false result doesn't
+/// rule out source-level test gates, notably Rust's `#[cfg(test)]`.
+pub fn is_test_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let file = lower.rsplit('/').next().unwrap_or(&lower);
+    let ext = file.rsplit_once('.').map_or("", |(_, ext)| ext);
+    let script = matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "svelte");
+    // A page called "tests" is still a production route.
+    let mut in_routes = false;
+    for dir in lower.rsplit_once('/').map_or("", |(dir, _)| dir).split('/') {
+        match dir {
+            "routes" if script => in_routes = true,
+            "test" | "tests" if !in_routes => return true,
+            "__tests__" | "testdata" | "__snapshots__" | "snapshots" => return true,
+            "benches" if ext == "rs" => return true,
+            "testsupport" if ext == "go" => return true,
+            _ => {}
+        }
+    }
+    lower.starts_with("test_")
+        || file.ends_with(".snap")
+        || is_test_filename(file)
+        || (script && (file.contains(".test.") || file.contains(".spec.")))
+        || path.ends_with("Test.php")
+        || path.ends_with("Tests.swift")
+}
+
 /// Returned when cooperative cancellation is triggered during parsing or graph construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CancelledError;
@@ -774,6 +824,28 @@ fn collect_json_wire_methods(val: &serde_json::Value, sym_id: &str, out: &mut Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_path_conventions() {
+        assert!(is_test_path("src/foo_test.go"));
+        assert!(is_test_path("tests/integration.rs"));
+        assert!(is_test_path("app/src/lib/a.test.ts"));
+        assert!(!is_test_path("codex-rs/core/src/lib.rs"));
+        assert!(is_test_path("runtime/foo.test.mjs"));
+        assert!(is_test_path("runtime/foo.spec.mjs"));
+        assert!(is_test_path("pkg/bar.test.cjs"));
+        assert!(is_test_path("pkg/bar.spec.cjs"));
+        assert!(is_test_path("server/testdata/fixture.json"));
+        assert!(is_test_path("testdata/input.txt"));
+        assert!(is_test_path("web/src/__snapshots__/app.snap"));
+        assert!(is_test_path("crates/core/snapshots/foo.txt"));
+        assert!(is_test_path("crates/core/foo.snap"));
+        assert!(!is_test_path("crates/core/src/snapshot_manager.rs"));
+        assert!(!is_test_path("src/contests.rs"));
+        assert!(!is_test_path("src/fixtures.rs"));
+        assert!(!is_test_path("src/routes/tests/+page.ts"));
+        assert!(is_test_path("tests/routes/+page.ts"));
+    }
 
     #[test]
     fn node_span_trims_exclusive_column_zero_end_row() {

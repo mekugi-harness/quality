@@ -107,7 +107,7 @@ fn unverified_blockers(log: &DecisionLog) -> usize {
 }
 
 pub fn compare_rounds(
-    repo: &Path,
+    snapshots: &mut git::Snapshots<'_>,
     target: &TargetInfo,
     log: &DecisionLog,
     metrics: &DiffMetrics,
@@ -139,11 +139,11 @@ pub fn compare_rounds(
     let mut replacement_lines = None;
     // A saved net still works if an ephemeral head was garbage-collected.
     if let Some(r) = comparable
-        && git::rev_parse(repo, &r.head_sha)?.as_ref() == Some(&r.head_sha)
+        && git::rev_parse(snapshots.repo, &r.head_sha)?.as_ref() == Some(&r.head_sha)
     {
         let previous: HashSet<_> = r.rewritten_files.iter().collect();
         let mut replaced = 0;
-        for f in git::changed_files(repo, &r.head_sha, &target.head_sha)? {
+        for f in snapshots.changed_files(&r.head_sha, &target.head_sha)? {
             let overlap = f.added.min(f.deleted);
             if f.is_test || overlap == 0 {
                 continue;

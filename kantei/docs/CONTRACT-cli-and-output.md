@@ -257,6 +257,13 @@ commit IDs and run IDs with the actual ones:
   files but no test paths. Kantei checks common test layouts in addition
   to `test_path`. Include the same new tests on both revisions, even if
   using a separate branch.
+- For Rust, Kantei also follows module declarations in the pinned Git
+  trees. For example, `#[cfg(test)] mod fixtures;` makes
+  `src/fixtures.rs` test-only unless a production module loads it too.
+  A single test function does not make its whole file a test. Each
+  changed path must qualify on every side where it exists, including
+  moves and deletions. Planning keeps ambiguous files in production
+  review. An unavailable module tree cannot prove a Rust-only change.
 - Kantei never executes these commands. Invalid evidence exits 2 before
   inference and does not update the log. The log keeps the matched
   test and run IDs and revisions locally, not the commands or output.

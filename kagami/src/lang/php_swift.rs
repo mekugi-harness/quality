@@ -62,11 +62,7 @@ pub(super) fn extract(
         .file_name()
         .and_then(|x| x.to_str())
         .unwrap_or(rel_path);
-    let test = rel_path
-        .split('/')
-        .any(|x| matches!(x, "Tests" | "tests" | "test"))
-        || name.ends_with("Test.php")
-        || name.ends_with("Tests.swift");
+    let test = super::is_test_path(rel_path);
     let package = if lang == Language::Swift {
         swift_module(rel_path)
     } else {

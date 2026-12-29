@@ -199,7 +199,7 @@ impl ReviewPlan {
     pub fn build(opts: DiffOptions) -> Result<Self> {
         let (target, config) = opts.resolve()?;
         let repo = &opts.target.repo;
-        let files = git::changed_files(repo, &target.base_sha, &target.head_sha)?;
+        let files = git::Snapshots::new(repo).changed_files(&target.base_sha, &target.head_sha)?;
         let diffs = git::diff_by_file(repo, &target.base_sha, &target.head_sha)?;
         let coverage = shard::build_shards(repo, &target.head_sha, &files, &diffs, &config.diff);
         let max_truncated_prod_files = config.diff.max_truncated_prod_files;

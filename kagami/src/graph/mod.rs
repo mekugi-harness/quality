@@ -31,6 +31,46 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
+/// Classify one complete snapshot of repository-relative Rust sources
+/// and Cargo manifests, without constructing a code graph or reading disk.
+/// Include unchanged files: a production caller can also load a fixture.
+pub fn rust_test_files<S: AsRef<str> + Sync, B: AsRef<[u8]> + Sync>(
+    sources: &[(S, B)],
+    control: ParseControl<'_>,
+) -> Result<HashSet<String>> {
+    let mut manifests = HashMap::new();
+    for (path, bytes) in sources {
+        let path = path.as_ref();
+        if path == "Cargo.toml" || path.ends_with("/Cargo.toml") {
+            manifests.insert(
+                path.to_owned(),
+                std::str::from_utf8(bytes.as_ref())?.to_owned(),
+            );
+        }
+    }
+    let mut extracts = sources
+        .par_iter()
+        .filter(|(path, _)| path.as_ref().ends_with(".rs"))
+        .map(|(path, bytes)| {
+            if control.is_cancelled() {
+                return Err(CancelledError.into());
+            }
+            lang::rust::extract_modules(
+                path.as_ref(),
+                std::str::from_utf8(bytes.as_ref())?,
+                control,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let roots = discover_cargo_crates_from_manifests(&manifests, &extracts);
+    rust_index::propagate_rust_cfg_test_modules(&mut extracts, &roots);
+    Ok(extracts
+        .into_iter()
+        .filter(|f| f.is_test_file)
+        .map(|f| f.file)
+        .collect())
+}
+
 /// Join a repository-relative directory and a relative path. A parent
 /// component above the repository root invalidates the whole path.
 fn join_rel_path(base_dir: &str, rel: &str) -> Option<String> {

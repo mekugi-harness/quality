@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Parser};
 
 struct RustExtractCtx<'a> {
+    modules_only: bool,
     src: &'a str,
     rel_path: &'a str,
     pkg: &'a str,
@@ -164,28 +165,44 @@ pub fn extract_with_control(
     blake3_hex: String,
     control: ParseControl<'_>,
 ) -> Result<FileExtract> {
+    extract_items(rel_path, src, blake3_hex, control, false)
+}
+
+pub(crate) fn extract_modules(
+    rel_path: &str,
+    src: &str,
+    control: ParseControl<'_>,
+) -> Result<FileExtract> {
+    extract_items(rel_path, src, String::new(), control, true)
+}
+
+fn extract_items(
+    rel_path: &str,
+    src: &str,
+    blake3_hex: String,
+    control: ParseControl<'_>,
+    modules_only: bool,
+) -> Result<FileExtract> {
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_rust::LANGUAGE.into())?;
     let tree = parse_with_control(&mut parser, src, control)
         .map_err(|err| parse_failure_to_anyhow(err, "Rust", rel_path, control))?;
 
-    let is_test_file = rel_path.starts_with("tests/")
-        || rel_path.contains("/tests/")
-        || rel_path.starts_with("benches/")
-        || rel_path.contains("/benches/")
-        || rel_path.ends_with("_test.rs")
-        || rel_path.ends_with("_tests.rs")
-        || rel_path.ends_with("tests.rs")
-        || has_inner_test_attr(tree.root_node(), src);
+    let is_test_file = super::is_test_path(rel_path) || has_inner_test_attr(tree.root_node(), src);
     let pkg = rel_path.split('/').take(2).collect::<Vec<_>>().join("/");
 
     let mut ctx = RustExtractCtx {
+        modules_only,
         src,
         rel_path,
         pkg: &pkg,
         imports: Vec::new(),
         symbols: Vec::new(),
-        includes: extract_rust_includes(tree.root_node(), src),
+        includes: if modules_only {
+            Vec::new()
+        } else {
+            extract_rust_includes(tree.root_node(), src)
+        },
         refs: Vec::new(),
         bridges: Vec::new(),
         ir_funcs: Vec::new(),
@@ -1397,6 +1414,18 @@ fn walk_rust_items(
             continue;
         }
         let attrs = std::mem::take(&mut pending_attrs);
+        // Module propagation needs external declarations and production
+        // entrypoints, not call edges, field types or function body IR.
+        if ctx.modules_only
+            && child.kind() != "mod_item"
+            && !(child.kind() == "function_item"
+                && child
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, ctx.src) == "main"))
+            && !attrs.iter().any(|&a| attr_is_export(node_text(a, ctx.src)))
+        {
+            continue;
+        }
         let has_runnable_test_attr = attrs
             .iter()
             .any(|&a| attr_is_runnable_test(node_text(a, ctx.src)));
@@ -1923,6 +1952,9 @@ fn walk_rust_items(
                         package_or_module: ctx.pkg.to_string(),
                     });
 
+                    if ctx.modules_only {
+                        continue;
+                    }
                     if let Some(ty) = impl_type
                         && !in_trait_impl
                     {

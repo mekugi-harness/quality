@@ -575,12 +575,24 @@ done
 "#,
     )
     .unwrap();
+    // Planning reads Rust module declarations. Only the full graph needs
+    // the TypeScript blob, so observe that read rather than any ls-tree.
+    fs::write(
+        dir.join("graph-oid"),
+        run_git(dir, &["rev-parse", "HEAD:one.test.ts"]),
+    )
+    .unwrap();
     // Charge a known second to the last blocking prep operation.
     fs::write(
         dir.join("git"),
         r#"#!/bin/sh
-if [ "$3 $4" = "ls-tree --full-tree" ]; then
-    sh "$HOME/meet" graph gate || exit 1
+if [ "$3 $4" = "cat-file --batch" ]; then
+    batch="$HOME/batch-$$"
+    cat > "$batch"
+    if grep -Fxq "$(cat "$HOME/graph-oid")" "$batch"; then
+        sh "$HOME/meet" graph gate || exit 1
+    fi
+    exec < "$batch"
 fi
 if [ "$3 $4" = "submodule status" ]; then
     sleep 1
@@ -1051,6 +1063,102 @@ fn rolling_back_the_entire_diff_records_the_resolved_round() {
     assert_eq!(saved["rounds"], 2);
     assert_eq!(saved["last_verdict"], "clean");
     assert_eq!(saved["entries"][0]["had_repro"], true);
+}
+
+#[test]
+fn evidence_accepts_test_only_rust_modules_but_not_production_or_changed_helpers() {
+    let repo = candidate_fixture();
+    let dir = repo.path();
+    let test = "src/fixtures.rs";
+    let main = "#[cfg(test)]\nmod fixtures;\nfn main() {}\nfn total() -> u32 { 20 }\n";
+    write_files(
+        dir,
+        &[
+            ("src/main.rs", main),
+            (test, "mod helper;\n"),
+            ("src/fixtures/helper.rs", "pub fn expected() -> u32 { 1 }\n"),
+        ],
+    );
+    run_git(dir, &["add", "src"]);
+    run_git(dir, &["commit", "--amend", "--no-edit"]);
+    let first = decide(&repo, trace_proof(), &["--decision-log", "log"], 1);
+    let base = first["target"]["base_sha"].as_str().unwrap();
+    let log = fs::read(dir.join("log")).unwrap();
+    let args = [
+        "--base",
+        base,
+        "--decision-log",
+        "log",
+        "--evidence",
+        "proof",
+    ];
+    let proof = |red: &str| {
+        let mut receipt = pair(red, &run_git(dir, &["rev-parse", "HEAD"]));
+        receipt["pairs"][0]["test_path"] = json!(test);
+        fs::write(dir.join("proof"), receipt.to_string()).unwrap();
+    };
+    let reject = |message: &str| {
+        let out = invoke(&repo, &args);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(message),
+            "{out:?}"
+        );
+        assert_eq!(fs::read(dir.join("log")).unwrap(), log);
+    };
+
+    write_files(
+        dir,
+        &[
+            (
+                test,
+                "mod helper;\n#[test] fn total_returns_one() { assert_eq!(helper::expected(), super::total()); }\n",
+            ),
+            ("two.rs", "#![cfg(test)]\nfn hide_production_change() {}\n"),
+        ],
+    );
+    run_git(dir, &["commit", "-am", "also change production"]);
+    let bad = run_git(dir, &["rev-parse", "HEAD"]);
+    run_git(dir, &["commit", "--allow-empty", "-m", "no fix"]);
+    proof(&bad);
+    reject("before changed more than tests");
+
+    run_git(dir, &["reset", "--soft", "HEAD~2"]);
+    run_git(
+        dir,
+        &[
+            "restore",
+            "--source=HEAD",
+            "--staged",
+            "--worktree",
+            "two.rs",
+        ],
+    );
+    run_git(dir, &["commit", "-am", "regression only"]);
+    let red = run_git(dir, &["rev-parse", "HEAD"]);
+    write_files(
+        dir,
+        &[(
+            "src/fixtures/helper.rs",
+            "pub fn expected() -> u32 { 20 }\n",
+        )],
+    );
+    run_git(dir, &["commit", "-am", "weaken the helper"]);
+    proof(&red);
+    reject("keep tests identical");
+
+    run_git(
+        dir,
+        &["restore", "--source", &red, "--", "src/fixtures/helper.rs"],
+    );
+    write_files(dir, &[("src/main.rs", &main.replace("20", "1"))]);
+    run_git(dir, &["commit", "-a", "--amend", "--no-edit"]);
+    proof(&red);
+    let report = review(&repo, &args, 1);
+    assert_eq!(
+        report["diff_metrics"]["verified_finding_ids"],
+        json!(["F-001"])
+    );
 }
 
 #[test]

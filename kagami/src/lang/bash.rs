@@ -82,6 +82,7 @@ pub fn extract_with_control(
     let mut ir_funcs = Vec::new();
     let mut md_imports = Vec::new();
 
+    let is_test_file = super::is_test_path(rel_path);
     let script_id = if let Some(owner) = owner_symbol_id {
         owner.to_string()
     } else {
@@ -103,7 +104,7 @@ pub fn extract_with_control(
                 end_line: src.lines().count().max(1) + line_offset,
             },
             visibility: Visibility::Public,
-            is_test: rel_path.contains("test"),
+            is_test: is_test_file,
             is_entrypoint: true,
             is_dynamic_candidate: false,
             is_generated: false,
@@ -126,6 +127,7 @@ pub fn extract_with_control(
         root,
         src,
         rel_path,
+        is_test_file,
         line_offset,
         &script_id,
         &mut symbols,
@@ -141,7 +143,7 @@ pub fn extract_with_control(
         lang: Language::Bash,
         blake3: blake3_hex,
         package_or_module: rel_path.to_string(),
-        is_test_file: rel_path.contains("test"),
+        is_test_file,
         is_generated: false,
         imports: Vec::new(),
         symbols,
@@ -179,6 +181,7 @@ fn collect_bash_walk(
     node: Node<'_>,
     src: &str,
     rel_path: &str,
+    is_test_file: bool,
     line_offset: usize,
     current_sym: &str,
     symbols: &mut Vec<Symbol>,
@@ -206,7 +209,7 @@ fn collect_bash_walk(
                         file: rel_path.to_string(),
                         span,
                         visibility: Visibility::Public,
-                        is_test: rel_path.contains("test"),
+                        is_test: is_test_file,
                         is_entrypoint: false,
                         is_dynamic_candidate: false,
                         is_generated: false,
@@ -217,6 +220,7 @@ fn collect_bash_walk(
                             body,
                             src,
                             rel_path,
+                            is_test_file,
                             line_offset,
                             &id,
                             symbols,
@@ -235,7 +239,7 @@ fn collect_bash_walk(
                             params: Vec::new(),
                             body: lower_bash_node(body, src),
                             is_doc_fence: false,
-                            is_test: rel_path.contains("test"),
+                            is_test: is_test_file,
                         });
                     }
                     continue;
@@ -300,6 +304,7 @@ fn collect_bash_walk(
             ch,
             src,
             rel_path,
+            is_test_file,
             line_offset,
             current_sym,
             symbols,

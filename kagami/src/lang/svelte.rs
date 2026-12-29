@@ -31,6 +31,7 @@ pub fn extract_with_control(
         .unwrap_or("Component")
         .to_string();
 
+    let is_test_file = super::is_test_path(rel_path);
     let is_route = rel_path.contains("/routes/")
         && (comp_name.starts_with("+page")
             || comp_name.starts_with("+layout")
@@ -54,7 +55,7 @@ pub fn extract_with_control(
             end_line: total_lines,
         },
         visibility: Visibility::Public,
-        is_test: false,
+        is_test: is_test_file,
         is_entrypoint: is_route || is_storybook_story,
         is_dynamic_candidate: false,
         is_generated: false,
@@ -205,7 +206,7 @@ pub fn extract_with_control(
         lang: Language::Svelte,
         blake3: blake3_hex,
         package_or_module: rel_path.to_string(),
-        is_test_file: false,
+        is_test_file,
         is_generated: false,
         imports,
         symbols,

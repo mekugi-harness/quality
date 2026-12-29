@@ -513,7 +513,7 @@ mod tests {
             path: path.to_string(),
             old_path: None,
             status: status.to_string(),
-            is_test: git::is_test_path(path),
+            is_test: ::kagami::lang::is_test_path(path),
             added,
             deleted,
         }

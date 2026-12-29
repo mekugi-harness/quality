@@ -667,14 +667,6 @@ mod tests {
     use crate::types::{DecisionEntry, DecisionLog, DiffMetrics};
 
     #[test]
-    fn test_is_test_path() {
-        assert!(git::is_test_path("src/foo_test.go"));
-        assert!(git::is_test_path("tests/integration.rs"));
-        assert!(git::is_test_path("app/src/lib/a.test.ts"));
-        assert!(!git::is_test_path("codex-rs/core/src/lib.rs"));
-    }
-
-    #[test]
     fn test_circuit_breaker_triggers_after_three_non_repro_rounds() {
         let mut log = DecisionLog::default();
         for round in 1..=3 {

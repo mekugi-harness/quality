@@ -1548,7 +1548,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     );
 
     let repo = opts.diff.target.repo;
-    let files = git::changed_files(&repo, &base_sha, &head_sha)?;
+    let mut snapshots = git::Snapshots::new(&repo);
+    let files = snapshots.changed_files(&base_sha, &head_sha)?;
     let diffs = git::diff_by_file(&repo, &base_sha, &head_sha)?;
     let mut metrics = git::compute_metrics(&files, &diffs);
     let mut dlog = match &opts.decision_log_path {
@@ -1557,8 +1558,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         None => Default::default(),
     };
     if let Some(path) = &opts.evidence_path {
-        metrics.verified_finding_ids = crate::verification::apply(path, &repo, &target, &mut dlog)
-            .map_err(|err| PreflightError(format!("invalid --evidence: {err:#}")))?;
+        metrics.verified_finding_ids =
+            crate::verification::apply(path, &mut snapshots, &target, &mut dlog)
+                .map_err(|err| PreflightError(format!("invalid --evidence: {err:#}")))?;
     }
     let cb_files = decision_log::check_circuit_breaker(&dlog);
     if !cb_files.is_empty() {
@@ -1620,7 +1622,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         return Ok(report);
     }
 
-    metrics.round_change = decision_log::compare_rounds(&repo, &target, &dlog, &metrics)?;
+    metrics.round_change = decision_log::compare_rounds(&mut snapshots, &target, &dlog, &metrics)?;
     let growth_focus = metrics.round_change.as_ref().filter(|c| c.redesign_required).map(|c| {
         format!(
             "\n\nGrowth review: Is the added complexity justified? Check whether the fix addresses the root cause and whether a simpler fix or replacement would preserve the intended behavior. Growth alone is not a finding. Production changes since the prior round:\n{}",

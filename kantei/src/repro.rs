@@ -648,45 +648,19 @@ fn is_runnable_test_file(rel: &str) -> bool {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    if base.is_empty() {
-        return false;
+    // Only standalone suites supported by a runner, never helpers that
+    // happen to live under a test directory or a cfg(test) module.
+    match base.rsplit_once('.').map(|(_, ext)| ext) {
+        Some("go" | "py" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs") => {
+            ::kagami::lang::is_test_filename(base)
+        }
+        Some("rs") => {
+            (lower.starts_with("tests/") || lower.contains("/tests/"))
+                && base != "mod.rs"
+                && base != "common.rs"
+        }
+        _ => false,
     }
-    let js_ts_test = [
-        ".test.ts",
-        ".test.tsx",
-        ".test.js",
-        ".test.jsx",
-        ".test.mjs",
-        ".test.cjs",
-        "_test.ts",
-        "_test.tsx",
-        "_test.js",
-        "_test.jsx",
-        "_test.mjs",
-        "_test.cjs",
-        ".spec.ts",
-        ".spec.tsx",
-        ".spec.js",
-        ".spec.jsx",
-        ".spec.mjs",
-        ".spec.cjs",
-        "_spec.ts",
-        "_spec.tsx",
-        "_spec.js",
-        "_spec.jsx",
-        "_spec.mjs",
-        "_spec.cjs",
-    ]
-    .iter()
-    .any(|suf| base.ends_with(suf));
-    js_ts_test
-        || base.ends_with("_test.py")
-        || (base.starts_with("test_") && base.ends_with(".py"))
-        || base.ends_with("_test.go")
-        || (base.ends_with(".rs")
-            && (lower.starts_with("tests/") || lower.contains("/tests/"))
-            && base != "mod.rs"
-            && base != "common.rs")
 }
 
 fn extract_patch_test_targets(patch: &str) -> PatchTestTargets {

@@ -36,7 +36,13 @@ struct TestRun {
     outcome: String,
 }
 
-fn check_revisions(repo: &Path, previous: &str, red: &str, green: &str) -> Result<()> {
+fn check_revisions(
+    snapshots: &mut git::Snapshots<'_>,
+    previous: &str,
+    red: &str,
+    green: &str,
+) -> Result<()> {
+    let repo = snapshots.repo;
     ensure!(
         git::rev_parse(repo, red)?.as_deref() == Some(red),
         "before.head_sha must name a local commit by its full SHA"
@@ -49,15 +55,13 @@ fn check_revisions(repo: &Path, previous: &str, red: &str, green: &str) -> Resul
             parents.trim() == format!("{red} {previous}"),
             "before must use the reviewed head or its direct test-only child"
         );
-        let paths = git::changed_paths(repo, previous, red)?;
         ensure!(
-            !paths.is_empty() && paths.iter().all(|p| git::is_test_path(p)),
+            snapshots.changes_only(previous, red, true)?,
             "before changed more than tests on the reviewed head"
         );
     }
-    let changes = git::changed_paths(repo, red, green)?;
     ensure!(
-        !changes.is_empty() && !changes.iter().any(|p| git::is_test_path(p)),
+        snapshots.changes_only(red, green, false)?,
         "before and after must change the implementation and keep tests identical"
     );
     Ok(())
@@ -65,10 +69,11 @@ fn check_revisions(repo: &Path, previous: &str, red: &str, green: &str) -> Resul
 
 pub fn apply(
     path: &Path,
-    repo: &Path,
+    snapshots: &mut git::Snapshots<'_>,
     target: &TargetInfo,
     log: &mut DecisionLog,
 ) -> Result<Vec<String>> {
+    let repo = snapshots.repo;
     let raw = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
     let proof: Verification = serde_json::from_slice(&raw)?;
     ensure!(
@@ -130,7 +135,7 @@ pub fn apply(
             "{id}: after must match the review head"
         );
         if checked_revisions.insert(&red.head_sha) {
-            check_revisions(repo, &prior.head_sha, &red.head_sha, &green.head_sha)?;
+            check_revisions(snapshots, &prior.head_sha, &red.head_sha, &green.head_sha)?;
         }
         // Test names do not pin file contents. Check the CI-declared case
         // even in layouts not recognized by the general test classifier.

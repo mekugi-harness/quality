@@ -19,7 +19,8 @@ pub struct Evidence {
 impl Evidence {
     pub fn build(opts: TargetOptions, scip_files: &[PathBuf]) -> Result<Self> {
         let (target, config) = opts.resolve()?;
-        let files = git::changed_files(&opts.repo, &target.base_sha, &target.head_sha)?;
+        let files =
+            git::Snapshots::new(&opts.repo).changed_files(&target.base_sha, &target.head_sha)?;
         let preflight = if files.is_empty() {
             let reason = "no changed files";
             KagamiPreflight::empty(StageDiagnostic::new("kagami", "skipped", reason), reason)

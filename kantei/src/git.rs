@@ -1,6 +1,7 @@
 use crate::types::DiffMetrics;
 use anyhow::{Context, Result, bail};
-use std::collections::HashMap;
+use kagami::lang::is_test_path;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -268,41 +269,6 @@ pub fn default_base_ref(repo: &Path) -> Result<String> {
     Ok("HEAD~1".to_string())
 }
 
-pub fn is_test_path(path: &str) -> bool {
-    let p = path.to_ascii_lowercase();
-    p.contains("/test/")
-        || p.starts_with("test/")
-        || p.contains("/tests/")
-        || p.starts_with("tests/")
-        || p.contains("/__tests__/")
-        || p.starts_with("__tests__/")
-        || p.contains("/testdata/")
-        || p.starts_with("testdata/")
-        || p.contains("/__snapshots__/")
-        || p.starts_with("__snapshots__/")
-        || p.contains("/snapshots/")
-        || p.starts_with("snapshots/")
-        || p.ends_with(".snap")
-        || p.ends_with("_test.go")
-        || p.ends_with("_test.rs")
-        || p.ends_with("_tests.rs")
-        || p.ends_with(".test.ts")
-        || p.ends_with(".test.tsx")
-        || p.ends_with(".test.js")
-        || p.ends_with(".test.jsx")
-        || p.ends_with(".test.mjs")
-        || p.ends_with(".test.cjs")
-        || p.ends_with(".spec.ts")
-        || p.ends_with(".spec.tsx")
-        || p.ends_with(".spec.js")
-        || p.ends_with(".spec.jsx")
-        || p.ends_with(".spec.mjs")
-        || p.ends_with(".spec.cjs")
-        || p.ends_with("_test.py")
-        || (p.ends_with(".py") && p.rsplit('/').next().is_some_and(|s| s.starts_with("test_")))
-        || p.starts_with("test_")
-}
-
 /// Matches a path against a glob pattern supporting `*`, `**`, and `?`.
 /// If the pattern contains no `/` and no `**`, it matches against either the
 /// full normalized path or its file basename.
@@ -427,12 +393,6 @@ fn diff_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
 
 fn diff_stdout(repo: &Path, args: &[&str]) -> Result<String> {
     git_stdout(repo, &diff_args(args))
-}
-
-/// A move across the test boundary must count as changes on both sides.
-pub fn changed_paths(repo: &Path, from: &str, to: &str) -> Result<Vec<String>> {
-    let paths = diff_stdout(repo, &["--no-renames", "--name-only", "-z", from, to, "--"])?;
-    Ok(paths.split_terminator('\0').map(str::to_owned).collect())
 }
 
 pub fn diff_by_file(repo: &Path, base_sha: &str, head_sha: &str) -> Result<PinnedDiff> {
@@ -575,52 +535,112 @@ fn parse_diff_git_header_b_path(line: &str) -> Option<String> {
     None
 }
 
-pub fn changed_files(repo: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<ChangedFile>> {
-    let range = format!("{base_sha}..{head_sha}");
-    let status_out = diff_stdout(repo, &["--name-status", "-z", &range])?;
-    let numstat_out = diff_stdout(repo, &["--numstat", "-z", &range])?;
+/// Reuse the same pinned classification for planning, proof and growth.
+pub struct Snapshots<'a> {
+    pub repo: &'a Path,
+    rust_tests: HashMap<String, Result<HashSet<String>, String>>,
+}
 
-    let mut statuses = HashMap::new();
-    let mut st_tokens = status_out.split('\0').filter(|s| !s.is_empty());
-    while let Some(code) = st_tokens.next() {
-        if code.starts_with('R') {
-            st_tokens.next(); // numstat supplies the old path alongside the counts
-        }
-        if let Some(path) = st_tokens.next() {
-            statuses.insert(path, code);
+impl<'a> Snapshots<'a> {
+    pub fn new(repo: &'a Path) -> Self {
+        Self {
+            repo,
+            rust_tests: HashMap::new(),
         }
     }
 
-    let mut files = Vec::new();
-    let mut ns_tokens = numstat_out.split('\0');
-    while let Some(entry) = ns_tokens.next() {
-        if entry.is_empty() {
-            continue;
+    fn is_test(&mut self, rev: &str, path: &str) -> Result<bool> {
+        if is_test_path(path) {
+            return Ok(true);
         }
-        let parts: Vec<&str> = entry.splitn(3, '\t').collect();
-        if parts.len() < 3 {
-            continue;
+        if !path.ends_with(".rs") {
+            return Ok(false);
         }
-        let added = parts[0].parse::<usize>().unwrap_or(0);
-        let deleted = parts[1].parse::<usize>().unwrap_or(0);
-        let (old_path, path) = if parts[2].is_empty() {
-            let (Some(old), Some(new)) = (ns_tokens.next(), ns_tokens.next()) else {
+        let tests = self
+            .rust_tests
+            .entry(rev.to_owned())
+            .or_insert_with(|| crate::kagami::rust_test_files(self.repo, rev));
+        tests
+            .as_ref()
+            .map(|paths| paths.contains(path))
+            .map_err(|msg| anyhow::anyhow!("{msg}"))
+    }
+
+    /// Require every changed side to be in the requested class. Disabling
+    /// rename detection preserves both sides of cross-boundary moves.
+    pub fn changes_only(&mut self, from: &str, to: &str, tests: bool) -> Result<bool> {
+        let changes = diff_stdout(
+            self.repo,
+            &["--no-renames", "--name-status", "-z", from, to, "--"],
+        )?;
+        let mut fields = changes.split_terminator('\0');
+        while let Some(status) = fields.next() {
+            let path = fields.next().context("missing path in Git name-status")?;
+            if (status != "A" && self.is_test(from, path)? != tests)
+                || (status != "D" && self.is_test(to, path)? != tests)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(!changes.is_empty())
+    }
+
+    pub fn changed_files(&mut self, base_sha: &str, head_sha: &str) -> Result<Vec<ChangedFile>> {
+        let repo = self.repo;
+        let range = format!("{base_sha}..{head_sha}");
+        let status_out = diff_stdout(repo, &["--name-status", "-z", &range])?;
+        let numstat_out = diff_stdout(repo, &["--numstat", "-z", &range])?;
+
+        let mut statuses = HashMap::new();
+        let mut st_tokens = status_out.split('\0').filter(|s| !s.is_empty());
+        while let Some(code) = st_tokens.next() {
+            if code.starts_with('R') {
+                st_tokens.next(); // numstat supplies the old path alongside the counts
+            }
+            if let Some(path) = st_tokens.next() {
+                statuses.insert(path, code);
+            }
+        }
+
+        let mut files = Vec::new();
+        let mut ns_tokens = numstat_out.split('\0');
+        while let Some(entry) = ns_tokens.next() {
+            if entry.is_empty() {
                 continue;
+            }
+            let parts: Vec<&str> = entry.splitn(3, '\t').collect();
+            if parts.len() < 3 {
+                continue;
+            }
+            let added = parts[0].parse::<usize>().unwrap_or(0);
+            let deleted = parts[1].parse::<usize>().unwrap_or(0);
+            let (old_path, path) = if parts[2].is_empty() {
+                let (Some(old), Some(new)) = (ns_tokens.next(), ns_tokens.next()) else {
+                    continue;
+                };
+                (Some(old.to_string()), new)
+            } else {
+                (None, parts[2])
             };
-            (Some(old.to_string()), new)
-        } else {
-            (None, parts[2])
-        };
-        files.push(ChangedFile {
-            is_test: is_test_path(path),
-            path: path.to_string(),
-            old_path,
-            status: statuses.get(path).copied().unwrap_or("M").to_string(),
-            added,
-            deleted,
-        });
+            let status = statuses.get(path).copied().unwrap_or("M");
+            // If a partial clone can't supply the whole module tree, keep the
+            // file in production review. Evidence instead propagates the error.
+            let is_test = (status == "A"
+                || self
+                    .is_test(base_sha, old_path.as_deref().unwrap_or(path))
+                    .unwrap_or(false))
+                && (status == "D" || self.is_test(head_sha, path).unwrap_or(false));
+            files.push(ChangedFile {
+                is_test,
+                path: path.to_string(),
+                old_path,
+                status: status.to_string(),
+                added,
+                deleted,
+            });
+        }
+        Ok(files)
     }
-    Ok(files)
 }
 
 // Tree metadata remains available even when a partial clone lacks the blob.
@@ -840,20 +860,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_is_test_path_extended() {
-        assert!(is_test_path("runtime/foo.test.mjs"));
-        assert!(is_test_path("runtime/foo.spec.mjs"));
-        assert!(is_test_path("pkg/bar.test.cjs"));
-        assert!(is_test_path("pkg/bar.spec.cjs"));
-        assert!(is_test_path("server/testdata/fixture.json"));
-        assert!(is_test_path("testdata/input.txt"));
-        assert!(is_test_path("web/src/__snapshots__/app.snap"));
-        assert!(is_test_path("crates/core/snapshots/foo.txt"));
-        assert!(is_test_path("crates/core/foo.snap"));
-        assert!(!is_test_path("crates/core/src/snapshot_manager.rs"));
-    }
-
-    #[test]
     fn test_is_generated_or_artifact() {
         let extra = vec!["docs/generated/**".to_string(), "*.golden".to_string()];
         assert!(is_generated_or_artifact("Cargo.lock", &[]));
@@ -961,7 +967,9 @@ mod tests {
         let index_before = std::fs::read(&index).unwrap();
         let staged_sha = materialize_ephemeral_commit(&dir, EphemeralHeadMode::Staged).unwrap();
         assert_eq!(std::fs::read(&index).unwrap(), index_before);
-        let staged_files = changed_files(&dir, &head_before, &staged_sha).unwrap();
+        let staged_files = Snapshots::new(&dir)
+            .changed_files(&head_before, &staged_sha)
+            .unwrap();
         assert_eq!(staged_files.len(), 1);
         assert_eq!(staged_files[0].path, "src/lib.rs");
         let staged_content =
@@ -973,7 +981,9 @@ mod tests {
 
         let wt_sha = materialize_ephemeral_commit(&dir, EphemeralHeadMode::WorkingTree).unwrap();
         assert_eq!(std::fs::read(&index).unwrap(), index_before);
-        let wt_files = changed_files(&dir, &head_before, &wt_sha).unwrap();
+        let wt_files = Snapshots::new(&dir)
+            .changed_files(&head_before, &wt_sha)
+            .unwrap();
         let wt_paths: Vec<&str> = wt_files.iter().map(|f| f.path.as_str()).collect();
         assert!(wt_paths.contains(&"src/lib.rs"), "wt_paths={wt_paths:?}");
         assert!(

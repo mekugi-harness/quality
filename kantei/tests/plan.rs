@@ -210,6 +210,60 @@ fn overflow_still_leaves_unassigned_files_when_the_guard_is_bypassed() {
 }
 
 #[test]
+fn rust_fixture_scope_uses_both_pinned_module_trees() {
+    let repo = TempRepo::new("rust-fixtures");
+    let root = repo.path();
+    write_files(
+        root,
+        &[
+            (
+                "src/main.rs",
+                "#[cfg(test)]\nmod fixtures;\n#[cfg(test)] mod removed;\nmod shared;\nfn main() {}\n",
+            ),
+            ("src/fixtures.rs", "mod nested;\n"),
+            ("src/fixtures/nested.rs", "pub fn old() {}\n"),
+            ("src/removed.rs", "fn removed() {}\n"),
+            ("src/shared.rs", "pub fn shared() {}\n"),
+        ],
+    );
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "base"]);
+    run_git(root, &["rm", "src/removed.rs"]);
+    write_files(
+        root,
+        &[
+            (
+                "src/main.rs",
+                "#[cfg(test)] mod fixtures;\n#[cfg(test)] mod shared;\nfn main() {}\n",
+            ),
+            ("src/fixtures.rs", "mod nested;\nfn fixture() {}\n"),
+            ("src/fixtures/nested.rs", "pub fn changed() {}\n"),
+            ("src/shared.rs", "pub fn was_production() {}\n"),
+            ("src/inner.rs", "#![cfg(test)]\nfn helper() {}\n"),
+            ("src/other/fixtures.rs", "fn not_a_test() {}\n"),
+            (
+                "src/mixed.rs",
+                "#[cfg(test)] fn helper() {}\nfn production() {}\n",
+            ),
+        ],
+    );
+    run_git(root, &["add", "."]);
+    // A working copy with a different module tree must not affect the index.
+    write_files(root, &[("src/main.rs", "mod fixtures;\nfn main() {}\n")]);
+    let report = json_plan(root, &["--staged"], 0);
+    assert_eq!(
+        report["test_files"],
+        json!([
+            "src/fixtures.rs",
+            "src/fixtures/nested.rs",
+            "src/inner.rs",
+            "src/removed.rs"
+        ])
+    );
+    assert_eq!(report["prod_files_included"], 4);
+}
+
+#[test]
 fn rename_settings_do_not_change_review_coverage() {
     let repo = TempRepo::new("moves");
     let root = repo.path();

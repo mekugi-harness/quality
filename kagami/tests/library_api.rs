@@ -10,6 +10,88 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 #[test]
+fn script_test_paths_agree_with_symbols_and_ir() {
+    for (path, source, expected) in [
+        ("scripts/contest.sh", "run() { echo done; }", false),
+        ("scripts/check_test.sh", "run() { echo ready; }", true),
+        ("src/parser_test.ts", "export function check() {}", true),
+        ("src/routes/tests/+page.svelte", "<b>Tests</b>", false),
+        (
+            "tests/Card.svelte",
+            "<script>function check() {}</script>",
+            true,
+        ),
+    ] {
+        let graph =
+            CodeGraph::build_from_sources(&[(path, source)], &SourceBuildOptions::default())
+                .unwrap();
+        let file = &graph.extracts[0];
+        assert_eq!(file.is_test_file, expected, "{path}");
+        assert!(!file.symbols.is_empty());
+        assert!(file.symbols.iter().all(|s| s.is_test == expected), "{path}");
+        assert!(
+            file.ir_funcs.iter().all(|f| f.is_test == expected),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn module_scan_and_graph_agree_when_a_fixture_also_has_a_production_parent() {
+    let sources = [
+        (
+            "app/Cargo.toml",
+            "[package]\nname='demo'\n[lib]\npath='engine/start.rs'",
+        ),
+        (
+            "app/engine/start.rs",
+            r#"
+            #[cfg(test)]
+            mod fixtures;
+            #[cfg(test)]
+            #[path = "shared.rs"] mod harness;
+            #[cfg(any(feature = "app", test))]
+            mod shared;
+            #[cfg(test)] fn unit_test() {}
+        "#,
+        ),
+        ("app/engine/fixtures.rs", "mod nested; pub fn helper() {}"),
+        ("app/engine/fixtures/nested.rs", "fn nested() {}"),
+        ("app/engine/shared.rs", "pub fn both() {}"),
+        ("app/engine/inner.rs", "#![cfg(test)]\nfn setup() {}"),
+        ("other/fixtures.rs", "pub fn production() {}"),
+    ];
+    let tests = kagami::graph::rust_test_files(&sources, ParseControl::default()).unwrap();
+    assert_eq!(
+        tests,
+        HashSet::from([
+            "app/engine/fixtures.rs".to_string(),
+            "app/engine/fixtures/nested.rs".to_string(),
+            "app/engine/inner.rs".to_string(),
+        ])
+    );
+    let graph = CodeGraph::build_from_sources(&sources, &SourceBuildOptions::default()).unwrap();
+    for file in &graph.extracts {
+        assert_eq!(
+            file.is_test_file,
+            tests.contains(&file.file),
+            "{}",
+            file.file
+        );
+    }
+    let cancel = AtomicBool::new(true);
+    let control = ParseControl {
+        cancel: Some(&cancel),
+        ..Default::default()
+    };
+    assert!(
+        kagami::graph::rust_test_files(&sources, control)
+            .unwrap_err()
+            .is::<CancelledError>()
+    );
+}
+
+#[test]
 fn repeated_calls_keep_first_line_and_distinct_receivers_and_callers() {
     let source = r#"struct A;
 struct B;

@@ -13,7 +13,7 @@ use kagami::graph::scip::{apply_scip_overlay, load_scip_file};
 use kagami::graph::{CodeGraph, SourceBuildOptions};
 use kagami::ir::IrFunc;
 use kagami::ir::similar::{SimilarOptions, SimilarPair, find_similar_all_cancellable};
-use kagami::lang::CancelledError;
+use kagami::lang::{CancelledError, ParseControl, is_test_path};
 use kagami::model::{Confidence, Edge, EdgeKind, Language, RustUseItem, Symbol, SymbolKind};
 use kagami::walker::detect_language;
 use serde::{Deserialize, Serialize};
@@ -1237,6 +1237,37 @@ fn read_git_blobs_batch(
     Ok(loaded)
 }
 
+/// Load the module declarations for one pinned tree. Do not apply project
+/// ignores or configured test globs here: the proof gate must see production
+/// imports even if the review itself excludes those files.
+pub fn rust_test_files(repo: &Path, revision: &str) -> Result<HashSet<String>, String> {
+    run_with_cancel_timeout(DEFAULT_KAGAMI_TIMEOUT, |cancel| {
+        let (_, mut files) = list_git_tree_at_ref(repo, revision, cancel)?;
+        files.retain(|f| {
+            f.path.ends_with(".rs") || f.path == "Cargo.toml" || f.path.ends_with("/Cargo.toml")
+        });
+        let oids: Vec<_> = files.iter().map(|f| f.oid.clone()).collect();
+        let blobs = read_git_blobs_batch(repo, &oids, cancel)?;
+        let sources = files
+            .iter()
+            .map(|f| {
+                let bytes = blobs
+                    .get(&f.oid)
+                    .with_context(|| format!("missing or oversized Rust input: {}", f.path))?;
+                Ok((f.path.as_str(), bytes.as_ref()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        kagami::graph::rust_test_files(
+            &sources,
+            ParseControl {
+                cancel: Some(cancel.flag()),
+                parse_timeout_micros: Some(MAX_PARSE_TIMEOUT_MICROS),
+            },
+        )
+    })
+    .map_err(|e| e.into_message("Rust test classification"))
+}
+
 fn build_indexed_ref(
     repo: &Path,
     analysis_root: &Path,
@@ -2033,7 +2064,7 @@ impl KagamiIndex {
             let before = report.impacts.len();
             report
                 .impacts
-                .retain(|impact| !impact.is_test && !crate::git::is_test_path(&impact.file));
+                .retain(|impact| !impact.is_test && !is_test_path(&impact.file));
             if report.impacts.len() != before {
                 report.total_impacted = report.impacts.len();
                 let mut by_language = std::collections::BTreeMap::new();
@@ -2664,7 +2695,7 @@ impl KagamiIndex {
             .filter(|sym| {
                 prod_paths.contains(&sym.file)
                     && !sym.is_test
-                    && !crate::git::is_test_path(&sym.file)
+                    && !is_test_path(&sym.file)
                     && sym.lang != Language::Markdown
                     && !is_non_code_boundary_kind(sym.kind)
                     && scope
@@ -2695,7 +2726,7 @@ impl KagamiIndex {
             let Some(owner) = graph.symbols.get(&link.from_symbol_id) else {
                 continue;
             };
-            if owner.lang == Language::Markdown || owner.is_test || git::is_test_path(&owner.file) {
+            if owner.lang == Language::Markdown || owner.is_test || is_test_path(&owner.file) {
                 continue;
             }
             if prod_paths.contains(&link.target_file) {
@@ -2706,7 +2737,7 @@ impl KagamiIndex {
             }
             if prod_paths.contains(&owner.file)
                 && !link.target_is_test
-                && !git::is_test_path(&link.target_file)
+                && !is_test_path(&link.target_file)
             {
                 includes
                     .entry(&owner.id)
@@ -2778,7 +2809,7 @@ impl KagamiIndex {
                     };
                     if other.lang == Language::Markdown
                         || other.is_test
-                        || git::is_test_path(&other.file)
+                        || is_test_path(&other.file)
                     {
                         continue;
                     }
@@ -4200,7 +4231,9 @@ mod tests {
         }
 
         fn diff_scope(&self, base: &str, head: &str) -> KagamiDiffScope {
-            let files = git::changed_files(self.path(), base, head).unwrap();
+            let files = git::Snapshots::new(self.path())
+                .changed_files(base, head)
+                .unwrap();
             let diffs = git::diff_by_file(self.path(), base, head).unwrap();
             KagamiDiffScope::from_changed_files(&files, &HashSet::new(), &diffs)
         }
