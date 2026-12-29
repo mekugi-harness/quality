@@ -1,10 +1,10 @@
 //! Findings a project has accepted, each with a written reason.
 
-use crate::Finding;
 use crate::rules::Rule;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::path::Path;
+use togi_report::{Accepted, Finding};
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,15 +20,6 @@ struct Allow {
     /// Text contained in the element name, such as `.review-group`.
     element: String,
     reason: String,
-}
-
-/// How many findings each entry accepted, so stale entries are visible.
-#[derive(serde::Serialize)]
-pub struct Accepted {
-    pub rule: String,
-    pub element: String,
-    pub reason: String,
-    pub count: usize,
 }
 
 pub fn load(path: Option<&Path>) -> Result<Config> {

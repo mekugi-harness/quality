@@ -22,4 +22,5 @@ rayon.workspace = true
 stylo_static_prefs = "0.26"
 serde.workspace = true
 serde_json.workspace = true
+togi-report.workspace = true
 toml.workspace = true

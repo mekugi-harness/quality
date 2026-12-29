@@ -10,6 +10,7 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
+use togi_report::Report;
 
 pub const INSTALL_REMEDIATION: &str =
     "Install togi from https://github.com/mekugi-harness/togi/releases and put it on PATH";
@@ -65,33 +66,6 @@ impl TogiConfig {
         }
         Ok(self)
     }
-}
-
-#[derive(Deserialize)]
-struct Report {
-    coverage: Coverage,
-    findings: Vec<Finding>,
-}
-
-#[derive(Deserialize)]
-struct Coverage {
-    rendered: usize,
-    partial: Vec<String>,
-    blank: Vec<String>,
-    failed: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct Finding {
-    rule: String,
-    element: String,
-    message: String,
-    /// `path:line` below the source tree, when the class could be traced.
-    source: Option<String>,
-    state: String,
-    width: u32,
-    text: String,
-    count: usize,
 }
 
 /// The installed version, or why togi cannot run.

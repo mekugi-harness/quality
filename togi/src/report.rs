@@ -1,59 +1,39 @@
-use crate::allow::Accepted;
+use crate::CheckArgs;
 use crate::model::Page;
 use crate::snapshot::State;
-use crate::{CheckArgs, Finding};
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::path::Path;
+use togi_report::{Coverage, Finding, Report};
 
-/// What was and was not rendered, so silence is never mistaken for a pass.
-#[derive(Default, serde::Serialize)]
-pub struct Coverage {
-    pub rendered: usize,
-    /// The page rendered, but one of its scripts or a story's scripted
-    /// interaction did not finish.
-    pub partial: Vec<String>,
-    /// Rendered without error yet painted no text or image, such as an app that
-    /// waits for its backend.
-    pub blank: Vec<String>,
-    pub failed: Vec<String>,
-    /// Findings dropped because their markup exists only in a story file.
-    pub story_markup: usize,
-}
-
-impl Coverage {
-    pub fn add(&mut self, states: &[State]) {
-        for state in states {
-            match state.status.as_str() {
-                "rendered" => self.rendered += 1,
-                "play-failed" | "timeout" | "script-error" => self.partial.push(
-                    format!("{} ({}) {}", state.id, state.status, state.note)
-                        .trim()
-                        .into(),
-                ),
-                _ => self
-                    .failed
-                    .push(format!("{} {}", state.id, state.note).trim().into()),
-            }
+pub fn coverage(states: &[State]) -> Coverage {
+    let mut coverage = Coverage::default();
+    for state in states {
+        match state.status.as_str() {
+            "rendered" => coverage.rendered += 1,
+            "play-failed" | "timeout" | "script-error" => coverage.partial.push(
+                format!("{} ({}) {}", state.id, state.status, state.note)
+                    .trim()
+                    .into(),
+            ),
+            _ => coverage
+                .failed
+                .push(format!("{} {}", state.id, state.note).trim().into()),
         }
     }
+    coverage
 }
 
-pub fn print(
-    args: &CheckArgs,
-    findings: &[Finding],
-    coverage: &Coverage,
-    accepted: &[Accepted],
-) -> Result<()> {
+pub fn print(args: &CheckArgs, report: &Report) -> Result<()> {
     if args.format == "json" {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(
-                &serde_json::json!({ "coverage": coverage, "findings": findings, "accepted": accepted })
-            )?
-        );
+        println!("{}", serde_json::to_string_pretty(report)?);
         return Ok(());
     }
+    let Report {
+        coverage,
+        findings,
+        accepted,
+    } = report;
     let mut by_rule: BTreeMap<&str, Vec<&Finding>> = BTreeMap::new();
     for finding in findings {
         by_rule.entry(&finding.rule).or_default().push(finding);

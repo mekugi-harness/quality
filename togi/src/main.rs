@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use togi_report::{Coverage, Finding, Report};
 
 /// Finds visual defects in a built web UI without opening a browser.
 #[derive(Parser)]
@@ -76,25 +77,6 @@ pub struct CheckArgs {
     replay: Option<PathBuf>,
 }
 
-/// One defect, merged across every state and width that shows it.
-#[derive(serde::Serialize)]
-pub struct Finding {
-    pub rule: String,
-    pub element: String,
-    pub class: String,
-    pub message: String,
-    pub source: Option<String>,
-    pub story_file: String,
-    pub count: usize,
-    /// First place it was seen: state id, viewport width and box.
-    pub state: String,
-    pub width: u32,
-    pub rect: [i64; 4],
-    pub text: String,
-    /// Position among the document's elements, for finding it in a browser.
-    pub index: usize,
-}
-
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
@@ -141,7 +123,6 @@ fn check(args: &CheckArgs) -> Result<ExitCode> {
         .map(|id| Rule::from_id(id).with_context(|| format!("unknown rule {id}")))
         .collect::<Result<_>>()?;
     let dark = args.scheme == "dark";
-    let mut coverage = report::Coverage::default();
     let states = match &args.replay {
         Some(dir) => snapshot::replay(dir)?,
         None => snapshot::take(&root, args, dark)?,
@@ -149,7 +130,7 @@ fn check(args: &CheckArgs) -> Result<ExitCode> {
     if states.is_empty() {
         bail!("nothing to render in {}", root.display());
     }
-    coverage.add(&states);
+    let mut coverage = report::coverage(&states);
     let checker = Checker {
         height: args.height,
         dump: args.dump.as_deref(),
@@ -183,12 +164,17 @@ fn check(args: &CheckArgs) -> Result<ExitCode> {
         coverage.story_markup = all - findings.len();
         findings = by_source(findings);
     }
-    report::print(args, &findings, &coverage, &accepted)?;
+    let report = Report {
+        coverage,
+        findings,
+        accepted,
+    };
+    report::print(args, &report)?;
     Ok(if args.report_only {
         ExitCode::SUCCESS
-    } else if !findings.is_empty() {
+    } else if !report.findings.is_empty() {
         ExitCode::from(1)
-    } else if !coverage.failed.is_empty() {
+    } else if !report.coverage.failed.is_empty() {
         // Nothing found, but not everything was looked at.
         ExitCode::from(2)
     } else {
@@ -196,7 +182,7 @@ fn check(args: &CheckArgs) -> Result<ExitCode> {
     })
 }
 
-fn merge(checked: Vec<Checked>, coverage: &mut report::Coverage) -> Vec<Finding> {
+fn merge(checked: Vec<Checked>, coverage: &mut Coverage) -> Vec<Finding> {
     let mut merged: BTreeMap<Key, Finding> = BTreeMap::new();
     // Findings from states that could not prove the component repeats.
     let mut maybe: BTreeMap<Key, Finding> = BTreeMap::new();
