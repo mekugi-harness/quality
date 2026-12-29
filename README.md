@@ -19,10 +19,15 @@ x86-64 or arm64 (glibc). With [Mise](https://mise.jdx.dev/), install them for yo
 mise use -g github:mekugi-harness/quality@latest
 ```
 
-If you used the separate releases, remove their Mise entries so only one
-copy of each command is on your `PATH`. For manual installs, download
-the tarball and matching `.sha256` to an empty directory. Verify and
-extract it there, then put the commands you want on `PATH`.
+If Mise skips a new release because of its minimum release age, wait
+for it to become eligible or select an exact version, such as
+`mise use -g github:mekugi-harness/quality@0.15.0`. If you used the
+separate releases, remove their Mise entries so only one copy of each
+command is on your `PATH`.
+
+For manual installs, download the tarball and matching `.sha256` to an
+empty directory. Verify and extract it there, then put the commands
+you want on `PATH`.
 
 ```sh
 sha256sum -c quality-*.tar.gz.sha256 && tar -xzf quality-*.tar.gz
