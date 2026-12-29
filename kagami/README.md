@@ -4,8 +4,8 @@ Polyglot static analysis CLI and Rust library for **cross-language blast
 radius**, **dead-code reachability**, and **canonical-IR structural
 similarity**.
 
-Supports Go, Rust, JavaScript/TypeScript (including JSX/TSX), Svelte, PHP, Swift,
-`justfile`, Bash/POSIX shell scripts, and Markdown (`.md`/`.markdown`).
+Supports Go, Rust, JavaScript/TypeScript (including JSX/TSX), Svelte, PHP,
+Swift, `justfile`, Bash/POSIX shell scripts, and Markdown (`.md`/`.markdown`).
 
 PHP (`.php`, `.phtml`) and Swift (`.swift`) are parsed offline, including in
 the in-memory library. PHP follows namespaced functions, imports, and calls
@@ -16,25 +16,18 @@ Swift overload candidates are heuristic, not compiler type-checking.
 
 ## Installation
 
-### Via Cargo (from Git)
+[Install the Quality release](../README.md#install) for all three Linux commands, or
+build just `kagami` with stable Rust:
 
-```bash
-cargo install --git https://github.com/mekugi-harness/kagami
+```sh
+cargo install --locked --git https://github.com/mekugi-harness/quality kagami
 ```
 
-### From a Local Checkout
-
-```bash
-just install        # or: cargo install --path .
-```
-
-### Prebuilt Binaries
-
-Download release tarballs and SHA256 checksums for
-`x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` from
-[GitHub Releases](https://github.com/mekugi-harness/kagami/releases).
+From a local checkout, run `just install kagami` at the workspace root.
 
 ## Quickstart
+
+Run the file examples from the Quality workspace root.
 
 ### Blast Radius
 
@@ -42,12 +35,13 @@ Trace direct and transitive callers, callees, cross-language bridges, and
 referencing Markdown documents for a symbol (or Markdown document/heading):
 
 ```bash
-kagami blast-radius src/main.rs main
-kagami blast-radius src/graph/blast.rs --direction callers
-kagami blast-radius src/graph/blast.rs analyze_blast_radius --depth 2 --direction callers
-kagami blast-radius src/main.rs main --no-tests --no-docs --format json
-kagami blast-radius docs/CONTRACT-cli.md
-kagami blast-radius docs/CONTRACT-cli.md '#commands'
+kagami blast-radius kagami/src/main.rs main
+kagami blast-radius kagami/src/graph/blast.rs --direction callers
+kagami blast-radius kagami/src/graph/blast.rs analyze_blast_radius \
+  --depth 2 --direction callers
+kagami blast-radius kagami/src/main.rs main --no-tests --no-docs --format json
+kagami blast-radius kagami/docs/CONTRACT-cli.md
+kagami blast-radius kagami/docs/CONTRACT-cli.md '#commands'
 ```
 
 ### Dead-Code Reachability
@@ -65,10 +59,10 @@ kagami dead --kinds all --no-clusters --format json
 ```
 
 To check why a symbol is missing from the dead list, give its file and
-exact name. For example, run this in the Kagami repository.
+exact name. For example, run this in the Quality workspace.
 
 ```bash
-kagami dead --explain src/main.rs normalize_cli_args
+kagami dead --explain kagami/src/main.rs normalize_cli_args
 ```
 
 The report traces `main` → `normalize_cli_args` and shows the call site
@@ -95,7 +89,7 @@ Pass one or more SCIP index files (`.scip` protobuf or `.scip.json`) with the
 global `--scip` flag to overlay compiler-exact edges (`Confidence::Exact`):
 
 ```bash
-kagami --scip index.scip blast-radius src/main.rs main
+kagami --scip index.scip blast-radius kagami/src/main.rs main
 kagami --scip go.scip --scip rust.scip.json dead
 ```
 
@@ -106,7 +100,23 @@ dependency and index in-memory sources (such as pinned git commits) without
 filesystem reads or `.kagami/` cache writes:
 
 ```toml
-kagami = { git = "https://github.com/mekugi-harness/kagami", default-features = false }
+[dependencies.kagami]
+git = "https://github.com/mekugi-harness/quality"
+default-features = false
+```
+
+For example, index a Rust module and check that it defines `greet`:
+
+```rust
+use kagami::graph::{CodeGraph, SourceBuildOptions};
+
+fn main() {
+    let files = [("src/lib.rs", "pub fn greet() {}")];
+    let graph = CodeGraph::build_from_sources(
+        &files, &SourceBuildOptions::default(),
+    ).unwrap();
+    assert!(graph.symbols.values().any(|s| s.name == "greet"));
+}
 ```
 
 Use `CodeGraph::build_from_sources` with `SourceBuildOptions` (supporting
@@ -134,7 +144,7 @@ per-parse `parse_timeout_micros`). Run `analyze_blast_radius`, `analyze_dead`
 - `--cache-dir <dir>`: Override the external cache base directory (default:
   `$KAGAMI_CACHE_DIR`, `$XDG_CACHE_HOME/kagami`, or `$HOME/.cache/kagami`).
   Git worktrees sharing the same `git-common-dir` automatically share
-  content-addressed per-file extract blobs without writing inside working trees.
+  content-addressed extracts without writing inside working trees.
 - `--scip <path>`: Repeatable SCIP index file (`.scip` or `.scip.json`).
 - `--format <md|json>`: Output format (default: `md`). Markdown locations use
   `file:start-end` for multiline symbols and `file:line` for single-line
@@ -182,19 +192,9 @@ src/hooks.rs:register_hooks
 
 ## Development Workflow
 
-Requires Rust (stable, edition 2024) and optionally
-[`just`](https://github.com/casey/just):
-
-```bash
-just check        # Require clean formatting, lint, and tests
-just test         # Run unit and integration tests
-just self-check   # Run kagami against its own repository
-just lint         # Run cargo clippy --all-targets -- -D warnings
-just fmt          # Format Rust sources
-just release      # Build optimized release binary
-```
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
+Run `just check kagami` to check the CLI and library, or
+`just self-check` to analyze this checkout. See the
+[workspace guide](../CONTRIBUTING.md) for build and profiling commands.
 
 ## Documentation
 
@@ -208,4 +208,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](../LICENSE).

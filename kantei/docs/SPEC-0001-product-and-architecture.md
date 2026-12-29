@@ -26,7 +26,11 @@ Adversarial LLM code review frequently degrades codebases over 1–3 rounds by i
 
 ### Non-Goals
 - **Replacing deterministic tooling:** Style, formatting, type errors, and standard lint rules belong in static gates run before LLM stages.
-- **Living inside `kagami`:** `kagami` is a pure, offline, deterministic Rust static analyzer (polyglot blast radius, dead code, canonical-IR similarity). `kantei` stays a **separate repository** that embeds `kagami` as a Rust library dependency (`default-features = false`), indexing pinned git refs (`head_sha`/`base_sha`) in memory while keeping LLM orchestration, prompts, provider keys, review-round state, and worktree repro execution completely out of `kagami`.
+- **Living inside `kagami`:** The two are separate crates in one workspace.
+  Kantei embeds Kagami with `default-features = false` and indexes pinned
+  Git revisions in memory. Kagami stays deterministic and offline.
+  Orchestration, prompts, provider keys, review state and reproduction
+  worktrees belong to Kantei.
 - **Tight coupling to a single agent loop:** The harness runs standalone via CLI so it stays free of coder session bias and can be evaluated independently.
 - **Unbounded autonomous fix loops:** Multi-round self-fixing spirals cause oscillation and bloat; fix loops are capped and opt-in.
 - **Auto-merging PRs:** The harness emits verdicts and evidence; merge authority remains external.

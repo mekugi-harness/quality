@@ -91,9 +91,9 @@ get `ui_meta.status = "skipped_by_flag"` without starting the browser.
 
 ## 6. Browserless Visual Check (`[togi]`)
 
-[`togi`](https://github.com/mekugi-harness/togi) lays out a built Storybook or app and reports visual
-defects such as stray dividers, doubled padding and clipped text. It is independent of `[ui]`: use
-either or both.
+[Togi](../../togi/README.md) lays out a built Storybook or app and reports visual
+defects such as stray dividers, doubled padding and clipped text.
+It is independent of `[ui]`: use either or both.
 
 ```toml
 [togi]

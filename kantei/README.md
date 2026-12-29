@@ -1,42 +1,40 @@
 # kantei
 
-A standalone, read-only-by-default adversarial code review harness for git diffs and pull requests, built to catch real defects **without** inducing defensive code bloat.
+A standalone code reviewer for Git diffs and pull requests. It aims to
+catch defects without adding speculative checks to the code under review.
 
 ## Why This Exists
 
-Bare adversarial review by prompting creates a one-way additive ratchet: reviewers pay zero cost for added complexity, feel compelled to report *something*, and speculate about unreachable edge cases. Fixing those comments inflates diffs with redundant checks, wrapper helpers, and speculative fallbacks.
+A reviewer prompted to find problems can mistake hypothetical edge cases
+for real defects. Fixing every suggestion can leave a project with
+redundant checks, wrapper helpers and fallbacks. Kantei limits this by
+asking reviewers to prove and challenge findings:
 
-`kantei` counters this structurally:
-
-- **Isolated diff review:** Runs against `base..head` in fresh read-only QuickJS Code Mode contexts, decoupled from the coding agent's conversation history.
-- **Cross-language contract context via `kagami`:** Embeds [`kagami`](https://github.com/mekugi-harness/kagami) (`blast-radius`, `dead`, `similar`) in memory on pinned git refs, with optional compiler-exact SCIP overlays (`--scip`).
-- **Proof-gated blocking findings:** Drops speculative findings that lack a differential failing-test reproduction or a `kagami`-corroborated reachability trace.
-- **Counter-pressure against bloat:** Pairs a Scoped Critic with parallel Falsifiers, an out-of-band differential Repro Gate, a Subtractive Auditor, an optional trigger-gated Approach Challenger, a round-to-round decision log, and a heuristic-spiral circuit breaker.
+- **Isolated review:** Reviews `base..head` in fresh, read-only QuickJS
+  contexts, independent of the coding agent's conversation history.
+- **Cross-language context:** Embeds [Kagami](../kagami/README.md) in memory on pinned
+  Git revisions for caller tracing, reachability and similarity checks.
+  Pass `--scip` to add compiler-exact index data.
+- **Evidence:** A blocking finding needs a differential reproduction
+  or a reachability trace corroborated by Kagami.
+- **Review stages:** A scoped critic, parallel falsifiers and a
+  subtractive auditor challenge each change. An optional approach
+  challenger looks for simpler designs. A decision log tracks earlier
+  rounds and a circuit breaker limits repeated findings.
 - **Optional UI checks:** On UI changes, `--browser` runs the configured
   Playwright audit. With `[togi]`, `--static-gates` also builds both
-  revisions and reports new layout defects using [Togi](https://github.com/mekugi-harness/togi).
+  revisions and reports new layout defects using [Togi](../togi/README.md).
 
 ## Installation
 
-### Via Cargo (from Git)
+[Install the Quality release](../README.md#install) for all three Linux commands, or
+build just `kantei` with stable Rust:
 
-```bash
-cargo install --git https://github.com/mekugi-harness/kantei
+```sh
+cargo install --locked --git https://github.com/mekugi-harness/quality kantei
 ```
 
-### From a Local Checkout
-
-Requires Rust (stable, edition 2024) and `bun` (>= 1.2.0):
-
-```bash
-just install        # runs `bun run build && cargo install --path .`
-```
-
-### Prebuilt Binaries
-
-Download release tarballs and SHA256 checksums for
-`x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` from
-[GitHub Releases](https://github.com/mekugi-harness/kantei/releases).
+From a local checkout, run `just install kantei` at the workspace root.
 
 ## Quickstart
 
@@ -80,7 +78,7 @@ A full review also requires Bun 1.2.0 or later and credentials for OpenAI
 `ANTHROPIC_API_KEY` with the `claude` CLI on `PATH`).
 
 ```bash
-# Check host prerequisites and backend readiness (passes when at least one backend is ready)
+# Check prerequisites and whether at least one backend is ready
 kantei doctor
 
 # Run against the default base..HEAD range with the configured backend
@@ -163,7 +161,7 @@ coverage incomplete.
 ## Configuration (`.kantei.toml`)
 
 Place an optional `.kantei.toml` at the repository root to set inference
-defaults, tune diff sharding, or configure static gates, `kagami`, and UI checks.
+defaults, tune diff sharding, or configure static gates, Kagami and UI checks.
 
 For example, add this section to use Claude for plain `kantei run` commands:
 
@@ -183,11 +181,13 @@ alternate provider with its default model/effort/tier if the primary backend
 returns a `429` rate/usage-limit error before any shard completes.
 CLI flags override config values. If `--backend` switches providers, Kantei
 uses the new backend's defaults for any model settings not passed on the CLI.
-Without a configured backend, Kantei defaults to OpenAI. Pass `-p <name>` / `--profile <name>` (or set `[inference].profile`) to
+Without a configured backend, Kantei defaults to OpenAI.
+Pass `-p <name>` / `--profile <name>` (or set `[inference].profile`) to
 select a harness profile: `${CODEX_HOME:-~/.codex}/<name>.config.toml` on
 OpenAI (including custom `[model_providers.<provider>]` `base_url`,
 `experimental_bearer_token`, `auth` command, `env_key`, `model`, and
-`model_reasoning_effort`) or `${CLAUDE_CONFIG_DIR:-~/.claude}/<name>.settings.json`
+`model_reasoning_effort`) or
+`${CLAUDE_CONFIG_DIR:-~/.claude}/<name>.settings.json`
 on Claude (`env` credentials, `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`,
 `model`, and `effortLevel`). When no profile or model is set by CLI or
 `.kantei.toml`, Kantei reads `.model` from
@@ -214,7 +214,8 @@ min_similarity = 0.85
 max_critic_steps = 24
 max_xbound_steps = 36
 timeout_secs = 420
-static_gates_timeout_secs = 300 # defaults to min(300, timeout_secs), or --timeout-secs when explicitly passed
+# Defaults to min(300, timeout_secs), or --timeout-secs when explicit.
+static_gates_timeout_secs = 300
 
 [[static_gates.checks]]
 name = "unit-tests"
@@ -231,7 +232,8 @@ routes = ["/"]
 
 [togi] # needs togi on PATH
 dir = "web" # defaults to the repository root
-command = "bun install --frozen-lockfile && bunx storybook build -o storybook-static"
+command = """bun install --frozen-lockfile && \
+  bunx storybook build -o storybook-static"""
 build = "storybook-static"
 source = "src"
 ```
@@ -253,45 +255,35 @@ source = "src"
   build artifacts when no reviews are running to reclaim disk space.
   In CI (`--sandbox auto` with `CI=true/1`, or `--sandbox container`),
   repro verification and static gates run in ephemeral `--network none`
-  Docker containers. UI audits and `[togi]` builds always run on the host. Passing static
-  gates are cached per `head_sha` and `PATH` for 30 minutes unless you use
-  `--no-cache`. The `--timeout-secs` review budget starts after Stage 0,
-  sharding and Kagami analysis. Preflight adds to total elapsed time.
+  Docker containers. UI audits and `[togi]` builds always run on the host.
+  Passing static gates are cached per `head_sha` and `PATH` for 30 minutes
+  unless you use `--no-cache`. The `--timeout-secs` review budget starts
+  after Stage 0, sharding and Kagami analysis. Preflight adds to total
+  elapsed time.
   Blocking critics get the first available inference slots. Falsifiers
   and repro attempts share the remaining review time.
-- **Not a style linter or auto-merger:** Formatting, lint rules, and merge decisions stay outside the LLM review stages.
+- **Not a style linter or auto-merger:** Formatting, lint rules and merge
+  decisions stay outside the LLM review stages.
 
 ## Development Workflow
 
-Use stable Rust (edition 2024) and the Bun version in
-[`.bun-version`](.bun-version). CI compares the embedded bundles byte for
-byte, and Bun upgrades can change the output. After editing the runtime or
-updating the pin, run `bun run build` and commit any changes in `src/dist/`.
-
-With [`just`](https://github.com/casey/just) installed, run the checks locally.
-
-```bash
-bun install --frozen-lockfile
-just check          # bun run check, bun test, cargo clippy -D warnings, cargo test
-just build          # bundle embedded runtime and build release binary
-just install        # build and install kantei via cargo
-```
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
+Run `just check kantei` to verify the runtime bundles, TypeScript and
+Rust. See the [workspace guide](../CONTRIBUTING.md) for the Bun pin and instructions
+for rebuilding the embedded runtime.
 
 ## Documentation
 
-- [SPEC-0001: Product & Architecture](docs/SPEC-0001-product-and-architecture.md) — Intent, scope, `kagami` boundary, non-goals, pipeline stages, and calibration strategy.
-- [SPEC-0002: Approach Challenger Pipeline](docs/SPEC-0002-approach-challenger.md) — Trigger-gated architectural design review stage with Steelman Falsifier.
-- [SPEC-0003: `kantei doctor` & Browser UI/UX Phase](docs/SPEC-0003-doctor-and-browser-ui.md) — Host prerequisite diagnostics, `.kantei.toml` `[ui]` config, Stage-0 preflight, and Playwright DOM/UX checks.
-- [CONTRACT: CLI & Output Schema](docs/CONTRACT-cli-and-output.md) — CLI surface, JSON verdict schema, proof invariants, and exit codes.
-- [ADR-0001: Critic/Falsifier Model Routing & Independence](docs/ADR-0001-critic-falsifier-routing.md) — Cross-family routing, context asymmetry, channel proof tax, runaway guards, and decision-log schema.
-- [ADR-0002: Repro Sandboxing & Polyglot Test Discovery](docs/ADR-0002-repro-sandboxing-and-execution.md) — Two-tier `./.worktrees` vs. Docker isolation, polyglot targeted test runners, and differential proof verification.
-- [ADR-0003: Rust Core + TypeScript Inference Sidecar with Read-Only Code Mode](docs/ADR-0003-runtime-split-and-code-mode.md) — Rust/TS split, read-only Code Mode single-tool interface, and OAuth credential reuse.
-- [BENCHMARK: Golden Calibration Suite (v0.1)](docs/BENCHMARK-golden-suite.md) — 15-PR `mekugi` benchmark manifest (`investigation/golden-suite-v0.1.json`) and scoring formulas.
-- [INVESTIGATION: Mekugi Devin Findings Audit](docs/INVESTIGATION-mekugi-devin-findings.md) — Empirical classification of 616 Devin PR findings across 52 PRs in `mekugi`.
-- [INVESTIGATION: Open Questions](docs/INVESTIGATION-open-questions.md) — Historical design questions tracked ahead of initial implementation.
+- [SPEC-0001: Product & Architecture](docs/SPEC-0001-product-and-architecture.md)
+- [SPEC-0002: Approach Challenger Pipeline](docs/SPEC-0002-approach-challenger.md)
+- [SPEC-0003: `kantei doctor` & Browser UI/UX Phase](docs/SPEC-0003-doctor-and-browser-ui.md)
+- [CONTRACT: CLI & Output Schema](docs/CONTRACT-cli-and-output.md)
+- [ADR-0001: Critic/Falsifier Model Routing & Independence](docs/ADR-0001-critic-falsifier-routing.md)
+- [ADR-0002: Repro Sandboxing & Polyglot Test Discovery](docs/ADR-0002-repro-sandboxing-and-execution.md)
+- [ADR-0003: Rust Core + TypeScript Inference Sidecar with Read-Only Code Mode](docs/ADR-0003-runtime-split-and-code-mode.md)
+- [BENCHMARK: Golden Calibration Suite (v0.1)](docs/BENCHMARK-golden-suite.md)
+- [INVESTIGATION: Mekugi Devin Findings Audit](docs/INVESTIGATION-mekugi-devin-findings.md)
+- [INVESTIGATION: Open Questions](docs/INVESTIGATION-open-questions.md)
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](../LICENSE).
