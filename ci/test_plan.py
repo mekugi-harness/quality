@@ -110,12 +110,13 @@ class PlanTest(unittest.TestCase):
     def test_version_only_bump_is_not_a_rebuild(self):
         manifest = self.repo / "Cargo.toml"
         version = tomllib.loads(manifest.read_text())["workspace"]["package"]["version"]
-        for file in (manifest, self.repo / "Cargo.lock"):
-            contents = file.read_text()
-            for section in ["[workspace.package]"] + [f'name = "{m}"' for m in MEMBERS]:
-                old = f'{section}\nversion = "{version}"'
-                contents = contents.replace(old, f'{section}\nversion = "99.0.0"')
-            file.write_text(contents)
+        subprocess.run([sys.executable, ROOT / "ci/bump.py", "99.0.0"], cwd=self.repo, check=True)
+        file = self.repo / "Cargo.lock"
+        contents = file.read_text()
+        for member in MEMBERS:
+            section = f'name = "{member}"\nversion = '
+            contents = contents.replace(f'{section}"{version}"', f'{section}"99.0.0"')
+        file.write_text(contents)
         self.assertEqual(self.plan()["tag"], "v99.0.0")
         self.expect([])
         self.touch("togi/src/rules.rs")

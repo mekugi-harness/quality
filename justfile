@@ -30,6 +30,11 @@ test package="":
     cargo nextest run --locked {{if package == "" { "--workspace" } else { "-p " + quote(package) }}}
     if [[ -z {{quote(package)}} || {{quote(package)}} == kagami ]]; then cargo test --locked --doc -p kagami; fi
 
+# Set the suite version and refresh only workspace entries in Cargo.lock.
+bump version:
+    python3 ci/bump.py {{quote(version)}}
+    cargo update --workspace
+
 # Build the committed runtime bundles into optimized binaries.
 build package="":
     cargo build --locked --release {{if package == "" { "--workspace" } else { "-p " + quote(package) }}}

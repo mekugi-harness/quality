@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use togi_report::Report;
 
 pub const INSTALL_REMEDIATION: &str =
-    "Install togi from https://github.com/mekugi-harness/togi/releases and put it on PATH";
+    "Install togi from https://github.com/mekugi-harness/quality/releases and put it on PATH";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
