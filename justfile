@@ -5,6 +5,11 @@ default:
 
 # Run all checks, or choose one workspace package.
 check package="": (runtime-check package) (fmt-check package) (lint package) (test package)
+    if [[ -z {{quote(package)}} ]]; then python3 -m unittest discover -s ci; fi
+
+# Show what CI would check and a release would rebuild since a commit.
+plan base:
+    python3 ci/plan.py {{quote(base)}}
 
 runtime-check package="":
     if [[ -z {{quote(package)}} || {{quote(package)}} == kantei ]]; then \
