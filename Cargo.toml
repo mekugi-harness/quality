@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["kagami", "kantei", "togi", "togi-report"]
+
+[workspace.package]
+version = "0.15.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/mekugi-harness/quality"
+
+[workspace.dependencies]
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+ignore = "0.4"
+rayon = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+togi-report = { path = "togi-report" }
+toml = "0.9"
+
+[profile.dev]
+debug = 1
+
+[profile.dev.package.togi]
+opt-level = 1

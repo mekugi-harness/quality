@@ -1,0 +1,43 @@
+[package]
+name = "kagami"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Polyglot code-graph & canonical-IR analyzer (blast-radius, dead code, structural similarity)"
+
+[features]
+default = ["cli"]
+cli = ["dep:clap"]
+
+[[bin]]
+name = "kagami"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[dependencies]
+anyhow.workspace = true
+blake3 = "1.8"
+clap = { workspace = true, optional = true }
+globset = "0.4"
+ignore.workspace = true
+postcard = { version = "1", features = ["use-std"] }
+pulldown-cmark = "0.13"
+rayon.workspace = true
+rustc-hash = "2"
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tree-sitter = "0.25"
+tree-sitter-bash = "0.25"
+tree-sitter-go = "0.25"
+tree-sitter-javascript = "0.25"
+tree-sitter-php = "0.25.2"
+tree-sitter-rust = "0.24"
+tree-sitter-swift = "0.7.4"
+tree-sitter-typescript = "0.23"
+unicode-normalization = "0.1"
+zstd = "0.13"
+
+[dev-dependencies]
+tempfile = "3"
