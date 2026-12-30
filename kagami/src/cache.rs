@@ -611,10 +611,42 @@ impl GraphSnapshot {
     }
 }
 
+fn is_linked_or_disposable_worktree(root: &Path) -> bool {
+    if root.components().any(|c| c.as_os_str() == ".worktrees") {
+        return true;
+    }
+    let dot_git = root.join(".git");
+    let Ok(meta) = fs::metadata(&dot_git) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(&dot_git) else {
+        return false;
+    };
+    let Some(gitdir_raw) = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let gitdir_path = {
+        let p = PathBuf::from(gitdir_raw);
+        if p.is_absolute() { p } else { root.join(p) }
+    };
+    // Linked git worktrees carry a commondir file pointing back to the shared
+    // git-common-dir; independent git submodules do not.
+    gitdir_path.join("commondir").is_file()
+}
+
 pub struct CacheStore {
     base_dir: PathBuf,
     root_canon: PathBuf,
     common_dir: Option<PathBuf>,
+    persist_checkout_cache: bool,
     dir: PathBuf,
     path: PathBuf,
     manifest_path: PathBuf,
@@ -643,10 +675,12 @@ impl CacheStore {
         let shared_blobs_dir = shared_repo_dir
             .as_ref()
             .map(|repo_dir| repo_dir.join(format!("blobs-v{PARSER_VERSION}")));
+        let persist_checkout_cache = !is_linked_or_disposable_worktree(&root_canon);
         Self {
             base_dir,
             root_canon,
             common_dir,
+            persist_checkout_cache,
             path: dir.join("cache.bin"),
             manifest_path: dir.join("manifest.bin"),
             graph_path: dir.join("graph.bin"),
@@ -661,6 +695,10 @@ impl CacheStore {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    pub fn uses_checkout_cache(&self) -> bool {
+        self.persist_checkout_cache
     }
 
     pub fn shared_blobs_dir(&self) -> Option<&Path> {
@@ -790,6 +828,9 @@ impl CacheStore {
     }
 
     fn write_atomic(&self, target: &Path, bytes: &[u8]) {
+        if !self.persist_checkout_cache {
+            return;
+        }
         Self::write_atomic_in(&self.dir, target, bytes);
         Self::ensure_marker(&self.dir, ROOT_MARKER_FILE, &self.root_canon);
         self.touch_last_used(Duration::from_secs(60));
@@ -885,6 +926,13 @@ impl CacheStore {
     }
 
     pub fn load(&self) -> CacheData {
+        if !self.persist_checkout_cache {
+            return CacheData {
+                version: PARSER_VERSION,
+                md_fp: [0u8; 32],
+                files: HashMap::new(),
+            };
+        }
         let Ok(bytes) = fs::read(&self.path) else {
             return CacheData {
                 version: PARSER_VERSION,
@@ -903,6 +951,9 @@ impl CacheStore {
     }
 
     pub fn save(&self, data: &CacheData) {
+        if !self.persist_checkout_cache {
+            return;
+        }
         if let Some(bytes) = Self::encode_framed(data, CACHE_MAGIC) {
             self.write_atomic(&self.path, &bytes);
             self.cleanup_legacy_json();
@@ -910,6 +961,9 @@ impl CacheStore {
     }
 
     pub fn load_manifest(&self) -> Option<GraphManifest> {
+        if !self.persist_checkout_cache {
+            return None;
+        }
         let bytes = fs::read(&self.manifest_path).ok()?;
         let manifest: GraphManifest = Self::decode_framed(&bytes, MANIFEST_MAGIC)?;
         if manifest.version != PARSER_VERSION {
@@ -921,6 +975,9 @@ impl CacheStore {
     }
 
     pub fn save_manifest(&self, manifest: &GraphManifest) {
+        if !self.persist_checkout_cache {
+            return;
+        }
         if let Some(bytes) = Self::encode_framed(manifest, MANIFEST_MAGIC) {
             self.write_atomic(&self.manifest_path, &bytes);
         }
@@ -931,6 +988,9 @@ impl CacheStore {
     }
 
     pub(crate) fn load_query_snapshot(&self) -> Option<QuerySnapshot> {
+        if !self.persist_checkout_cache {
+            return None;
+        }
         let bytes = fs::read(&self.graph_path).ok()?;
         let snap: QuerySnapshot = Self::decode_framed(&bytes, GRAPH_MAGIC)?;
         let n = snap.graph.symbols.len();
@@ -957,6 +1017,9 @@ impl CacheStore {
     }
 
     fn save_graph_parts(&self, graph: &GraphSnapshot, groups: &[Vec<u32>]) {
+        if !self.persist_checkout_cache {
+            return;
+        }
         if let Some(bytes) = Self::encode_framed(&(graph, groups), GRAPH_MAGIC) {
             self.write_atomic(&self.graph_path, &bytes);
             self.cleanup_legacy_json();
@@ -968,6 +1031,9 @@ impl CacheStore {
     }
 
     pub(crate) fn load_ir_manifest_parts(&self) -> Option<(IrManifest, Vec<CargoManifestEntry>)> {
+        if !self.persist_checkout_cache {
+            return None;
+        }
         let bytes = fs::read(&self.ir_manifest_path).ok()?;
         let (manifest, cargo): (IrManifest, Vec<CargoManifestEntry>) =
             Self::decode_framed(&bytes, IR_MANIFEST_MAGIC)?;
@@ -988,18 +1054,27 @@ impl CacheStore {
         manifest: &IrManifest,
         cargo: &[CargoManifestEntry],
     ) {
+        if !self.persist_checkout_cache {
+            return;
+        }
         if let Some(bytes) = Self::encode_framed(&(manifest, cargo), IR_MANIFEST_MAGIC) {
             self.write_atomic(&self.ir_manifest_path, &bytes);
         }
     }
 
     pub fn load_ir_sig(&self) -> Option<IrSigCache> {
+        if !self.persist_checkout_cache {
+            return None;
+        }
         let bytes = fs::read(&self.ir_sig_path).ok()?;
         let sig: IrSigCache = Self::decode_framed(&bytes, IR_SIG_MAGIC)?;
         (sig.version == PARSER_VERSION).then_some(sig)
     }
 
     pub fn save_ir_sig(&self, sig: &IrSigCache) {
+        if !self.persist_checkout_cache {
+            return;
+        }
         if let Some(bytes) = Self::encode_framed(sig, IR_SIG_MAGIC) {
             self.write_atomic(&self.ir_sig_path, &bytes);
         }
