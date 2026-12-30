@@ -661,7 +661,10 @@ fn cross_worktree_shared_blob_cache() {
     assert_eq!(out_main.stdout, out_wt.stdout);
     assert!(!main_repo.join(".kagami").exists());
     assert!(!wt_dir.join(".kagami").exists());
-    assert!(wt_store.graph_path().exists());
+    assert!(
+        !wt_store.dir().exists(),
+        "linked worktree must reuse shared blobs without creating a per-worktree checkout cache"
+    );
 }
 
 #[test]
@@ -970,7 +973,21 @@ fn prune_cache_evicts_dead_checkouts_old_versions_and_enforces_budgets() {
     let main_store = CacheStore::with_base_dir(&main_repo, Some(cache_base.path()));
     let wt_store = CacheStore::with_base_dir(&wt_dir, Some(cache_base.path()));
     assert!(main_store.dir().is_dir());
-    assert!(wt_store.dir().is_dir());
+    assert!(
+        !wt_store.dir().exists(),
+        "linked worktree must not create a per-worktree checkout cache"
+    );
+    // Simulate a deleted primary repo checkout cache (with .root marker) to test dead-checkout pruning.
+    let dead_checkout = cache_base
+        .path()
+        .join("checkouts/deleted-repo-1234567890abcdef");
+    fs::create_dir_all(&dead_checkout).unwrap();
+    fs::write(
+        dead_checkout.join(".root"),
+        "/nonexistent/deleted-primary-repo",
+    )
+    .unwrap();
+    fs::write(dead_checkout.join("cache.bin"), b"stale").unwrap();
     let shared_repo = main_store
         .shared_blobs_dir()
         .unwrap()
@@ -1014,8 +1031,8 @@ fn prune_cache_evicts_dead_checkouts_old_versions_and_enforces_budgets() {
         "live checkout cache should survive"
     );
     assert!(
-        !wt_store.dir().exists(),
-        "deleted worktree checkout cache should be pruned immediately"
+        !dead_checkout.exists(),
+        "deleted primary checkout cache should be pruned immediately"
     );
     assert!(
         !shared_repo.join("blobs").exists(),

@@ -185,6 +185,7 @@ pub fn verify_repro(
         head_budget,
         &head_container,
     );
+    drop(head_cache);
     if head_res.infra_or_compile_error {
         let reason = match head_res.failure_kind {
             ReproFailureKind::CompileError => {
@@ -395,16 +396,20 @@ pub fn verify_repro(
                 ),
             };
         }
+        let unpatched_cache = needs_cargo_target
+            .then(|| head_guard.acquire_build_cache())
+            .flatten();
         let unpatched_container = container_name(run_id, &proposal.finding_id, "head-clean");
         let unpatched_res = run_test_command(
             head_guard.path(),
-            head_cache.as_ref().map(|c| c.path()),
+            unpatched_cache.as_ref().map(|c| c.path()),
             &cmd_str,
             effective_sandbox,
             sandbox_image,
             remaining,
             &unpatched_container,
         );
+        drop(unpatched_cache);
         if unpatched_res.exit_code != 0 || unpatched_res.infra_or_compile_error {
             return ReproOutcome {
                 verified: false,

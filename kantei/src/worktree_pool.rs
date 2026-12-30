@@ -57,6 +57,8 @@ impl Drop for SlotLock {
 pub struct BuildCacheLease {
     root: PathBuf,
     path: PathBuf,
+    lock_path: PathBuf,
+    ephemeral: bool,
     policy: ReproCachePolicy,
     lock: Option<SlotLock>,
 }
@@ -69,15 +71,20 @@ impl BuildCacheLease {
 
 impl Drop for BuildCacheLease {
     fn drop(&mut self) {
-        touch_marker(&self.path.join(REPRO_LAST_USED_MARKER));
-        drop(self.lock.take());
+        if self.ephemeral {
+            let _ = std::fs::remove_dir_all(&self.path);
+            let _ = std::fs::remove_file(&self.lock_path);
+            drop(self.lock.take());
+        } else {
+            touch_marker(&self.path.join(REPRO_LAST_USED_MARKER));
+            drop(self.lock.take());
+        }
         prune_repro_targets(&self.root, self.policy);
     }
 }
 
 pub struct WorktreeLease {
     repo: PathBuf,
-    kind: String,
     path: PathBuf,
     lock: Option<SlotLock>,
 }
@@ -92,12 +99,7 @@ impl WorktreeLease {
     pub fn acquire_build_cache(&self) -> Option<BuildCacheLease> {
         self.lock.as_ref()?;
         let repro_root = stage_cache::kantei_cache_root()?.join("repro-targets");
-        acquire_build_cache_in(
-            &self.repo,
-            &self.kind,
-            &repro_root,
-            ReproCachePolicy::default(),
-        )
+        acquire_build_cache_in(&self.repo, &repro_root, ReproCachePolicy::default())
     }
 }
 
@@ -153,7 +155,6 @@ fn touch_marker(marker: &Path) {
 
 pub fn acquire_build_cache_in(
     repo: &Path,
-    kind: &str,
     repro_root: &Path,
     policy: ReproCachePolicy,
 ) -> Option<BuildCacheLease> {
@@ -166,7 +167,7 @@ pub fn acquire_build_cache_in(
     let repo_key = &common_hash[..16];
 
     for slot in 0..MAX_POOL_SLOTS {
-        let dir_name = format!("{repo_key}-{kind}-slot-{slot}");
+        let dir_name = format!("{repo_key}-slot-{slot}");
         let lock_path = repro_root.join(format!(".{dir_name}.lock"));
         let Ok(file) = OpenOptions::new()
             .create(true)
@@ -193,6 +194,10 @@ pub fn acquire_build_cache_in(
             return Some(BuildCacheLease {
                 root: repro_root.to_path_buf(),
                 path: slot_dir,
+                lock_path,
+                // Keep at most one persistent target dir (slot-0) per repo;
+                // concurrent overflow slots are disposable and removed on drop.
+                ephemeral: slot > 0,
                 policy,
                 lock: Some(lock),
             });
@@ -559,7 +564,6 @@ pub fn acquire_slot_in(
                 create_detached_worktree_at(&repo_canon, &slot_path, sha, deadline)?;
                 return Ok(WorktreeLease {
                     repo: repo_canon,
-                    kind: kind.to_string(),
                     path: slot_path,
                     lock: Some(lock),
                 });
@@ -588,7 +592,6 @@ pub(crate) fn acquire_ephemeral_in(
     create_detached_worktree_at(repo_canon, &wt_path, sha, deadline)?;
     Ok(WorktreeLease {
         repo: repo_canon.to_path_buf(),
-        kind: kind.to_string(),
         path: wt_path,
         lock: None,
     })
@@ -691,14 +694,13 @@ pub(crate) mod tests {
         assert_ne!(lease0.path(), lease1.path());
         let repro_root = repo.join(".repro-cache-test");
         let cache0 =
-            acquire_build_cache_in(&repo, "gates", &repro_root, ReproCachePolicy::default())
-                .unwrap();
+            acquire_build_cache_in(&repo, &repro_root, ReproCachePolicy::default()).unwrap();
         let cache1 =
-            acquire_build_cache_in(&repo, "gates", &repro_root, ReproCachePolicy::default())
-                .unwrap();
+            acquire_build_cache_in(&repo, &repro_root, ReproCachePolicy::default()).unwrap();
         let cache0_path = cache0.path().to_path_buf();
+        let cache1_path = cache1.path().to_path_buf();
         assert!(!cache0_path.starts_with(lease0.path()));
-        assert_ne!(cache0_path, cache1.path());
+        assert_ne!(cache0_path, cache1_path);
 
         drop(cache0);
         drop(lease0);
@@ -706,11 +708,14 @@ pub(crate) mod tests {
         let lease_reused = acquire_slot_in(&repo, &pool_root, "gates", &sha2, None).unwrap();
         assert!(lease_reused.path().ends_with("kantei-gates-slot-0"));
         let cache_reused =
-            acquire_build_cache_in(&repo, "gates", &repro_root, ReproCachePolicy::default())
-                .unwrap();
+            acquire_build_cache_in(&repo, &repro_root, ReproCachePolicy::default()).unwrap();
         assert_eq!(cache0_path, cache_reused.path());
         drop(cache_reused);
         drop(cache1);
+        assert!(
+            !cache1_path.exists(),
+            "disposable concurrent overflow slot must be removed on drop"
+        );
         drop(lease_reused);
         drop(lease1);
 
@@ -778,18 +783,21 @@ pub(crate) mod tests {
             max_bytes: 1024 * 1024,
         };
 
-        let lease_main = acquire_build_cache_in(&repo, "repro-head", &repro_root, policy).unwrap();
+        let lease_main = acquire_build_cache_in(&repo, &repro_root, policy).unwrap();
         let main_slot = lease_main.path().to_path_buf();
-        // Concurrent acquisition from a linked worktree gets slot-1 instead of contending.
-        let lease_linked_concurrent =
-            acquire_build_cache_in(&linked, "repro-head", &repro_root, policy).unwrap();
-        assert_ne!(main_slot, lease_linked_concurrent.path());
+        // Concurrent acquisition from a linked worktree gets disposable slot-1 instead of contending.
+        let lease_linked_concurrent = acquire_build_cache_in(&linked, &repro_root, policy).unwrap();
+        let overflow_slot = lease_linked_concurrent.path().to_path_buf();
+        assert_ne!(main_slot, overflow_slot);
         drop(lease_linked_concurrent);
+        assert!(
+            !overflow_slot.exists(),
+            "concurrent overflow slot should be deleted immediately on drop"
+        );
         drop(lease_main);
 
-        // Once released, the linked worktree reuses the same slot-0 as the main repo.
-        let lease_linked =
-            acquire_build_cache_in(&linked, "repro-head", &repro_root, policy).unwrap();
+        // Once released, the linked worktree reuses the single persistent slot-0.
+        let lease_linked = acquire_build_cache_in(&linked, &repro_root, policy).unwrap();
         assert_eq!(main_slot, lease_linked.path());
         drop(lease_linked);
 
@@ -859,8 +867,7 @@ pub(crate) mod tests {
             max_age: Duration::from_secs(3600),
             max_bytes: 250,
         };
-        let active =
-            acquire_build_cache_in(&repo, "repro-head", &repro_root, active_policy).unwrap();
+        let active = acquire_build_cache_in(&repo, &repro_root, active_policy).unwrap();
         std::fs::write(active.path().join("big.bin"), vec![3u8; 200]).unwrap();
 
         prune_repro_targets(&repro_root, active_policy);

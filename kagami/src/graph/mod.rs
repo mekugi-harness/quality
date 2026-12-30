@@ -273,7 +273,10 @@ fn load_extracts(
 ) -> (Vec<FileExtract>, Vec<ManifestEntry>) {
     // A scoped Git query can reuse individual blobs without decoding cache.bin.
     let prev_cache = store
-        .filter(|s| !matches!(build, BuildKind::Scoped) || s.shared_blobs_dir().is_none())
+        .filter(|s| {
+            s.uses_checkout_cache()
+                && (!matches!(build, BuildKind::Scoped) || s.shared_blobs_dir().is_none())
+        })
         .map(CacheStore::load);
     let loaded = std::time::Instant::now();
     let md_fp_hash = *blake3::hash(md_fp).as_bytes();

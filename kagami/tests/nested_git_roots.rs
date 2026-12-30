@@ -426,12 +426,17 @@ pub fn compute_metric_copy(vals: &[i32], offset: i32) -> i32 {
         "target_fn called by wt_caller must remain live: {}",
         dead_json
     );
-    // Cache isolation: externalized worktree cache has binary cache files; parent cache and working trees untouched.
+    // Cache isolation: linked worktrees reuse shared blobs without creating per-worktree checkout caches;
+    // parent cache and working trees stay untouched.
     let wt_store = CacheStore::new(&wt);
     let parent_store = CacheStore::new(&parent);
     assert!(
-        wt_store.cache_path().exists() && wt_store.graph_path().exists(),
-        "expected isolated externalized cache for worktree"
+        wt_store.shared_blobs_dir().is_some_and(|d| d.is_dir()),
+        "expected linked worktree to populate shared blob cache"
+    );
+    assert!(
+        !wt_store.dir().exists(),
+        "linked worktree must not create a per-worktree checkout cache"
     );
     assert!(
         !wt.join(".kagami").exists() && !parent.join(".kagami").exists(),
@@ -2680,16 +2685,19 @@ fn test_review_round7_dir_glob_parent_agreement_symlink_prefix_and_whole_checkou
         "first whole-checkout blast-radius failed: {}",
         String::from_utf8_lossy(&blast_warm_1.stderr)
     );
-    let graph_bin = CacheStore::new(&wt1).graph_path().to_path_buf();
+    let wt1_store = CacheStore::new(&wt1);
     assert!(
-        graph_bin.exists(),
-        "expected whole-checkout blast-radius to create externalized graph.bin"
+        !wt1_store.dir().exists(),
+        "linked worktree blast-radius must not create per-worktree checkout cache"
+    );
+    assert!(
+        wt1_store.shared_blobs_dir().is_some_and(|d| d.is_dir()),
+        "linked worktree blast-radius should populate shared blob cache"
     );
     assert!(
         !wt1.join(".kagami").exists(),
         "working tree must not receive in-tree .kagami/ writes"
     );
-    let mtime_1 = fs::metadata(&graph_bin).unwrap().modified().unwrap();
     let blast_warm_2 = Command::new(bin)
         .current_dir(&parent)
         .args([
@@ -2704,10 +2712,9 @@ fn test_review_round7_dir_glob_parent_agreement_symlink_prefix_and_whole_checkou
         .output()
         .unwrap();
     assert!(blast_warm_2.status.success());
-    let mtime_2 = fs::metadata(&graph_bin).unwrap().modified().unwrap();
     assert_eq!(
-        mtime_1, mtime_2,
-        "repeated whole-checkout blast-radius should reuse .kagami/graph.bin without rewriting it"
+        blast_warm_1.stdout, blast_warm_2.stdout,
+        "repeated linked-worktree blast-radius should produce identical output"
     );
 
     // 4. When a whole-checkout glob matches vendored files inside the checkout, preserve explicit

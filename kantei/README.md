@@ -249,12 +249,13 @@ source = "src"
   `$XDG_CACHE_HOME/kantei/worktrees/`. Kantei removes each checkout and
   its Git registration before unlocking the path. External caches and
   symlink targets survive; files inside the checkout do not.
-  Local Rust repros share locked Cargo target slots per repository
-  (`git-common-dir`) in `$XDG_CACHE_HOME/kantei/repro-targets/` (default
-  `~/.cache/kantei/repro-targets/`). Head and base never share a slot.
-  Kantei automatically prunes unlocked target slots for deleted repos,
-  slots unused for 7 days, and least-recently-used slots above 4 GiB
-  (configurable via `KANTEI_REPRO_CACHE_MAX_BYTES`).
+  Local Rust repros keep at most one persistent Cargo target directory
+  per repository (`git-common-dir`) in
+  `$XDG_CACHE_HOME/kantei/repro-targets/` (default
+  `~/.cache/kantei/repro-targets/`); concurrent overflow slots are
+  disposable and deleted on drop. Kantei also prunes target dirs for
+  deleted repos, slots unused for 7 days, and least-recently-used slots
+  above 4 GiB (configurable via `KANTEI_REPRO_CACHE_MAX_BYTES`).
   In CI (`--sandbox auto` with `CI=true/1`, or `--sandbox container`),
   repro verification and static gates run in ephemeral `--network none`
   Docker containers. UI audits and `[togi]` builds always run on the host.
