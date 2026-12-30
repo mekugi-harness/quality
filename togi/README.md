@@ -127,12 +127,16 @@ all. States that were `partly` rendered or `blank` do not change the exit
 status. `--report-only` exits 0 for findings and unrendered states alike.
 `--format json` prints the findings and coverage for scripts.
 
-So read the coverage line as well as the findings. `partly` means that a
-script or a story's scripted interaction failed or did not finish, and
-`blank` means that nothing was painted, so nothing was checked. Story tests
-that measure the page, for example through `getBoundingClientRect`, often
-end up as `partly`: the simulated DOM has no layout while JavaScript runs,
-so they read zero.
+Read the coverage line as well as the findings. A `partly` rendered state
+still gets checked, but a script or story interaction failed or timed out.
+A `blank` state painted nothing and was skipped. Blanks are a subset of
+the rendered and partial counts. A component can be hidden at one width
+and visible at another.
+
+If a story interaction fails or times out, togi tries it again in a fresh
+worker with layout measurements enabled. It uses the new snapshot only
+if the interaction completes. The interaction runs at the first width;
+togi then resizes the page to capture the other widths.
 
 An app is checked once its page has stopped changing for a moment. On a very
 busy machine a slow page can be checked too early, so avoid running togi next
@@ -197,15 +201,17 @@ how many defects togi misses.
   A label reference can exist but point to empty content. Contrast checks
   skip uncertain backgrounds and can miss inline text. Text strokes and
   hidden content that the layout engine ignores can cause false alarms.
-- Scripts can read the viewport size, but measurements of individual
-  elements return zeros. Canvas text widths are estimates. Check popovers,
-  virtual lists and diagrams in the live app, not just the captured HTML.
+- On the first pass scripts can read the viewport size but not individual
+  box sizes. Story retries use Blitz for geometry, selected computed
+  styles and viewport intersections. Canvas text widths are estimates.
+  Open popovers are laid out in the document, not a browser top layer.
+  Check virtual lists, popovers and diagrams in the live app too.
 - Focus checks model keyboard navigation. They match `:focus-visible` as
   `:focus` and enable `data-keyboard-focus` on the root while probing
   controls. Custom keyboard handlers and focus traps do not run.
 - Scaling and rotation are ignored. Pointer states are not visited.
 - A build is code: togi runs its JavaScript in Bun with your permissions.
-  Page requests are refused, but this is not a sandbox. Only check builds
+  Fetches are limited to build files. This is not a sandbox. Only check builds
   you trust.
 
 ## Development
@@ -216,6 +222,9 @@ just bundle         # after changing the snapshot worker or its patches
 ```
 
 See [Contributing](../CONTRIBUTING.md) for worker builds and releases.
+The worker includes [Mediabunny](https://github.com/Vanilagy/mediabunny)
+for video metadata. Its [source](https://www.npmjs.com/package/mediabunny/v/1.66.8)
+is available under the [MPL 2.0](https://mozilla.org/MPL/2.0/).
 
 Every rule has a fixture in `src/fixtures.rs` with a defect it must report
 and near misses it must leave alone. Add the near miss first when you fix a

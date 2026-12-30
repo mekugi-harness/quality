@@ -152,6 +152,23 @@ fn check(args: &CheckArgs) -> Result<ExitCode> {
                 })
                 .collect()
         });
+    // Blank is a layout result, not an extra snapshot status. Point out
+    // responsive differences without guessing whether they are intentional.
+    let snapshots = || states.iter().filter(|s| !s.html.is_empty());
+    let mut painted = std::collections::HashMap::new();
+    for (state, result) in snapshots().zip(&checked) {
+        if result.blank.is_none() {
+            painted.entry(&state.id).or_insert(state.width);
+        }
+    }
+    let mut checked = checked;
+    for (state, result) in snapshots().zip(&mut checked) {
+        if let Some(blank) = &mut result.blank
+            && let Some(width) = painted.get(&state.id)
+        {
+            blank.push_str(&format!(" (visible at {width}px)"));
+        }
+    }
     let mut findings = merge(checked, &mut coverage);
     let accepted = allow::load(args.config.as_deref())?.apply(&mut findings);
     if let Some(source) = &args.source {

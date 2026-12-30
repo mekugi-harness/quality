@@ -7,7 +7,7 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -37,28 +37,40 @@ pub struct State {
     css: Vec<Sheet>,
 }
 
+#[derive(Deserialize)]
+struct Measurement {
+    width: u32,
+    properties: Vec<String>,
+    html: String,
+    css: Vec<Sheet>,
+}
+
 impl State {
     pub fn document(&self) -> String {
-        let mut document = String::from("<!doctype html>");
-        // Scripts put attributes on `<head>`, so only its end tag is fixed text.
-        let Some((head, body)) = self.html.split_once("</head>") else {
-            document.push_str(&self.html);
-            return document;
-        };
-        document.push_str(head);
-        for sheet in &self.css {
-            match &sheet.href {
-                Some(href) => write!(document, "<link rel=\"stylesheet\" href=\"{href}\">"),
-                None => write!(document, "<style>{}</style>", sheet.text),
-            }
-            .unwrap();
-        }
-        // Transitions would otherwise freeze on their first frame.
-        document.push_str("<style>*,*::before,*::after{transition:none!important;animation-duration:0s!important;animation-delay:0s!important;animation-fill-mode:both!important}</style>");
-        document.push_str("</head>");
-        document.push_str(body);
-        document
+        document(&self.html, &self.css)
     }
+}
+
+fn document(html: &str, css: &[Sheet]) -> String {
+    let mut document = String::from("<!doctype html>");
+    // Scripts put attributes on `<head>`, so only its end tag is fixed text.
+    let Some((head, body)) = html.split_once("</head>") else {
+        document.push_str(html);
+        return document;
+    };
+    document.push_str(head);
+    for sheet in css {
+        match &sheet.href {
+            Some(href) => write!(document, "<link rel=\"stylesheet\" href=\"{href}\">"),
+            None => write!(document, "<style>{}</style>", sheet.text),
+        }
+        .unwrap();
+    }
+    // Transitions would otherwise freeze on their first frame.
+    document.push_str("<style>*,*::before,*::after{transition:none!important;animation-duration:0s!important;animation-delay:0s!important;animation-fill-mode:both!important}</style>");
+    document.push_str("</head>");
+    document.push_str(body);
+    document
 }
 
 /// Reads the documents written by an earlier `--dump`, to try rule changes
@@ -138,16 +150,18 @@ pub fn take(root: &Path, args: &CheckArgs, dark: bool) -> Result<Vec<State>> {
     };
     let script = std::env::temp_dir().join(format!("togi-{}.js", std::process::id()));
     std::fs::write(&script, RUNTIME)?;
-    let render = |batches: &[Vec<serde_json::Value>]| -> Result<Vec<State>> {
+    let render = |batches: &[Vec<serde_json::Value>], measure: bool| -> Result<Vec<State>> {
         let results: Vec<Result<Vec<State>>> = batches
             .par_iter()
             .map(|entries| {
                 let job = serde_json::json!({
                     "root": root, "mode": if storybook { "storybook" } else { "app" }, "entries": entries,
-                    "widths": args.widths, "height": args.height, "dark": dark, "timeoutMs": 5000,
+                    "measure": measure, "widths": args.widths, "height": args.height, "dark": dark,
+                    // The story clock includes time spent waiting on synchronous layouts.
+                    "timeoutMs": if measure { 15000 } else { 5000 },
                 });
                 let limit = STARTUP + PER_STORY * entries.len() as u32;
-                let (mut states, trouble) = run_batch(&script, &job.to_string(), limit)?;
+                let (mut states, trouble) = run_batch(&script, job, limit)?;
                 states.extend(missing(entries, &args.widths, &states, &trouble));
                 Ok(states)
             })
@@ -158,10 +172,11 @@ pub fn take(root: &Path, args: &CheckArgs, dark: bool) -> Result<Vec<State>> {
         }
         Ok(states)
     };
-    let mut states = render(&batches)?;
-    // A story can stall on what the stories before it left behind, so give each
-    // one that timed out a worker of its own.
-    let late = |state: &State| state.status == "timeout";
+    let mut states = render(&batches, false)?;
+    // Most stories need no synchronous layout. Retry failed interactions in
+    // isolation with live measurements, retaining the first snapshot if the
+    // second attempt cannot finish.
+    let late = |state: &State| matches!(state.status.as_str(), "timeout" | "play-failed");
     let again: HashSet<String> = states
         .iter()
         .filter(|s| late(s))
@@ -174,8 +189,19 @@ pub fn take(root: &Path, args: &CheckArgs, dark: bool) -> Result<Vec<State>> {
             .filter(|entry| entry["id"].as_str().is_some_and(|id| again.contains(id)))
             .map(|entry| vec![entry])
             .collect();
-        states.retain(|state| !late(state));
-        states.extend(render(&alone)?);
+        let mut retries = render(&alone, true)?;
+        if std::env::var_os("TOGI_DEBUG").is_some() {
+            for state in retries.iter().filter(|s| s.status != "rendered") {
+                eprintln!(
+                    "retry {} @{}px: {} {}",
+                    state.id, state.width, state.status, state.note
+                );
+            }
+        }
+        retries.retain(|s| s.status == "rendered" && !s.html.is_empty());
+        let recovered: HashSet<_> = retries.iter().map(|s| (s.id.as_str(), s.width)).collect();
+        states.retain(|s| !recovered.contains(&(s.id.as_str(), s.width)));
+        states.extend(retries);
     }
     let _ = std::fs::remove_file(&script);
     // Restore original story order so layout chunks group sibling stories and
@@ -217,25 +243,64 @@ fn missing(
 }
 
 /// Runs one worker. Returns what it rendered and how it ended.
-fn run_batch(script: &Path, job: &str, limit: Duration) -> Result<(Vec<State>, String)> {
+fn run_batch(
+    script: &Path,
+    config: serde_json::Value,
+    limit: Duration,
+) -> Result<(Vec<State>, String)> {
+    let job = config.to_string();
     let mut child = Command::new("bun")
         .arg(script)
+        .arg(job.len().to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
         .context("cannot start bun; install it from https://bun.sh")?;
-    // A worker that dies early closes its input; its exit status says why.
-    let _ = child
-        .stdin
-        .take()
-        .expect("piped stdin")
-        .write_all(job.as_bytes());
-    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut input = child.stdin.take().expect("piped stdin");
+    let stdout = child.stdout.take().expect("piped stdout");
     let reader = std::thread::spawn(move || {
-        let mut bytes = vec![];
-        let _ = stdout.read_to_end(&mut bytes);
-        bytes
+        let _ = input.write_all(job.as_bytes());
+        let measurements = config["measure"] == true;
+        let cache =
+            crate::layout::BuildCache::new(Path::new(config["root"].as_str().unwrap_or_default()));
+        let fonts = std::cell::OnceCell::new();
+        let mut states = Vec::new();
+        // Ignore incomplete final records after a timeout or a worker crash.
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(request) = line.strip_prefix("measure ") {
+                // A malformed synchronous request must close the channel.
+                // Skipping it like a truncated snapshot would deadlock Bun.
+                let Ok(request) = serde_json::from_str::<Measurement>(request) else {
+                    break;
+                };
+                if !measurements {
+                    break;
+                }
+                let boxes = crate::layout::measure(
+                    &document(&request.html, &request.css),
+                    &cache,
+                    (
+                        request.width,
+                        config["height"].as_u64().unwrap_or(800) as u32,
+                    ),
+                    config["dark"] == true,
+                    fonts.get_or_init(Default::default),
+                    &request.properties,
+                );
+                let bytes = boxes.to_string();
+                if input
+                    .write_all(&(bytes.len() as u32).to_le_bytes())
+                    .is_err()
+                    || input.write_all(bytes.as_bytes()).is_err()
+                {
+                    break;
+                }
+            } else if let Ok(state) = serde_json::from_str::<State>(&line) {
+                states.push(state);
+            }
+        }
+        states
     });
     let deadline = Instant::now() + limit;
     let trouble = loop {
@@ -249,12 +314,7 @@ fn run_batch(script: &Path, job: &str, limit: Duration) -> Result<(Vec<State>, S
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let bytes = reader.join().expect("reading does not panic");
-    // A killed worker can leave its last line cut short.
-    let states = String::from_utf8_lossy(&bytes)
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
+    let states = reader.join().expect("snapshot worker reader panicked");
     Ok((states, trouble))
 }
 
@@ -269,7 +329,7 @@ mod tests {
             limit.as_millis()
         ));
         std::fs::write(&file, script).unwrap();
-        let (states, trouble) = run_batch(&file, "{}", limit).unwrap();
+        let (states, trouble) = run_batch(&file, serde_json::json!({}), limit).unwrap();
         std::fs::remove_file(&file).unwrap();
         let entries = [
             serde_json::json!({"id": "/ok"}),
@@ -340,8 +400,7 @@ mod tests {
             "mode": "app", "entries": [{"id": "/"}], "root": root, "timeoutMs": 1500,
             "widths": [1280, 390, 1280], "height": 800, "dark": true,
         });
-        let (states, trouble) =
-            run_batch(&script, &job.to_string(), Duration::from_secs(20)).unwrap();
+        let (states, trouble) = run_batch(&script, job, Duration::from_secs(20)).unwrap();
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(states.len(), 3, "{trouble}");
         for state in states {
@@ -362,6 +421,68 @@ mod tests {
             assert!(html.contains("p{color:red}"));
             assert!(!html.contains("Ignored"));
         }
+    }
+
+    #[test]
+    fn measures_live_boxes_and_preserves_only_open_popovers() {
+        let root = std::env::temp_dir().join(format!("togi-layout-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("index.html"),
+            r#"<!doctype html><html><head>
+        <style>section { width: 50vw; height: 30px; --tone: red }</style></head>
+        <body><section popover="manual">Open</section><aside popover="manual">Closed</aside>
+        <input type="range" min="0" max="10" step="0.5" value="3"><textarea disabled></textarea>
+        <script>
+        const el = document.querySelector('section'), data = document.body.dataset;
+        const slider = document.querySelector('input');
+        slider.stepUp(3);
+        data.slider = slider.value;
+        data.enabled = document.querySelectorAll('input:enabled,textarea:enabled').length;
+        data.mode = document.compatMode;
+        const sizes = [el.clientWidth];
+        el.showPopover();
+        sizes.push(el.clientWidth);
+        el.hidePopover();
+        sizes.push(el.clientWidth);
+        el.showPopover();
+        sizes.push(el.clientWidth);
+        data.sizes = sizes.join(',');
+        data.initial = el.clientWidth;
+        data.tone = getComputedStyle(el).getPropertyValue('--tone').trim();
+        el.style.width = '80px';
+        data.resized = el.getBoundingClientRect().width;
+        new IntersectionObserver(([entry]) => data.visible = entry.isIntersecting).observe(el);
+        const closed = document.querySelector('aside');
+        closed.showPopover();
+        closed.hidePopover();
+        </script></body></html>"#,
+        )
+        .unwrap();
+        let script = root.join("runtime.js");
+        std::fs::write(&script, RUNTIME).unwrap();
+        let job = serde_json::json!({
+            "mode":"app", "entries":[{"id":"/"}], "root":root, "timeoutMs":2000,
+            "measure":true, "widths":[640], "height":480, "dark":false,
+        });
+        let (states, trouble) = run_batch(&script, job, Duration::from_secs(20)).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(states.len(), 1, "{trouble}");
+        let html = states[0].document();
+        for expected in [
+            r#"data-slider="4.5""#,
+            r#"data-enabled="1""#,
+            r#"data-mode="CSS1Compat""#,
+            r#"data-sizes="0,320,0,320""#,
+            r#"data-initial="320""#,
+            r#"data-resized="80""#,
+            r#"data-visible="true""#,
+            r#"data-tone="red""#,
+            r#"<aside popover="manual">Closed"#,
+        ] {
+            assert!(html.contains(expected), "missing {expected}: {html}");
+        }
+        assert!(!html.contains("<section popover") && !html.contains("data-togi-measure"));
     }
 
     #[test]
