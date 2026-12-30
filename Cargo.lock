@@ -1098,7 +1098,7 @@ dependencies = [
 
 [[package]]
 name = "kagami"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1127,7 +1127,7 @@ dependencies = [
 
 [[package]]
 name = "kantei"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2466,7 +2466,7 @@ dependencies = [
 
 [[package]]
 name = "togi"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "blitz-dom",
@@ -2489,7 +2489,7 @@ dependencies = [
 
 [[package]]
 name = "togi-report"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "serde",
  "serde_json",
