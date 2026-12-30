@@ -5,7 +5,7 @@ use crate::CheckArgs;
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -99,6 +99,7 @@ pub fn take(root: &Path, args: &CheckArgs, dark: bool) -> Result<Vec<State>> {
         );
     }
     let wanted = |id: &str| args.filter.as_deref().is_none_or(|text| id.contains(text));
+    let mut story_order: HashMap<String, usize> = HashMap::new();
     let batches: Vec<Vec<serde_json::Value>> = if storybook {
         let index: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("index.json"))?)?;
@@ -110,12 +111,29 @@ pub fn take(root: &Path, args: &CheckArgs, dark: bool) -> Result<Vec<State>> {
             .filter(|entry| entry["type"] == "story" && entry["id"].as_str().is_some_and(wanted))
             .cloned()
             .collect();
-        stories.chunks(BATCH).map(<[_]>::to_vec).collect()
+        for (i, story) in stories.iter().enumerate() {
+            if let Some(id) = story["id"].as_str() {
+                story_order.insert(id.to_string(), i);
+            }
+        }
+        // Interleave stories across workers so slow or timing-out stories from
+        // the same component run in parallel instead of stalling one batch.
+        let workers = rayon::current_num_threads().max(1);
+        let num_batches = stories.len().div_ceil(BATCH).min(workers * 2).max(1);
+        let mut buckets: Vec<Vec<serde_json::Value>> = vec![Vec::new(); num_batches];
+        for (i, story) in stories.into_iter().enumerate() {
+            buckets[i % num_batches].push(story);
+        }
+        buckets.into_iter().filter(|b| !b.is_empty()).collect()
     } else {
         args.routes
             .iter()
             .filter(|route| wanted(route))
-            .map(|route| vec![serde_json::json!({ "id": route, "title": "", "name": route })])
+            .enumerate()
+            .map(|(i, route)| {
+                story_order.insert(route.clone(), i);
+                vec![serde_json::json!({ "id": route, "title": "", "name": route })]
+            })
             .collect()
     };
     let script = std::env::temp_dir().join(format!("togi-{}.js", std::process::id()));
@@ -160,6 +178,17 @@ pub fn take(root: &Path, args: &CheckArgs, dark: bool) -> Result<Vec<State>> {
         states.extend(render(&alone)?);
     }
     let _ = std::fs::remove_file(&script);
+    // Restore original story order so layout chunks group sibling stories and
+    // report ordering stays deterministic.
+    states.sort_by_key(|state| {
+        (
+            story_order.get(&state.id).copied().unwrap_or(usize::MAX),
+            args.widths
+                .iter()
+                .position(|&w| w == state.width)
+                .unwrap_or(usize::MAX),
+        )
+    });
     Ok(states)
 }
 

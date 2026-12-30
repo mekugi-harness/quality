@@ -46,7 +46,7 @@ pub struct CheckArgs {
     widths: Vec<u32>,
     #[arg(long, default_value_t = 800)]
     height: u32,
-    /// Parallel snapshots or layouts. Defaults to half the cores, at most 3.
+    /// Parallel snapshots or layouts. Defaults to up to 6 for snapshots and all cores for layout.
     #[arg(long)]
     workers: Option<NonZeroUsize>,
     /// Colour scheme reported to the page.
@@ -95,18 +95,7 @@ fn run() -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Check(args) => {
-            // Each Bun worker loads a whole application. Layout is CPU-heavy
-            // too, so keep both phases in the same pool on shared machines.
-            let workers = args.workers.map_or_else(
-                || std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2).min(3)),
-                NonZeroUsize::get,
-            );
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(workers)
-                .build()?
-                .install(|| check(&args))
-        }
+        Command::Check(args) => check(&args),
     }
 }
 
@@ -123,9 +112,15 @@ fn check(args: &CheckArgs) -> Result<ExitCode> {
         .map(|id| Rule::from_id(id).with_context(|| format!("unknown rule {id}")))
         .collect::<Result<_>>()?;
     let dark = args.scheme == "dark";
+    let avail = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    let snap_workers = args.workers.map_or_else(|| avail.min(6), NonZeroUsize::get);
+    let layout_workers = args.workers.map_or(avail, NonZeroUsize::get);
     let states = match &args.replay {
         Some(dir) => snapshot::replay(dir)?,
-        None => snapshot::take(&root, args, dark)?,
+        None => rayon::ThreadPoolBuilder::new()
+            .num_threads(snap_workers)
+            .build()?
+            .install(|| snapshot::take(&root, args, dark))?,
     };
     if states.is_empty() {
         bail!("nothing to render in {}", root.display());
@@ -134,24 +129,29 @@ fn check(args: &CheckArgs) -> Result<ExitCode> {
     let checker = Checker {
         height: args.height,
         dump: args.dump.as_deref(),
-        root: &root,
+        cache: layout::BuildCache::new(&root),
         dark,
         only: &only,
         fonts: blitz_dom::FontContext::default(),
     };
     // Stories of one component sit together, so a chunk shares what it has
     // already focused. Merging in order keeps every run's report the same.
-    let checked: Vec<Checked> = states
-        .par_chunks(12)
-        .flat_map_iter(|chunk| {
-            let checker = &checker;
-            let mut focused = HashSet::new();
-            chunk
-                .iter()
-                .filter(|state| !state.html.is_empty())
-                .map(move |state| checker.state(state, &mut focused))
-        })
-        .collect();
+    let checked: Vec<Checked> = rayon::ThreadPoolBuilder::new()
+        .num_threads(layout_workers)
+        .build()?
+        .install(|| {
+            states
+                .par_chunks(12)
+                .flat_map_iter(|chunk| {
+                    let checker = &checker;
+                    let mut focused = HashSet::new();
+                    chunk
+                        .iter()
+                        .filter(|state| !state.html.is_empty())
+                        .map(move |state| checker.state(state, &mut focused))
+                })
+                .collect()
+        });
     let mut findings = merge(checked, &mut coverage);
     let accepted = allow::load(args.config.as_deref())?.apply(&mut findings);
     if let Some(source) = &args.source {
@@ -213,7 +213,7 @@ fn add(target: &mut BTreeMap<Key, Finding>, key: Key, finding: Finding) {
 struct Checker<'a> {
     height: u32,
     dump: Option<&'a Path>,
-    root: &'a Path,
+    cache: std::sync::Arc<layout::BuildCache>,
     dark: bool,
     only: &'a [Rule],
     fonts: blitz_dom::FontContext,
@@ -233,9 +233,9 @@ impl Checker<'_> {
         let (width, height) = (state.width, self.height);
         let document = state.document();
         let render = |height| {
-            layout::render(
+            layout::render_cached(
                 &document,
-                self.root,
+                &self.cache,
                 (width, height),
                 self.dark,
                 &self.fonts,

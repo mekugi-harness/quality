@@ -1,11 +1,14 @@
 //! Finds where a rendered class list was written.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub struct Index {
     files: Vec<(String, String)>,
     stories: Vec<String>,
+    token_files: RefCell<HashMap<String, Vec<usize>>>,
+    locate_cache: RefCell<HashMap<String, Option<String>>>,
 }
 
 const EXTENSIONS: &[&str] = &[
@@ -38,7 +41,41 @@ impl Index {
         Index {
             files,
             stories: stories.into_iter().map(|(_, text)| text).collect(),
+            token_files: RefCell::new(HashMap::new()),
+            locate_cache: RefCell::new(HashMap::new()),
         }
+    }
+
+    fn files_with(&self, token: &str) -> Vec<usize> {
+        if let Some(hit) = self.token_files.borrow().get(token) {
+            return hit.clone();
+        }
+        let ids: Vec<usize> = self
+            .files
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, text))| text.contains(token).then_some(i))
+            .collect();
+        self.token_files
+            .borrow_mut()
+            .insert(token.to_string(), ids.clone());
+        ids
+    }
+
+    fn candidate_files(&self, tokens: &[&str]) -> Vec<usize> {
+        let mut lists: Vec<Vec<usize>> = tokens.iter().map(|t| self.files_with(t)).collect();
+        lists.sort_unstable_by_key(Vec::len);
+        let Some((first, rest)) = lists.split_first() else {
+            return vec![];
+        };
+        if first.is_empty() {
+            return vec![];
+        }
+        first
+            .iter()
+            .copied()
+            .filter(|id| rest.iter().all(|other| other.binary_search(id).is_ok()))
+            .collect()
     }
 
     /// Whether the class list was written in a story and nowhere else, so the
@@ -51,19 +88,34 @@ impl Index {
                 .stories
                 .iter()
                 .any(|text| text.contains(&classes.join(" ")))
-            && !self.files.iter().any(|(_, text)| composes(text, &classes))
+            && !self
+                .candidate_files(&classes)
+                .into_iter()
+                .any(|i| composes(&self.files[i].1, &classes))
     }
 
     /// The line sharing the longest run of consecutive classes with the element.
     /// Component helpers merge class lists, so an exact match is not required.
     pub fn locate(&self, class: &str) -> Option<String> {
+        if let Some(cached) = self.locate_cache.borrow().get(class) {
+            return cached.clone();
+        }
+        let result = self.locate_uncached(class);
+        self.locate_cache
+            .borrow_mut()
+            .insert(class.to_string(), result.clone());
+        result
+    }
+
+    fn locate_uncached(&self, class: &str) -> Option<String> {
         let classes = without_scopes(class);
         // A class with its own CSS rule names its owner directly.
         for class in &classes {
-            for (path, text) in &self.files {
-                let rule = text
-                    .find(&format!(".{class} {{"))
-                    .or_else(|| text.find(&format!(".{class},")));
+            let brace = format!(".{class} {{");
+            let comma = format!(".{class},");
+            for i in self.files_with(class) {
+                let (path, text) = &self.files[i];
+                let rule = text.find(&brace).or_else(|| text.find(&comma));
                 if let Some(at) = rule {
                     return Some(format!("{path}:{}", text[..at].matches('\n').count() + 1));
                 }
@@ -76,11 +128,19 @@ impl Index {
                 if length < 3 && needle.len() < 12 && length < classes.len() {
                     continue;
                 }
+                let candidates = self.candidate_files(run);
+                if candidates.is_empty() {
+                    continue;
+                }
                 let mut found = None;
                 let mut total = 0;
-                for (path, text) in &self.files {
+                'files: for i in candidates {
+                    let (path, text) = &self.files[i];
                     for (at, _) in text.match_indices(&needle) {
                         total += 1;
+                        if total > 8 {
+                            break 'files;
+                        }
                         found.get_or_insert_with(|| {
                             format!("{path}:{}", text[..at].matches('\n').count() + 1)
                         });
@@ -141,6 +201,8 @@ mod tests {
                     .into(),
             )],
             stories: vec!["<div class=\"card bordered\"><div class=\"demo frame\">".into()],
+            token_files: RefCell::new(HashMap::new()),
+            locate_cache: RefCell::new(HashMap::new()),
         };
         assert!(!index.only_in_stories("card bordered"));
         assert!(index.only_in_stories("demo frame"));

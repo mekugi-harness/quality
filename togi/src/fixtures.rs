@@ -431,7 +431,7 @@ fn checker(only: &[Rule]) -> Checker<'_> {
     Checker {
         height: 600,
         dump: None,
-        root: std::path::Path::new("."),
+        cache: layout::BuildCache::new(std::path::Path::new(".")),
         dark: true,
         only,
         fonts: blitz_dom::FontContext::default(),
