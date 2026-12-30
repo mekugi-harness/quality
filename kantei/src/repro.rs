@@ -2,7 +2,7 @@ use crate::kagami::{KagamiIndex, TargetSymbolNewness};
 use crate::process::group_output;
 use crate::worktree_pool;
 use anyhow::{Context, Result, bail};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -170,10 +170,15 @@ pub fn verify_repro(
             failure_reason: Some("repro timeout budget exhausted before head verification".into()),
         };
     }
+    let needs_cargo_target =
+        effective_sandbox != SandboxMode::Container && cmd_str.contains("cargo test");
+    let head_cache = needs_cargo_target
+        .then(|| head_guard.acquire_build_cache())
+        .flatten();
     let head_container = container_name(run_id, &proposal.finding_id, "head");
     let head_res = run_test_command(
         head_guard.path(),
-        head_guard.build_cache(),
+        head_cache.as_ref().map(|c| c.path()),
         &cmd_str,
         effective_sandbox,
         sandbox_image,
@@ -319,16 +324,20 @@ pub fn verify_repro(
                 ),
             };
         }
+        let base_cache = needs_cargo_target
+            .then(|| base_guard.acquire_build_cache())
+            .flatten();
         let base_container = container_name(run_id, &proposal.finding_id, "base");
         let base_res = run_test_command(
             base_guard.path(),
-            base_guard.build_cache(),
+            base_cache.as_ref().map(|c| c.path()),
             &cmd_str,
             effective_sandbox,
             sandbox_image,
             base_cmd_budget,
             &base_container,
         );
+        drop(base_cache);
         if base_res.exit_code == 0 && !base_res.infra_or_compile_error {
             "passed on base".to_string()
         } else if base_res.failure_kind == ReproFailureKind::CompileError
@@ -389,7 +398,7 @@ pub fn verify_repro(
         let unpatched_container = container_name(run_id, &proposal.finding_id, "head-clean");
         let unpatched_res = run_test_command(
             head_guard.path(),
-            head_guard.build_cache(),
+            head_cache.as_ref().map(|c| c.path()),
             &cmd_str,
             effective_sandbox,
             sandbox_image,
@@ -988,7 +997,7 @@ fn has_nonzero_cargo_running(lower: &str) -> bool {
 
 fn run_test_command(
     worktree: &Path,
-    cargo_target: Option<PathBuf>,
+    cargo_target: Option<&Path>,
     cmd_str: &str,
     sandbox: SandboxMode,
     sandbox_image: &str,

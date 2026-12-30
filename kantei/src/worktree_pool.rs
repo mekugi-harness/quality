@@ -3,9 +3,36 @@ use anyhow::{Context, Result, bail};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_POOL_SLOTS: usize = 16;
+const REPRO_REPO_MARKER: &str = ".repo";
+const REPRO_LAST_USED_MARKER: &str = ".last-used";
+const CACHE_LAST_PRUNE_MARKER: &str = ".last-prune";
+const CACHE_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const DEFAULT_REPRO_TARGET_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const DEFAULT_REPRO_TARGET_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const DEFAULT_STAGE_CACHE_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+const DEFAULT_STAGE_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+pub struct ReproCachePolicy {
+    pub max_age: Duration,
+    pub max_bytes: u64,
+}
+
+impl Default for ReproCachePolicy {
+    fn default() -> Self {
+        let max_bytes = std::env::var("KANTEI_REPRO_CACHE_MAX_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_REPRO_TARGET_MAX_BYTES);
+        Self {
+            max_age: DEFAULT_REPRO_TARGET_MAX_AGE,
+            max_bytes,
+        }
+    }
+}
 
 const GIT_LOCAL_ENV_VARS: &[&str] = &[
     "GIT_DIR",
@@ -27,8 +54,30 @@ impl Drop for SlotLock {
     }
 }
 
+pub struct BuildCacheLease {
+    root: PathBuf,
+    path: PathBuf,
+    policy: ReproCachePolicy,
+    lock: Option<SlotLock>,
+}
+
+impl BuildCacheLease {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for BuildCacheLease {
+    fn drop(&mut self) {
+        touch_marker(&self.path.join(REPRO_LAST_USED_MARKER));
+        drop(self.lock.take());
+        prune_repro_targets(&self.root, self.policy);
+    }
+}
+
 pub struct WorktreeLease {
     repo: PathBuf,
+    kind: String,
     path: PathBuf,
     lock: Option<SlotLock>,
 }
@@ -40,15 +89,309 @@ impl WorktreeLease {
 
     // Only stable, locked slots may retain build state. Ephemeral paths
     // would create an unbounded collection of single-use caches.
-    pub fn build_cache(&self) -> Option<PathBuf> {
+    pub fn acquire_build_cache(&self) -> Option<BuildCacheLease> {
         self.lock.as_ref()?;
-        let slot = stage_cache::hash_str(&self.path.to_string_lossy());
-        Some(
-            stage_cache::kantei_cache_root()?
-                .join("repro-targets")
-                .join(slot),
+        let repro_root = stage_cache::kantei_cache_root()?.join("repro-targets");
+        acquire_build_cache_in(
+            &self.repo,
+            &self.kind,
+            &repro_root,
+            ReproCachePolicy::default(),
         )
     }
+}
+
+fn detect_git_common_dir(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    let meta = std::fs::metadata(&dot_git).ok()?;
+    if meta.is_dir() {
+        return Some(std::fs::canonicalize(&dot_git).unwrap_or(dot_git));
+    }
+    if !meta.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir_raw = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+        .trim();
+    if gitdir_raw.is_empty() {
+        return None;
+    }
+    let gitdir_path = {
+        let p = PathBuf::from(gitdir_raw);
+        if p.is_absolute() { p } else { root.join(p) }
+    };
+    let commondir_file = gitdir_path.join("commondir");
+    if let Ok(common_raw) = std::fs::read_to_string(&commondir_file) {
+        let trimmed = common_raw.trim();
+        if !trimmed.is_empty() {
+            let cp = PathBuf::from(trimmed);
+            let resolved = if cp.is_absolute() {
+                cp
+            } else {
+                gitdir_path.join(cp)
+            };
+            return Some(std::fs::canonicalize(&resolved).unwrap_or(resolved));
+        }
+    }
+    Some(std::fs::canonicalize(&gitdir_path).unwrap_or(gitdir_path))
+}
+
+fn touch_marker(marker: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(marker) {
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        if let Ok(file) = OpenOptions::new().write(true).open(marker) {
+            let _ = file.set_modified(SystemTime::now());
+            return;
+        }
+    }
+    let _ = std::fs::write(marker, b"");
+}
+
+pub fn acquire_build_cache_in(
+    repo: &Path,
+    kind: &str,
+    repro_root: &Path,
+    policy: ReproCachePolicy,
+) -> Option<BuildCacheLease> {
+    if std::fs::create_dir_all(repro_root).is_err() {
+        return None;
+    }
+    let repo_canon = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    let common_dir = detect_git_common_dir(&repo_canon).unwrap_or(repo_canon);
+    let common_hash = stage_cache::hash_str(&common_dir.to_string_lossy());
+    let repo_key = &common_hash[..16];
+
+    for slot in 0..MAX_POOL_SLOTS {
+        let dir_name = format!("{repo_key}-{kind}-slot-{slot}");
+        let lock_path = repro_root.join(format!(".{dir_name}.lock"));
+        let Ok(file) = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        else {
+            continue;
+        };
+        if file.try_lock().is_ok() {
+            let lock = SlotLock(file);
+            let slot_dir = repro_root.join(&dir_name);
+            if std::fs::create_dir_all(&slot_dir).is_err() {
+                drop(lock);
+                return None;
+            }
+            let repo_marker = slot_dir.join(REPRO_REPO_MARKER);
+            if std::fs::symlink_metadata(&repo_marker).is_err() {
+                let _ = std::fs::write(&repo_marker, common_dir.to_string_lossy().as_bytes());
+            }
+            touch_marker(&slot_dir.join(REPRO_LAST_USED_MARKER));
+            prune_repro_targets(repro_root, policy);
+            return Some(BuildCacheLease {
+                root: repro_root.to_path_buf(),
+                path: slot_dir,
+                policy,
+                lock: Some(lock),
+            });
+        }
+    }
+    None
+}
+
+pub fn prune_kantei_caches_if_due() {
+    let Some(root) = stage_cache::kantei_cache_root() else {
+        return;
+    };
+    if !root.is_dir() {
+        return;
+    }
+    let marker = root.join(CACHE_LAST_PRUNE_MARKER);
+    if let Ok(meta) = std::fs::symlink_metadata(&marker) {
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        if let Ok(modified) = meta.modified()
+            && SystemTime::now()
+                .duration_since(modified)
+                .is_ok_and(|age| age < CACHE_PRUNE_INTERVAL)
+        {
+            return;
+        }
+    }
+    touch_marker(&marker);
+    prune_repro_targets(&root.join("repro-targets"), ReproCachePolicy::default());
+    stage_cache::prune_stages_dir(
+        &root.join("stages"),
+        DEFAULT_STAGE_CACHE_MAX_AGE,
+        DEFAULT_STAGE_CACHE_MAX_BYTES,
+    );
+}
+
+pub fn prune_repro_targets(repro_root: &Path, policy: ReproCachePolicy) {
+    let Ok(entries) = std::fs::read_dir(repro_root) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let mut locked_bytes: u64 = 0;
+    let mut unlocked_bytes: u64 = 0;
+    let mut candidates: Vec<(PathBuf, PathBuf, u64, SystemTime)> = Vec::new();
+    let mut lock_files: Vec<(String, PathBuf)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if let Some(stem) = name.strip_prefix('.').and_then(|n| n.strip_suffix(".lock")) {
+            if meta.is_file() {
+                lock_files.push((stem.to_string(), path));
+            }
+            continue;
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+
+        let lock_path = repro_root.join(format!(".{name}.lock"));
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .ok();
+        let Some(lock_file) = lock_file else {
+            continue;
+        };
+        if lock_file.try_lock().is_err() {
+            // Actively held by another kantei process; count its size but never touch it.
+            locked_bytes = locked_bytes.saturating_add(dir_size_bytes(&path));
+            continue;
+        }
+        let guard = SlotLock(lock_file);
+
+        if repo_marker_missing(&path.join(REPRO_REPO_MARKER)) {
+            let _ = std::fs::remove_dir_all(&path);
+            let _ = std::fs::remove_file(&lock_path);
+            drop(guard);
+            continue;
+        }
+        let last_used = repro_slot_last_used(&path, meta.modified().unwrap_or(UNIX_EPOCH));
+        if now
+            .duration_since(last_used)
+            .is_ok_and(|age| age > policy.max_age)
+        {
+            let _ = std::fs::remove_dir_all(&path);
+            let _ = std::fs::remove_file(&lock_path);
+            drop(guard);
+            continue;
+        }
+
+        let size = dir_size_bytes(&path);
+        unlocked_bytes = unlocked_bytes.saturating_add(size);
+        candidates.push((path, lock_path, size, last_used));
+        drop(guard);
+    }
+
+    let mut total_bytes = locked_bytes.saturating_add(unlocked_bytes);
+    if total_bytes > policy.max_bytes {
+        candidates.sort_by_key(|(_, _, _, last_used)| *last_used);
+        for (path, lock_path, size, _) in candidates {
+            if total_bytes <= policy.max_bytes {
+                break;
+            }
+            let Ok(lock_file) = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+            else {
+                continue;
+            };
+            if lock_file.try_lock().is_err() {
+                continue;
+            }
+            let guard = SlotLock(lock_file);
+            if std::fs::remove_dir_all(&path).is_ok() {
+                let _ = std::fs::remove_file(&lock_path);
+                total_bytes = total_bytes.saturating_sub(size);
+            }
+            drop(guard);
+        }
+    }
+
+    for (stem, lock_path) in lock_files {
+        if repro_root.join(&stem).exists() {
+            continue;
+        }
+        if let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path)
+            && file.try_lock().is_ok()
+        {
+            let guard = SlotLock(file);
+            let _ = std::fs::remove_file(&lock_path);
+            drop(guard);
+        }
+    }
+}
+
+fn repo_marker_missing(marker: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(marker) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(marker) else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && !Path::new(trimmed).exists()
+}
+
+fn repro_slot_last_used(dir: &Path, fallback: SystemTime) -> SystemTime {
+    let marker = dir.join(REPRO_LAST_USED_MARKER);
+    if let Ok(meta) = std::fs::symlink_metadata(&marker)
+        && !meta.file_type().is_symlink()
+        && let Ok(modified) = meta.modified()
+    {
+        return modified;
+    }
+    fallback
+}
+
+fn dir_size_bytes(root: &Path) -> u64 {
+    let mut total: u64 = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
 }
 
 impl Drop for WorktreeLease {
@@ -216,6 +559,7 @@ pub fn acquire_slot_in(
                 create_detached_worktree_at(&repo_canon, &slot_path, sha, deadline)?;
                 return Ok(WorktreeLease {
                     repo: repo_canon,
+                    kind: kind.to_string(),
                     path: slot_path,
                     lock: Some(lock),
                 });
@@ -244,6 +588,7 @@ pub(crate) fn acquire_ephemeral_in(
     create_detached_worktree_at(repo_canon, &wt_path, sha, deadline)?;
     Ok(WorktreeLease {
         repo: repo_canon.to_path_buf(),
+        kind: kind.to_string(),
         path: wt_path,
         lock: None,
     })
@@ -344,15 +689,28 @@ pub(crate) mod tests {
         assert!(lease0.path().ends_with("kantei-gates-slot-0"));
         assert!(lease1.path().ends_with("kantei-gates-slot-1"));
         assert_ne!(lease0.path(), lease1.path());
-        let cache = lease0.build_cache().unwrap();
-        assert!(!cache.starts_with(lease0.path()));
-        assert_ne!(Some(&cache), lease1.build_cache().as_ref());
+        let repro_root = repo.join(".repro-cache-test");
+        let cache0 =
+            acquire_build_cache_in(&repo, "gates", &repro_root, ReproCachePolicy::default())
+                .unwrap();
+        let cache1 =
+            acquire_build_cache_in(&repo, "gates", &repro_root, ReproCachePolicy::default())
+                .unwrap();
+        let cache0_path = cache0.path().to_path_buf();
+        assert!(!cache0_path.starts_with(lease0.path()));
+        assert_ne!(cache0_path, cache1.path());
 
+        drop(cache0);
         drop(lease0);
         assert!(lease1.path().join("src/lib.rs").is_file());
         let lease_reused = acquire_slot_in(&repo, &pool_root, "gates", &sha2, None).unwrap();
         assert!(lease_reused.path().ends_with("kantei-gates-slot-0"));
-        assert_eq!(Some(cache), lease_reused.build_cache());
+        let cache_reused =
+            acquire_build_cache_in(&repo, "gates", &repro_root, ReproCachePolicy::default())
+                .unwrap();
+        assert_eq!(cache0_path, cache_reused.path());
+        drop(cache_reused);
+        drop(cache1);
         drop(lease_reused);
         drop(lease1);
 
@@ -406,6 +764,119 @@ pub(crate) mod tests {
             is_worktrees_dir_gitignored(&repo),
             "/.worktrees/ rule must match before .worktrees directory is created"
         );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn test_linked_worktrees_share_repro_target_slots() {
+        let (repo, sha1, _sha2) = make_temp_repo("shared-target");
+        let linked = repo.join(".worktrees/linked-wt");
+        create_detached_worktree_at(&repo, &linked, &sha1, None).unwrap();
+        let repro_root = repo.join(".repro-targets-test");
+        let policy = ReproCachePolicy {
+            max_age: Duration::from_secs(3600),
+            max_bytes: 1024 * 1024,
+        };
+
+        let lease_main = acquire_build_cache_in(&repo, "repro-head", &repro_root, policy).unwrap();
+        let main_slot = lease_main.path().to_path_buf();
+        // Concurrent acquisition from a linked worktree gets slot-1 instead of contending.
+        let lease_linked_concurrent =
+            acquire_build_cache_in(&linked, "repro-head", &repro_root, policy).unwrap();
+        assert_ne!(main_slot, lease_linked_concurrent.path());
+        drop(lease_linked_concurrent);
+        drop(lease_main);
+
+        // Once released, the linked worktree reuses the same slot-0 as the main repo.
+        let lease_linked =
+            acquire_build_cache_in(&linked, "repro-head", &repro_root, policy).unwrap();
+        assert_eq!(main_slot, lease_linked.path());
+        drop(lease_linked);
+
+        let _ = remove_checkout(&repo, &linked);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn test_prune_repro_targets_evicts_dead_repos_stale_and_lru_while_keeping_locked() {
+        let (repo, _sha1, _sha2) = make_temp_repo("prune-targets");
+        let repro_root = repo.join(".repro-prune-test");
+        std::fs::create_dir_all(&repro_root).unwrap();
+
+        // 1. Dead repo slot (marker points to missing directory) -> removed immediately.
+        let dead_slot = repro_root.join("deadrepo-repro-head-slot-0");
+        std::fs::create_dir_all(&dead_slot).unwrap();
+        std::fs::write(
+            dead_slot.join(REPRO_REPO_MARKER),
+            "/nonexistent/kantei-repo",
+        )
+        .unwrap();
+        std::fs::write(dead_slot.join("artifact.bin"), vec![0u8; 64]).unwrap();
+
+        // 2. Legacy untracked slot older than max_age -> removed by TTL.
+        let legacy_slot = repro_root.join("0123456789abcdef0123456789abcdef");
+        std::fs::create_dir_all(&legacy_slot).unwrap();
+        let legacy_file = legacy_slot.join(REPRO_LAST_USED_MARKER);
+        std::fs::write(&legacy_file, b"").unwrap();
+        let old_time = SystemTime::now() - Duration::from_secs(7200);
+        OpenOptions::new()
+            .write(true)
+            .open(&legacy_file)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        // 3. Two live slots: older one should be evicted by LRU size cap, newer one kept.
+        let older_live = repro_root.join("live-older-slot-0");
+        std::fs::create_dir_all(&older_live).unwrap();
+        std::fs::write(
+            older_live.join(REPRO_REPO_MARKER),
+            repo.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        std::fs::write(older_live.join("data.bin"), vec![1u8; 200]).unwrap();
+        let older_marker = older_live.join(REPRO_LAST_USED_MARKER);
+        std::fs::write(&older_marker, b"").unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&older_marker)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(120))
+            .unwrap();
+
+        let newer_live = repro_root.join("live-newer-slot-0");
+        std::fs::create_dir_all(&newer_live).unwrap();
+        std::fs::write(
+            newer_live.join(REPRO_REPO_MARKER),
+            repo.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        std::fs::write(newer_live.join("data.bin"), vec![2u8; 200]).unwrap();
+        touch_marker(&newer_live.join(REPRO_LAST_USED_MARKER));
+
+        // 4. Actively locked slot must never be deleted even when over budget.
+        let active_policy = ReproCachePolicy {
+            max_age: Duration::from_secs(3600),
+            max_bytes: 250,
+        };
+        let active =
+            acquire_build_cache_in(&repo, "repro-head", &repro_root, active_policy).unwrap();
+        std::fs::write(active.path().join("big.bin"), vec![3u8; 200]).unwrap();
+
+        prune_repro_targets(&repro_root, active_policy);
+
+        assert!(!dead_slot.exists(), "dead repo slot should be removed");
+        assert!(!legacy_slot.exists(), "stale legacy slot should be removed");
+        assert!(
+            !older_live.exists(),
+            "older unlocked slot should be evicted by LRU size cap"
+        );
+        assert!(
+            active.path().exists(),
+            "actively locked slot must never be evicted"
+        );
+
+        drop(active);
         let _ = std::fs::remove_dir_all(&repo);
     }
 }

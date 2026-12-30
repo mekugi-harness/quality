@@ -915,3 +915,159 @@ fn blast_snapshot_parity_limit_and_missing_symbol_hints() {
         "expected --limit 0 to disable truncation"
     );
 }
+
+#[test]
+fn prune_cache_evicts_dead_checkouts_old_versions_and_enforces_budgets() {
+    use kagami::cache::{CachePrunePolicy, PARSER_VERSION, prune_cache_dir};
+    use std::time::{Duration, SystemTime};
+
+    let dir = setup_polyglot_repo();
+    let main_repo = dir.path().join("repo");
+    let wt_dir = dir.path().join("wt-temp");
+    let cache_base = TempDir::new().unwrap();
+    fs::create_dir_all(main_repo.join("src")).unwrap();
+    fs::write(
+        main_repo.join("Cargo.toml"),
+        "[package]\nname = \"prune_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        main_repo.join("src/lib.rs"),
+        "pub fn alpha() -> i32 { 1 }\n",
+    )
+    .unwrap();
+
+    run_git(&main_repo, &["init", "-b", "main"]);
+    run_git(&main_repo, &["add", "."]);
+    run_git(&main_repo, &["commit", "-m", "init"]);
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            wt_dir.to_str().unwrap(),
+            "-b",
+            "wt-prune",
+        ],
+    );
+
+    for root in [&main_repo, &wt_dir] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_kagami"))
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "--cache-dir",
+                cache_base.path().to_str().unwrap(),
+                "dead",
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+
+    let main_store = CacheStore::with_base_dir(&main_repo, Some(cache_base.path()));
+    let wt_store = CacheStore::with_base_dir(&wt_dir, Some(cache_base.path()));
+    assert!(main_store.dir().is_dir());
+    assert!(wt_store.dir().is_dir());
+    let shared_repo = main_store
+        .shared_blobs_dir()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+
+    // Seed legacy unversioned blobs/ and an old parser version directory under shared/.
+    let legacy_blobs = shared_repo.join("blobs/aa");
+    let old_ver_blobs = shared_repo.join(format!("blobs-v{}/bb", PARSER_VERSION - 1));
+    fs::create_dir_all(&legacy_blobs).unwrap();
+    fs::create_dir_all(&old_ver_blobs).unwrap();
+    fs::write(legacy_blobs.join("dead.bin"), b"legacy").unwrap();
+    fs::write(old_ver_blobs.join("old.bin"), b"old").unwrap();
+
+    // Seed a dead repo under shared/ whose .common-dir no longer exists.
+    let dead_shared = cache_base.path().join("shared/deadbeef01234567");
+    fs::create_dir_all(dead_shared.join(format!("blobs-v{PARSER_VERSION}/cc"))).unwrap();
+    fs::write(
+        dead_shared.join(".common-dir"),
+        "/nonexistent/kagami-repo/.git",
+    )
+    .unwrap();
+
+    // Remove the temporary worktree so its checkout cache becomes orphaned.
+    run_git(
+        &main_repo,
+        &["worktree", "remove", "--force", wt_dir.to_str().unwrap()],
+    );
+    assert!(!wt_dir.exists());
+
+    prune_cache_dir(
+        cache_base.path(),
+        Some(main_store.dir()),
+        Some(&shared_repo),
+        CachePrunePolicy::default(),
+    );
+
+    assert!(
+        main_store.dir().is_dir(),
+        "live checkout cache should survive"
+    );
+    assert!(
+        !wt_store.dir().exists(),
+        "deleted worktree checkout cache should be pruned immediately"
+    );
+    assert!(
+        !shared_repo.join("blobs").exists(),
+        "legacy unversioned blobs/ dir should be pruned"
+    );
+    assert!(
+        !shared_repo
+            .join(format!("blobs-v{}", PARSER_VERSION - 1))
+            .exists(),
+        "old parser-version blobs dir should be pruned"
+    );
+    assert!(
+        main_store.shared_blobs_dir().unwrap().is_dir(),
+        "current parser-version blobs dir should survive"
+    );
+    assert!(
+        !dead_shared.exists(),
+        "shared cache for deleted repo should be pruned"
+    );
+
+    // Verify LRU size cap evicts older checkout directories while keeping newer ones.
+    let old_checkout = cache_base.path().join("checkouts/old-checkout-1111");
+    let new_checkout = cache_base.path().join("checkouts/new-checkout-2222");
+    fs::create_dir_all(&old_checkout).unwrap();
+    fs::create_dir_all(&new_checkout).unwrap();
+    fs::write(old_checkout.join("cache.bin"), vec![0u8; 500]).unwrap();
+    fs::write(new_checkout.join("cache.bin"), vec![0u8; 500]).unwrap();
+    let old_time = SystemTime::now() - Duration::from_secs(600);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(old_checkout.join("cache.bin"))
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+
+    prune_cache_dir(
+        cache_base.path(),
+        Some(main_store.dir()),
+        Some(&shared_repo),
+        CachePrunePolicy {
+            checkout_max_age: Duration::from_secs(3600),
+            checkout_max_bytes: 600,
+            shared_blob_max_age: Duration::from_secs(3600),
+            shared_max_bytes: 1024 * 1024,
+        },
+    );
+    assert!(
+        !old_checkout.exists(),
+        "oldest checkout should be evicted when checkouts/ exceeds byte budget"
+    );
+    assert!(
+        new_checkout.exists(),
+        "newest checkout within byte budget should survive"
+    );
+}

@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const PARSER_VERSION: u32 = 40;
 
@@ -21,6 +21,35 @@ const IR_MANIFEST_MAGIC: &[u8; 8] = b"KAGAMIN1";
 const IR_SIG_MAGIC: &[u8; 8] = b"KAGAMIS1";
 const HEADER_LEN: usize = 12; // 8-byte magic + 4-byte LE version
 const ZSTD_LEVEL: i32 = 3;
+const ROOT_MARKER_FILE: &str = ".root";
+const COMMON_DIR_MARKER_FILE: &str = ".common-dir";
+const LAST_USED_MARKER_FILE: &str = ".last-used";
+const LAST_PRUNE_MARKER_FILE: &str = ".last-prune";
+const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const TOUCH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const DEFAULT_CHECKOUT_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+const DEFAULT_CHECKOUT_MAX_BYTES: u64 = 512 * 1024 * 1024;
+const DEFAULT_SHARED_BLOB_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+const DEFAULT_SHARED_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+pub struct CachePrunePolicy {
+    pub checkout_max_age: Duration,
+    pub checkout_max_bytes: u64,
+    pub shared_blob_max_age: Duration,
+    pub shared_max_bytes: u64,
+}
+
+impl Default for CachePrunePolicy {
+    fn default() -> Self {
+        Self {
+            checkout_max_age: DEFAULT_CHECKOUT_MAX_AGE,
+            checkout_max_bytes: DEFAULT_CHECKOUT_MAX_BYTES,
+            shared_blob_max_age: DEFAULT_SHARED_BLOB_MAX_AGE,
+            shared_max_bytes: DEFAULT_SHARED_MAX_BYTES,
+        }
+    }
+}
 
 static CLI_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -583,6 +612,9 @@ impl GraphSnapshot {
 }
 
 pub struct CacheStore {
+    base_dir: PathBuf,
+    root_canon: PathBuf,
+    common_dir: Option<PathBuf>,
     dir: PathBuf,
     path: PathBuf,
     manifest_path: PathBuf,
@@ -591,6 +623,7 @@ pub struct CacheStore {
     ir_sig_path: PathBuf,
     legacy_json_path: PathBuf,
     shared_blobs_dir: Option<PathBuf>,
+    shared_repo_dir: Option<PathBuf>,
 }
 
 impl CacheStore {
@@ -600,15 +633,20 @@ impl CacheStore {
 
     pub fn with_base_dir(root: &Path, override_base: Option<&Path>) -> Self {
         let base_dir = resolve_cache_base_dir(override_base);
-        let dir = checkout_cache_dir(root, &base_dir);
-        let shared_blobs_dir = detect_git_common_dir(root).map(|common_dir| {
-            let common_hash = blake3::hash(common_dir.to_string_lossy().as_bytes()).to_hex();
-            base_dir
-                .join("shared")
-                .join(&common_hash[..16])
-                .join("blobs")
+        let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let dir = checkout_cache_dir(&root_canon, &base_dir);
+        let common_dir = detect_git_common_dir(&root_canon);
+        let shared_repo_dir = common_dir.as_ref().map(|common| {
+            let common_hash = blake3::hash(common.to_string_lossy().as_bytes()).to_hex();
+            base_dir.join("shared").join(&common_hash[..16])
         });
+        let shared_blobs_dir = shared_repo_dir
+            .as_ref()
+            .map(|repo_dir| repo_dir.join(format!("blobs-v{PARSER_VERSION}")));
         Self {
+            base_dir,
+            root_canon,
+            common_dir,
             path: dir.join("cache.bin"),
             manifest_path: dir.join("manifest.bin"),
             graph_path: dir.join("graph.bin"),
@@ -617,6 +655,7 @@ impl CacheStore {
             legacy_json_path: dir.join("cache.json"),
             dir,
             shared_blobs_dir,
+            shared_repo_dir,
         }
     }
 
@@ -720,8 +759,41 @@ impl CacheStore {
         }
     }
 
+    fn ensure_marker(dir: &Path, name: &str, value: &Path) {
+        let marker = dir.join(name);
+        if fs::symlink_metadata(&marker).is_ok() {
+            return;
+        }
+        let bytes = value.to_string_lossy();
+        Self::write_atomic_in(dir, &marker, bytes.as_bytes());
+    }
+
+    fn touch_last_used(&self, min_age: Duration) {
+        let marker = self.dir.join(LAST_USED_MARKER_FILE);
+        if let Ok(meta) = fs::symlink_metadata(&marker) {
+            if meta.file_type().is_symlink() {
+                return;
+            }
+            if let Ok(modified) = meta.modified()
+                && SystemTime::now()
+                    .duration_since(modified)
+                    .is_ok_and(|age| age < min_age)
+            {
+                return;
+            }
+            if let Ok(file) = fs::OpenOptions::new().write(true).open(&marker) {
+                let _ = file.set_modified(SystemTime::now());
+                return;
+            }
+        }
+        Self::write_atomic_in(&self.dir, &marker, b"");
+    }
+
     fn write_atomic(&self, target: &Path, bytes: &[u8]) {
         Self::write_atomic_in(&self.dir, target, bytes);
+        Self::ensure_marker(&self.dir, ROOT_MARKER_FILE, &self.root_canon);
+        self.touch_last_used(Duration::from_secs(60));
+        self.prune_if_due();
     }
 
     fn shared_blob_path(
@@ -751,6 +823,17 @@ impl CacheStore {
     ) -> Option<FileExtract> {
         let path = self.shared_blob_path(rel_path, lang, blake3_hash)?;
         let bytes = fs::read(&path).ok()?;
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && !meta.file_type().is_symlink()
+            && meta
+                .modified()
+                .ok()
+                .and_then(|m| SystemTime::now().duration_since(m).ok())
+                .is_some_and(|age| age >= TOUCH_INTERVAL)
+            && let Ok(file) = fs::OpenOptions::new().write(true).open(&path)
+        {
+            let _ = file.set_modified(SystemTime::now());
+        }
         let extract: FileExtract = Self::decode_framed(&bytes, BLOB_MAGIC)?;
         (extract.file == rel_path && extract.lang == lang && extract.blake3 == blake3_hash)
             .then_some(extract)
@@ -770,7 +853,21 @@ impl CacheStore {
         };
         if let Some(bytes) = Self::encode_framed(extract, BLOB_MAGIC) {
             Self::write_atomic_in(parent, &path, &bytes);
+            if let (Some(repo_dir), Some(common_dir)) =
+                (self.shared_repo_dir.as_deref(), self.common_dir.as_deref())
+            {
+                Self::ensure_marker(repo_dir, COMMON_DIR_MARKER_FILE, common_dir);
+            }
+            self.prune_if_due();
         }
+    }
+
+    fn prune_if_due(&self) {
+        prune_cache_if_due(
+            &self.base_dir,
+            Some(&self.dir),
+            self.shared_repo_dir.as_deref(),
+        );
     }
 
     pub fn cleanup_legacy_json(&self) {
@@ -815,7 +912,12 @@ impl CacheStore {
     pub fn load_manifest(&self) -> Option<GraphManifest> {
         let bytes = fs::read(&self.manifest_path).ok()?;
         let manifest: GraphManifest = Self::decode_framed(&bytes, MANIFEST_MAGIC)?;
-        (manifest.version == PARSER_VERSION).then_some(manifest)
+        if manifest.version != PARSER_VERSION {
+            return None;
+        }
+        self.touch_last_used(TOUCH_INTERVAL);
+        self.prune_if_due();
+        Some(manifest)
     }
 
     pub fn save_manifest(&self, manifest: &GraphManifest) {
@@ -869,7 +971,12 @@ impl CacheStore {
         let bytes = fs::read(&self.ir_manifest_path).ok()?;
         let (manifest, cargo): (IrManifest, Vec<CargoManifestEntry>) =
             Self::decode_framed(&bytes, IR_MANIFEST_MAGIC)?;
-        (manifest.version == PARSER_VERSION).then_some((manifest, cargo))
+        if manifest.version != PARSER_VERSION {
+            return None;
+        }
+        self.touch_last_used(TOUCH_INTERVAL);
+        self.prune_if_due();
+        Some((manifest, cargo))
     }
 
     pub fn save_ir_manifest(&self, manifest: &IrManifest) {
@@ -897,4 +1004,253 @@ impl CacheStore {
             self.write_atomic(&self.ir_sig_path, &bytes);
         }
     }
+}
+
+fn prune_cache_if_due(
+    base_dir: &Path,
+    exclude_checkout: Option<&Path>,
+    active_shared_repo: Option<&Path>,
+) {
+    if !base_dir.is_dir() {
+        return;
+    }
+    let marker = base_dir.join(LAST_PRUNE_MARKER_FILE);
+    if let Ok(meta) = fs::symlink_metadata(&marker) {
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        if let Ok(modified) = meta.modified()
+            && SystemTime::now()
+                .duration_since(modified)
+                .is_ok_and(|age| age < PRUNE_INTERVAL)
+        {
+            return;
+        }
+    }
+    CacheStore::write_atomic_in(base_dir, &marker, b"");
+    prune_cache_dir(
+        base_dir,
+        exclude_checkout,
+        active_shared_repo,
+        CachePrunePolicy::default(),
+    );
+}
+
+pub fn prune_cache_dir(
+    base_dir: &Path,
+    exclude_checkout: Option<&Path>,
+    active_shared_repo: Option<&Path>,
+    policy: CachePrunePolicy,
+) {
+    let now = SystemTime::now();
+    prune_checkouts_dir(&base_dir.join("checkouts"), exclude_checkout, now, policy);
+    prune_shared_dir(&base_dir.join("shared"), active_shared_repo, now, policy);
+}
+
+fn prune_checkouts_dir(
+    checkouts_dir: &Path,
+    exclude_checkout: Option<&Path>,
+    now: SystemTime,
+    policy: CachePrunePolicy,
+) {
+    let Ok(entries) = fs::read_dir(checkouts_dir) else {
+        return;
+    };
+    let mut survivors: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if exclude_checkout.is_some_and(|ex| ex == path) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        if marker_target_missing(&path.join(ROOT_MARKER_FILE)) {
+            let _ = fs::remove_dir_all(&path);
+            continue;
+        }
+        let (size, last_used) = checkout_dir_stats(&path, meta.modified().unwrap_or(UNIX_EPOCH));
+        if now
+            .duration_since(last_used)
+            .is_ok_and(|age| age > policy.checkout_max_age)
+        {
+            let _ = fs::remove_dir_all(&path);
+            continue;
+        }
+        total_bytes = total_bytes.saturating_add(size);
+        survivors.push((path, size, last_used));
+    }
+
+    if total_bytes > policy.checkout_max_bytes {
+        survivors.sort_by_key(|(_, _, last_used)| *last_used);
+        for (path, size, _) in survivors {
+            if total_bytes <= policy.checkout_max_bytes {
+                break;
+            }
+            if fs::remove_dir_all(&path).is_ok() {
+                total_bytes = total_bytes.saturating_sub(size);
+            }
+        }
+    }
+}
+
+fn prune_shared_dir(
+    shared_dir: &Path,
+    active_shared_repo: Option<&Path>,
+    now: SystemTime,
+    policy: CachePrunePolicy,
+) {
+    let Ok(repo_entries) = fs::read_dir(shared_dir) else {
+        return;
+    };
+    let current_blobs_name = format!("blobs-v{PARSER_VERSION}");
+    let mut blobs: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for repo_entry in repo_entries.flatten() {
+        let repo_dir = repo_entry.path();
+        let Ok(meta) = fs::symlink_metadata(&repo_dir) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let is_active = active_shared_repo.is_some_and(|active| active == repo_dir);
+        if !is_active && marker_target_missing(&repo_dir.join(COMMON_DIR_MARKER_FILE)) {
+            let _ = fs::remove_dir_all(&repo_dir);
+            continue;
+        }
+        let Ok(children) = fs::read_dir(&repo_dir) else {
+            continue;
+        };
+        for child in children.flatten() {
+            let child_path = child.path();
+            let Ok(child_meta) = fs::symlink_metadata(&child_path) else {
+                continue;
+            };
+            if child_meta.file_type().is_symlink() || !child_meta.is_dir() {
+                continue;
+            }
+            let Some(name) = child_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name == "blobs" || (name.starts_with("blobs-v") && name != current_blobs_name) {
+                let _ = fs::remove_dir_all(&child_path);
+                continue;
+            }
+            if name != current_blobs_name {
+                continue;
+            }
+            let Ok(shards) = fs::read_dir(&child_path) else {
+                continue;
+            };
+            for shard in shards.flatten() {
+                let shard_path = shard.path();
+                let Ok(shard_meta) = fs::symlink_metadata(&shard_path) else {
+                    continue;
+                };
+                if shard_meta.file_type().is_symlink() || !shard_meta.is_dir() {
+                    continue;
+                }
+                let Ok(files) = fs::read_dir(&shard_path) else {
+                    continue;
+                };
+                let mut remaining = 0usize;
+                for file in files.flatten() {
+                    let file_path = file.path();
+                    let Ok(file_meta) = fs::symlink_metadata(&file_path) else {
+                        continue;
+                    };
+                    if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+                        continue;
+                    }
+                    let mtime = file_meta.modified().unwrap_or(UNIX_EPOCH);
+                    if now
+                        .duration_since(mtime)
+                        .is_ok_and(|age| age > policy.shared_blob_max_age)
+                    {
+                        let _ = fs::remove_file(&file_path);
+                        continue;
+                    }
+                    let size = file_meta.len();
+                    total_bytes = total_bytes.saturating_add(size);
+                    blobs.push((file_path, size, mtime));
+                    remaining += 1;
+                }
+                if remaining == 0 {
+                    let _ = fs::remove_dir(&shard_path);
+                }
+            }
+        }
+        if !is_active {
+            let current_dir = repo_dir.join(&current_blobs_name);
+            let has_current_blobs = fs::read_dir(&current_dir)
+                .map(|mut it| it.next().is_some())
+                .unwrap_or(false);
+            if !has_current_blobs {
+                let _ = fs::remove_dir_all(&repo_dir);
+            }
+        }
+    }
+
+    if total_bytes > policy.shared_max_bytes {
+        blobs.sort_by_key(|(_, _, mtime)| *mtime);
+        for (path, size, _) in blobs {
+            if total_bytes <= policy.shared_max_bytes {
+                break;
+            }
+            if fs::remove_file(&path).is_ok() {
+                total_bytes = total_bytes.saturating_sub(size);
+                if let Some(shard) = path.parent() {
+                    let _ = fs::remove_dir(shard);
+                }
+            }
+        }
+    }
+}
+
+fn marker_target_missing(marker: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(marker) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(marker) else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && !Path::new(trimmed).exists()
+}
+
+fn checkout_dir_stats(dir: &Path, fallback: SystemTime) -> (u64, SystemTime) {
+    let mut total_size: u64 = 0;
+    let mut newest_file: Option<SystemTime> = None;
+    let mut explicit_last_used: Option<SystemTime> = None;
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            total_size = total_size.saturating_add(meta.len());
+            if let Ok(modified) = meta.modified() {
+                if path.file_name().is_some_and(|n| n == LAST_USED_MARKER_FILE) {
+                    explicit_last_used = Some(modified);
+                } else {
+                    newest_file = Some(newest_file.map_or(modified, |prev| prev.max(modified)));
+                }
+            }
+        }
+    }
+    let last_used = explicit_last_used.or(newest_file).unwrap_or(fallback);
+    (total_size, last_used)
 }
