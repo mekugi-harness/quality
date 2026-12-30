@@ -6,6 +6,7 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use kagami::cache::GraphSnapshot;
 use kagami::config::{KagamiConfig, normalize_rel_path, parse_allowlist};
 use kagami::graph::blast::{BlastOptions, Direction, analyze_blast_snapshot};
+use kagami::graph::bridges::is_virtual_kind;
 use kagami::graph::dead::{
     DeadKinds, DeadOptions, DeadReport, DeadScope, DeadSymbol, analyze_dead, analyze_dead_snapshot,
 };
@@ -14,7 +15,7 @@ use kagami::graph::{CodeGraph, SourceBuildOptions};
 use kagami::ir::IrFunc;
 use kagami::ir::similar::{SimilarOptions, SimilarPair, find_similar_all_cancellable};
 use kagami::lang::{CancelledError, ParseControl, is_test_path};
-use kagami::model::{Confidence, Edge, EdgeKind, Language, RustUseItem, Symbol, SymbolKind};
+use kagami::model::{Confidence, Edge, EdgeKind, Language, RustUseItem, Span, Symbol, SymbolKind};
 use kagami::walker::detect_language;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -2500,7 +2501,8 @@ impl KagamiIndex {
                 kinds: DeadKinds::Docs,
             },
         );
-        if report.symbols.is_empty() {
+        let is_diff = self.inner.base_sha != self.inner.head_sha;
+        if report.symbols.is_empty() && !(is_diff && scope.has_code_deletions) {
             return Ok(None);
         }
 
@@ -2511,8 +2513,7 @@ impl KagamiIndex {
         let referencing_docs =
             docs_referencing_changed_files(&head_idx.graph, &scope.all_changed_paths);
 
-        let is_diff = self.inner.base_sha != self.inner.head_sha;
-        let relevant: Vec<DeadSymbol> = report
+        let mut relevant: Vec<DeadSymbol> = report
             .symbols
             .into_iter()
             .filter(|d| {
@@ -2530,6 +2531,24 @@ impl KagamiIndex {
                         && (d.reason == "unreferenced" || d.reason == "unreachable_cluster"))
             })
             .collect();
+
+        let cached_base = if is_diff && scope.has_code_deletions {
+            let base_idx = self.resolve_ref(true)?;
+            let mut seen_relevant: HashSet<(String, String, String)> = relevant
+                .iter()
+                .map(|d| (d.file.clone(), d.symbol.clone(), d.reason.clone()))
+                .collect();
+            for sym in self.removed_symbol_doc_refs(head_idx, base_idx, scope, doc_min_confidence) {
+                let key = (sym.file.clone(), sym.symbol.clone(), sym.reason.clone());
+                if seen_relevant.insert(key) {
+                    relevant.push(sym);
+                }
+            }
+            Some(base_idx)
+        } else {
+            None
+        };
+
         if relevant.is_empty() {
             return Ok(None);
         }
@@ -2543,7 +2562,10 @@ impl KagamiIndex {
             if base_doc_paths.is_empty() {
                 relevant
             } else {
-                let base_idx = self.resolve_ref(true)?;
+                let base_idx = match cached_base {
+                    Some(base) => base,
+                    None => self.resolve_ref(true)?,
+                };
                 let base_report = analyze_dead_snapshot(
                     &base_idx.graph,
                     &DeadOptions {
@@ -2618,6 +2640,135 @@ impl KagamiIndex {
             report,
             DOC_DIAGNOSTICS_ROW_LIMIT,
         )))
+    }
+
+    /// Detect Markdown docs that still mention code symbols whose definitions
+    /// were deleted between base and head. Single-snapshot `stale_ref` only sees
+    /// symbols that still exist as dead nodes in head; deleted symbols drop out
+    /// of head's graph, so we check base `DocRef`/`CliExec` edges whose targets
+    /// vanished from head and verify the surviving head doc still mentions them.
+    fn removed_symbol_doc_refs(
+        &self,
+        head_idx: &IndexedRef,
+        base_idx: &IndexedRef,
+        scope: &KagamiDiffScope,
+        min_confidence: Confidence,
+    ) -> Vec<DeadSymbol> {
+        let mut head_code_names: HashSet<&str> = HashSet::new();
+        let mut head_code_qualified: HashSet<&str> = HashSet::new();
+        for sym in &head_idx.graph.symbols {
+            if sym.lang != Language::Markdown {
+                head_code_names.insert(sym.name.as_str());
+                head_code_qualified.insert(sym.qualified_name.as_str());
+            }
+        }
+
+        let mut base_to_head: HashMap<&str, &str> = HashMap::new();
+        for (head_path, base_path) in &scope.head_to_base {
+            base_to_head.insert(base_path.as_str(), head_path.as_str());
+        }
+
+        let has_allowlist = !head_idx.allowlist.is_empty();
+        let mut candidates: Vec<(&str, &Symbol, &Symbol, Confidence)> = Vec::new();
+        let mut seen: HashSet<(&str, &str, &str)> = HashSet::new();
+        for ce in &base_idx.graph.edges {
+            if !matches!(ce.kind, EdgeKind::DocRef | EdgeKind::CliExec) {
+                continue;
+            }
+            let Some(src) = base_idx.graph.symbols.get(ce.from as usize) else {
+                continue;
+            };
+            if src.lang != Language::Markdown {
+                continue;
+            }
+            let Some(dst) = base_idx.graph.symbols.get(ce.to as usize) else {
+                continue;
+            };
+            if dst.lang == Language::Markdown
+                || is_virtual_kind(dst.kind)
+                || dst.is_generated
+                || dst.is_test
+            {
+                continue;
+            }
+            if head_code_names.contains(dst.name.as_str())
+                || head_code_qualified.contains(dst.qualified_name.as_str())
+            {
+                continue;
+            }
+            let conf = ce.confidence.min(Confidence::Resolved);
+            if conf < min_confidence {
+                continue;
+            }
+            let head_doc_file = base_to_head
+                .get(src.file.as_str())
+                .copied()
+                .unwrap_or(src.file.as_str());
+            if !head_idx.known_paths.contains(head_doc_file)
+                || is_historical_doc_path(head_doc_file)
+            {
+                continue;
+            }
+            if has_allowlist
+                && (head_idx.allowlist.contains(head_doc_file)
+                    || head_idx.allowlist.contains(&dst.qualified_name))
+            {
+                continue;
+            }
+            if seen.insert((
+                head_doc_file,
+                src.qualified_name.as_str(),
+                dst.qualified_name.as_str(),
+            )) {
+                candidates.push((head_doc_file, src, dst, conf));
+            }
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        let mut doc_texts: HashMap<&str, Option<String>> = HashMap::new();
+        for &(doc_file, _, _, _) in &candidates {
+            doc_texts.entry(doc_file).or_insert_with(|| {
+                let out = git::local_command(&self.inner.repo)
+                    .args([
+                        "cat-file",
+                        "-p",
+                        &format!("{}:{doc_file}", self.inner.head_sha),
+                    ])
+                    .output()
+                    .ok()?;
+                if !out.status.success() {
+                    return None;
+                }
+                Some(String::from_utf8_lossy(&out.stdout).into_owned())
+            });
+        }
+
+        let mut out = Vec::new();
+        for (head_doc_file, src, dst, conf) in candidates {
+            let Some(Some(content)) = doc_texts.get(head_doc_file) else {
+                continue;
+            };
+            let Some(line) = find_identifier_mention_line(content, &dst.name)
+                .or_else(|| find_identifier_mention_line(content, &dst.qualified_name))
+            else {
+                continue;
+            };
+            out.push(DeadSymbol {
+                symbol: format!("{} -> {}", src.qualified_name, dst.qualified_name),
+                kind: src.kind,
+                lang: Language::Markdown,
+                file: head_doc_file.to_string(),
+                span: Span {
+                    start_line: line,
+                    end_line: line,
+                },
+                reason: "stale_ref".to_string(),
+                confidence: conf,
+            });
+        }
+        out
     }
 
     fn similar_for_scope(
@@ -3764,6 +3915,37 @@ fn is_valid_symbol_token(raw: &str) -> bool {
         return false;
     }
     true
+}
+
+fn is_historical_doc_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    file_name.contains("changelog") || lower.starts_with("docs/adr/") || lower.contains("/adr/")
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn find_identifier_mention_line(text: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    for (idx, line) in text.lines().enumerate() {
+        let bytes = line.as_bytes();
+        let mut start = 0;
+        while let Some(pos) = line[start..].find(needle) {
+            let abs = start + pos;
+            let before_ok = abs == 0 || !is_ident_byte(bytes[abs - 1]);
+            let after_idx = abs + needle.len();
+            let after_ok = after_idx == bytes.len() || !is_ident_byte(bytes[after_idx]);
+            if before_ok && after_ok {
+                return Some(idx + 1);
+            }
+            start = abs + needle.len();
+        }
+    }
+    None
 }
 
 fn git_blob_line_count(repo: &Path, git_ref: &str, rel_path: &str) -> Option<usize> {
@@ -5078,6 +5260,83 @@ struct PreexistingDeadType {
         assert!(
             !has_diag("README.md", "broken_link", "preexisting_missing.md"),
             "pre-existing broken link in README.md must be subtracted; items={items:?}"
+        );
+    }
+
+    #[test]
+    fn test_doc_diagnostics_detects_stale_refs_for_deleted_symbols_and_skips_updated_or_historical_docs()
+     {
+        let repo = TempGitRepo::new("doc-health-deleted-sym");
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname = \"docdel\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        repo.write(
+            "src/main.rs",
+            "mod helper;\nfn main() { let _ = (helper::deleted_api(), helper::cleaned_up_api(), helper::historical_api()); }\n",
+        );
+        repo.write(
+            "src/helper.rs",
+            "pub fn deleted_api() -> i32 { 1 }\npub fn cleaned_up_api() -> i32 { 2 }\npub fn historical_api() -> i32 { 3 }\n",
+        );
+        repo.write(
+            "README.md",
+            "# Demo\n\nUse `deleted_api` from `src/helper.rs`.\nSee [Guide](docs/guide.md) and [Changelog](CHANGELOG.md).\n",
+        );
+        repo.write(
+            "docs/guide.md",
+            "# Guide\n\nCall `cleaned_up_api` in `src/helper.rs`.\n",
+        );
+        repo.write(
+            "CHANGELOG.md",
+            "# Changelog\n\n- Added `historical_api` in `src/helper.rs`.\n",
+        );
+        let base_sha = repo.commit_all("base");
+
+        // Head deletes all three symbols, updates docs/guide.md, leaves README.md stale,
+        // and leaves CHANGELOG.md untouched as a historical record.
+        repo.write("src/main.rs", "mod helper;\nfn main() {}\n");
+        repo.write("src/helper.rs", "pub fn replacement_api() -> i32 { 4 }\n");
+        repo.write(
+            "docs/guide.md",
+            "# Guide\n\nCall `replacement_api` in `src/helper.rs`.\n",
+        );
+        let head_sha = repo.commit_all("head");
+
+        let scope = repo.diff_scope(&base_sha, &head_sha);
+        let (_idx, preflight) = KagamiIndex::build(
+            repo.path().to_path_buf(),
+            head_sha,
+            base_sha,
+            &scope,
+            KagamiAnalysisOptions::default(),
+            DEFAULT_KAGAMI_TIMEOUT,
+        );
+        assert_eq!(
+            preflight.diagnostic.status, "ok",
+            "{}",
+            preflight.diagnostic.message
+        );
+        let doc_diags = preflight
+            .doc_diagnostics
+            .expect("expected doc diagnostics for deleted symbol ref");
+        let items = doc_diags.report.symbols;
+        let has_diag = |file: &str, reason: &str, substr: &str| {
+            items.iter().any(|item| {
+                item.file == file && item.reason == reason && item.symbol.contains(substr)
+            })
+        };
+        assert!(
+            has_diag("README.md", "stale_ref", "deleted_api"),
+            "expected stale_ref in unmodified README.md for deleted symbol; items={items:?}"
+        );
+        assert!(
+            !has_diag("docs/guide.md", "stale_ref", "cleaned_up_api"),
+            "updated docs/guide.md must not report stale_ref; items={items:?}"
+        );
+        assert!(
+            !has_diag("CHANGELOG.md", "stale_ref", "historical_api"),
+            "historical CHANGELOG.md must not report stale_ref; items={items:?}"
         );
     }
 
