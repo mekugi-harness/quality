@@ -1,17 +1,37 @@
 // Runs a built Storybook (or app) bundle against happy-dom and writes one JSON
 // line per rendered state: { id, title, name, source, html, css, status, note }.
 // No browser and no network: requests outside the build directory are refused.
+import { observeLayout, observeMedia } from './observation';
 import { GlobalRegistrator } from '@happy-dom/global-registrator';
 import { Element as DomElement, HTMLInputElement as Input, HTMLSerializer, HTMLTextAreaElement as TextArea, type Node as DomNode } from 'happy-dom';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readSync, writeSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 type Entry = { id: string; title: string; name: string; importPath?: string; type?: string };
-type Job = { root: string; mode: 'storybook' | 'app'; entries: Entry[]; widths: number[]; height: number; dark: boolean; timeoutMs: number };
+type Job = { measure?: boolean; root: string; mode: 'storybook' | 'app'; entries: Entry[]; widths: number[]; height: number; dark: boolean; timeoutMs: number };
 
-const job: Job = JSON.parse(readFileSync(0, 'utf8'));
+// Keep stdin open for synchronous replies during layout-assisted plays.
+function transfer(action: () => number) {
+	for (;;) {
+		try { return action(); }
+		catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== 'EAGAIN') throw error;
+			Bun.sleepSync(1);
+		}
+	}
+}
+function receive(size: number) {
+	const data = Buffer.alloc(size);
+	for (let offset = 0; offset < size;) {
+		const n = transfer(() => readSync(0, data, offset, size - offset, null));
+		if (!n) throw new Error('layout channel closed');
+		offset += n;
+	}
+	return data;
+}
+const job: Job = JSON.parse(receive(Number(process.argv[2])).toString());
 const root = resolve(job.root);
 const write = process.stdout.write.bind(process.stdout);
 const emit = (value: unknown) => new Promise<void>((done) => write(JSON.stringify(value) + '\n', () => done()));
@@ -52,6 +72,9 @@ GlobalRegistrator.register({
 });
 
 Object.assign(globalThis, streams);
+Object.defineProperty(document, 'compatMode', {
+	value: /^\s*(?:<!--[^]*?-->\s*)*<!doctype\s+html\b/i.test(page) ? 'CSS1Compat' : 'BackCompat',
+});
 // Bundling renames happy-dom's per-window subclasses, which breaks libraries
 // like @testing-library/dom that match DOM nodes via constructor.name.
 for (const key of Object.getOwnPropertyNames(window)) {
@@ -83,9 +106,11 @@ Bun.plugin({
 });
 globalThis.fetch = (async (input: string | URL | Request) => {
 	const url = String(input instanceof Request ? input.url : input);
-	const file = url.startsWith('file:') ? null : fileFor(url);
-	if (!file) throw new TypeError('togi: network access is disabled');
-	return new Response(readFileSync(file));
+	// Bundlers resolve new URL(asset, import.meta.url) to a local file in Bun.
+	const file = url.startsWith('file:') ? fileURLToPath(url) : fileFor(url);
+	if (!file || !existsSync(file) || !realpathSync(file).startsWith(root + '/') || !statSync(file).isFile())
+		throw new TypeError('togi: network access is disabled');
+	return new Response(readFileSync(file), { headers: { 'Content-Type': Bun.file(file).type } });
 }) as typeof fetch;
 class DeadSocket extends EventTarget {
 	readyState = 0;
@@ -117,6 +142,34 @@ if (!document.fonts) {
 	const fonts = Object.assign(new EventTarget(), { status: 'loaded', load: async () => [], check: () => true, add: () => {}, delete: () => false, forEach: () => {} });
 	Object.defineProperty(document, 'fonts', { value: Object.assign(fonts, { ready: Promise.resolve(fonts) }) });
 }
+
+// happy-dom has no popover top layer. Track open state independently of
+// the attribute so a closed popover remains hidden in the final layout.
+const openPopovers = new WeakSet<HTMLElement>();
+let popoverVersion = 0;
+function setPopover(element: HTMLElement, open: boolean) {
+	if (!element.hasAttribute('popover')) throw new DOMException('Missing popover attribute', 'NotSupportedError');
+	if (!element.isConnected) throw new DOMException('Disconnected popover', 'InvalidStateError');
+	if (open === openPopovers.has(element)) return;
+	const init = { oldState: open ? 'closed' : 'open', newState: open ? 'open' : 'closed' };
+	if (!element.dispatchEvent(Object.assign(new Event('beforetoggle', { cancelable: open }), init))) return;
+	if (open) openPopovers.add(element);
+	else openPopovers.delete(element);
+	popoverVersion++;
+	setTimeout(() => element.dispatchEvent(Object.assign(new Event('toggle'), init)), 0);
+}
+Object.assign(HTMLElement.prototype, {
+	showPopover(this: HTMLElement) { setPopover(this, true); },
+	hidePopover(this: HTMLElement) { setPopover(this, false); },
+	togglePopover(this: HTMLElement, force?: boolean | {force?: boolean}) {
+		setPopover(this, (typeof force === 'boolean' ? force : force?.force) ?? !openPopovers.has(this));
+		return openPopovers.has(this);
+	},
+});
+const matches = Element.prototype.matches;
+Element.prototype.matches = function(this: Element, selector: string) {
+	return selector === ':popover-open' ? openPopovers.has(this as HTMLElement) : matches.call(this, selector);
+} as typeof matches;
 
 const parsed = new DOMParser().parseFromString(page, 'text/html');
 for (const { name, value } of [...parsed.documentElement.attributes]) document.documentElement.setAttribute(name, value);
@@ -185,7 +238,7 @@ const within = async <T>(work: Promise<T>, ms: number, late: T) => Promise.race(
  * Polls because happy-dom copies a subtree observer onto every inserted node,
  * which costs more than rendering the story.
  */
-const domVersion = () => (document as any).__togiMutationVersion ?? 0;
+const domVersion = () => ((document as any).__togiMutationVersion ?? 0) + popoverVersion;
 
 async function settle(quiet: number, limit: number) {
 	const end = performance.now() + limit;
@@ -200,21 +253,31 @@ async function settle(quiet: number, limit: number) {
 // itself can fire observers and change what the next viewport renders.
 const excluded = new Set(['script', 'style', 'link', 'noscript', 'template']);
 class SnapshotHTML extends HTMLSerializer {
+	ids?: Map<Element, number>;
 	override serializeToString(node: DomNode): string {
 		if (node instanceof DomElement) {
 			if (excluded.has(node.localName) || node.parentElement?.localName === 'head' ||
 				node.id === 'storybook-docs' || node.classList.contains('sb-wrapper')) return '';
+			const element = node as unknown as HTMLElement;
+			let output: DomNode = node;
 			if (node instanceof Input) {
 				const copy = node.cloneNode(false);
 				if (node.type === 'checkbox' || node.type === 'radio') copy.toggleAttribute('checked', node.checked);
 				else copy.setAttribute('value', node.value);
-				return super.serializeToString(copy);
-			}
-			if (node instanceof TextArea) {
+				output = copy;
+			} else if (node instanceof TextArea) {
 				const copy = node.cloneNode(false);
 				copy.textContent = node.value;
-				return super.serializeToString(copy);
+				output = copy;
 			}
+			let html = super.serializeToString(output);
+			if (openPopovers.has(element)) html = html.replace(/^(<[^>]*?) popover="[^"]*"/, '$1');
+			if (this.ids) {
+				const key = this.ids.size;
+				this.ids.set(element, key);
+				html = html.replace(/^<[^\s>]+/, '$& data-togi-measure="' + key + '"');
+			}
+			return html;
 		}
 		return super.serializeToString(node);
 	}
@@ -239,6 +302,80 @@ function capture() {
 	return { html: serializer.serializeToString(document.documentElement as unknown as DomNode), css };
 }
 
+type Box = {
+	x: number; y: number; width: number; height: number;
+	clientWidth: number; clientHeight: number; scrollWidth: number; scrollHeight: number;
+	style: Record<string, string>;
+};
+
+// Only isolated retries use this bridge. Cache a whole layout across reads
+// until the DOM or viewport changes. Never mutate the live DOM to assign IDs.
+function installLayout() {
+	const properties = new Set<string>();
+	let version = -1, width = -1;
+	let ids = new Map<Element, number>();
+	let boxes: Record<number, Box> = {};
+	function box(element: Element) {
+		if (!element.isConnected || element.ownerDocument !== document) return;
+		if (version !== domVersion() || width !== innerWidth) {
+			ids = new Map();
+			serializer.ids = ids;
+			let snapshot;
+			try { snapshot = capture(); } finally { serializer.ids = undefined; }
+			width = innerWidth;
+			const request = Buffer.from('measure ' + JSON.stringify({ properties: [...properties], width, ...snapshot }) + '\n');
+			for (let i = 0; i < request.length;) i += transfer(() => writeSync(1, request, i, request.length - i));
+			boxes = JSON.parse(receive(receive(4).readUInt32LE()).toString());
+			version = domVersion();
+		}
+		return boxes[ids.get(element) ?? -1];
+	}
+	Element.prototype.getBoundingClientRect = function() {
+		// Blitz treats SVG as a single replaced box. Project simple rectangles
+		// in an unscaled-aspect viewBox into its measured viewport.
+		const svg = this.parentElement;
+		if (this.localName === 'rect' && svg?.localName === 'svg' && svg.getAttribute('preserveAspectRatio') === 'none') {
+			const [x,y,w,h] = (svg.getAttribute('viewBox') || '').split(/[ ,]+/).map(Number);
+			const outer = box(svg);
+			if (outer && w > 0 && h > 0) {
+				const sx = outer.width / w, sy = outer.height / h;
+				const n = (name: string) => Number(this.getAttribute(name));
+				return new DOMRect(outer.x + (n('x')-x)*sx, outer.y + (n('y')-y)*sy, n('width')*sx, n('height')*sy);
+			}
+		}
+		const b = box(this);
+		return b ? new DOMRect(b.x, b.y, b.width, b.height) : new DOMRect();
+	};
+	for (const name of ['clientWidth','clientHeight','scrollWidth','scrollHeight'] as const) {
+		const proto = name.startsWith('client') ? HTMLElement.prototype : Element.prototype;
+		Object.defineProperty(proto, name, { configurable: true, get(this: Element) {
+			return Math.round(box(this)?.[name] ?? 0);
+		}});
+	}
+
+	const computed = window.getComputedStyle.bind(window);
+	window.getComputedStyle = globalThis.getComputedStyle = (element, pseudo) => {
+		const fallback = computed(element, pseudo);
+		if (pseudo) return fallback;
+		return new Proxy(fallback, {
+			get(target, key) {
+				const read = (name: string) => {
+					if (name.startsWith('--') && !properties.has(name)) {
+						properties.add(name);
+						version = -1;
+					}
+					return box(element)?.style[name] || target.getPropertyValue(name);
+				};
+				if (key === 'getPropertyValue') return read;
+				const value = Reflect.get(target, key, target);
+				if (typeof value === 'function') return value.bind(target);
+				if (typeof key !== 'string' || typeof value !== 'string') return value;
+				return box(element)?.style[key.replace(/[A-Z]/g, c => '-' + c.toLowerCase())] || value;
+			},
+		});
+	};
+}
+
 /** Captures the current DOM at every width, resizing the live page in between. */
 async function emitAll(base: object) {
 	for (const [index, width] of job.widths.entries()) {
@@ -256,6 +393,11 @@ async function emitAll(base: object) {
 const blank = (entry: Entry) => ({ id: entry.id, title: entry.title, name: entry.name, source: entry.importPath ?? '' });
 
 // Classic scripts run while the page is parsed; deferred ones and modules after.
+if (job.measure) {
+	installLayout();
+	observeLayout();
+	observeMedia();
+}
 const later = (script: Element) => isModule(script) || (script.hasAttribute('src') && script.hasAttribute('defer'));
 for (const script of scripts.filter((script) => isClassic(script) && !later(script))) runClassic(script);
 for (const [index, script] of scripts.filter(later).entries()) {

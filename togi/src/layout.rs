@@ -193,6 +193,18 @@ pub fn render_cached(
     dark: bool,
     fonts: &FontContext,
 ) -> Rendered {
+    let doc = layout_document(html, cache, size, dark, fonts);
+    let (page, nodes) = extract(&doc, size, dark);
+    Rendered { doc, page, nodes }
+}
+
+fn layout_document(
+    html: &str,
+    cache: &Arc<BuildCache>,
+    size: (u32, u32),
+    dark: bool,
+    fonts: &FontContext,
+) -> HtmlDocument {
     let scheme = if dark {
         ColorScheme::Dark
     } else {
@@ -233,8 +245,63 @@ pub fn render_cached(
             break;
         }
     }
-    let (page, nodes) = extract(&doc, size, dark);
-    Rendered { doc, page, nodes }
+    doc
+}
+
+/// Geometry for a synchronous DOM read during a story's play function.
+/// Use transient IDs, not tree order: HTML parsing can insert nodes.
+pub fn measure(
+    html: &str,
+    cache: &Arc<BuildCache>,
+    size: (u32, u32),
+    dark: bool,
+    fonts: &FontContext,
+    custom: &[String],
+) -> serde_json::Value {
+    let doc = layout_document(html, cache, size, dark, fonts);
+    let mut boxes = serde_json::Map::new();
+    let mut stack = vec![doc.root_element().id];
+    while let Some(id) = stack.pop() {
+        let Some(node) = doc.get_node(id) else {
+            continue;
+        };
+        stack.extend(node.children.iter().copied());
+        let Some(key) = node.attr("data-togi-measure".into()) else {
+            continue;
+        };
+        // Empty inline elements can expose computed styles without a box.
+        let rect = doc.get_client_bounding_rect(id);
+        let (dx, dy) = shift(node);
+        let mut style = serde_json::Map::new();
+        for prop in [
+            "display",
+            "visibility",
+            "background-color",
+            "color",
+            "font-family",
+            "outline-style",
+            "box-shadow",
+            "border-top-width",
+            "padding-top",
+            "position",
+            "overflow-x",
+            "overflow-y",
+        ]
+        .into_iter()
+        .chain(custom.iter().map(String::as_str))
+        {
+            style.insert(prop.into(), doc.resolved_style_value(id, prop).into());
+        }
+        let mut measurement = serde_json::json!({
+            "x":rect.as_ref().map_or(0., |r| r.x+dx),"y":rect.as_ref().map_or(0., |r| r.y+dy),
+            "width":rect.as_ref().map_or(0., |r| r.width),"height":rect.as_ref().map_or(0., |r| r.height),
+            "clientWidth":node.client_width(),"clientHeight":node.client_height(),
+            "scrollWidth":node.scroll_width(),"scrollHeight":node.scroll_height()
+        });
+        measurement["style"] = serde_json::Value::Object(style);
+        boxes.insert(key.to_string(), measurement);
+    }
+    boxes.into()
 }
 
 impl Rendered {

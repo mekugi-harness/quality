@@ -386,3 +386,42 @@ index 98e0d78d459b3fa00127c9172268e399aa14906b..492b836336d1f7b9a1f33ea664ed6cfa
          const mutationListeners = this[PropertySymbol.mutationListeners];
          if (!mutationListeners.length) {
              return;
+diff --git a/lib/query-selector/SelectorItem.js b/lib/query-selector/SelectorItem.js
+--- a/lib/query-selector/SelectorItem.js
++++ b/lib/query-selector/SelectorItem.js
+@@ -208,6 +208,9 @@
+                 return element[PropertySymbol.tagName] === 'INPUT' && element.checked
+                     ? { priorityWeight: 10 }
+                     : null;
++            case 'enabled':
++                return 'disabled' in element && !element.disabled
++                    ? { priorityWeight: 10 } : null;
+             case 'disabled':
+                 return 'disabled' in element && element.hasAttribute('disabled')
+                     ? { priorityWeight: 10 }
+diff --git a/lib/nodes/html-input-element/HTMLInputElementValueStepping.js b/lib/nodes/html-input-element/HTMLInputElementValueStepping.js
+--- a/lib/nodes/html-input-element/HTMLInputElementValueStepping.js
++++ b/lib/nodes/html-input-element/HTMLInputElementValueStepping.js
+@@ -20,7 +20,21 @@
+             case 'time':
+             case 'datetime-local':
+-            case 'range':
+                 // TODO: Implement support for additional types
+                 return null;
++            case 'range': {
++                if (input.step === 'any') {
++                    throw new DOMException('No allowed value step', 'InvalidStateError');
++                }
++                const min = Number(input.min) || 0;
++                const max = input.max === '' ? 100 : Number(input.max);
++                const step = Number(input.step) > 0 ? Number(input.step) : 1;
++                const delta = direction * Math.trunc(increment ?? 1);
++                if (!delta || max < min) return input.value;
++                const index = (Number(input.value) - min) / step;
++                const start = delta > 0 ? Math.floor(index + 1e-9) : Math.ceil(index - 1e-9);
++                const last = Math.floor((max - min) / step + 1e-9);
++                const next = Math.min(last, Math.max(0, start + delta));
++                return String(Number((min + step * next).toPrecision(15)));
++            }
+             default:
+                 throw new DOMException('This form element is not steppable.');
