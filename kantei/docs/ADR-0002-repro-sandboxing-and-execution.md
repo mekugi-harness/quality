@@ -36,11 +36,13 @@ This ADR defines a two-tier sandbox architecture, deterministic polyglot targete
   before creating a worktree. Below a configurable floor (default 2 GiB),
   return `incomplete` (exit 3) rather than filling the disk.
 - **Warm cache reuse:** Reuse local dependency/build caches without polluting the user's primary checkout:
-  - Rust: local locked slots share locked Cargo target directories per
-    repository (`git-common-dir`) under `$XDG_CACHE_HOME/kantei/repro-targets/`,
-    with automatic pruning of deleted repos, 7-day idle slots, and LRU
-    eviction above 4 GiB (`KANTEI_REPRO_CACHE_MAX_BYTES`). Ephemeral checkouts
-    and containers do not allocate persistent slot caches.
+  - Rust: local repros keep at most one persistent Cargo target directory
+    per repository (`git-common-dir`) under
+    `$XDG_CACHE_HOME/kantei/repro-targets/`; concurrent overflow slots are
+    disposable and removed on drop, with automatic pruning of deleted repos,
+    7-day idle slots, and LRU eviction above 4 GiB
+    (`KANTEI_REPRO_CACHE_MAX_BYTES`). Ephemeral checkouts and containers do
+    not allocate persistent slot caches.
   - Go: host `GOCACHE` and `GOMODCACHE` (with `-count=1` to bypass test-result caching).
   - TS/JS: read-only symlink/copy of `node_modules` (or `bun` cache) without running install scripts.
   - Python: existing project `.venv` or `UV_CACHE_DIR` with `--offline --no-sync`.
