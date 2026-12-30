@@ -144,7 +144,10 @@ per-parse `parse_timeout_micros`). Run `analyze_blast_radius`, `analyze_dead`
 - `--cache-dir <dir>`: Override the external cache base directory (default:
   `$KAGAMI_CACHE_DIR`, `$XDG_CACHE_HOME/kagami`, or `$HOME/.cache/kagami`).
   Git worktrees sharing the same `git-common-dir` automatically share
-  content-addressed extracts without writing inside working trees.
+  content-addressed extracts without writing inside working trees. Kagami
+  automatically prunes caches for deleted worktrees/repos, stale parser
+  versions, entries unused for 14 days, and least-recently-used entries
+  above its size budgets (512 MiB for `checkouts/`, 256 MiB for `shared/`).
 - `--scip <path>`: Repeatable SCIP index file (`.scip` or `.scip.json`).
 - `--format <md|json>`: Output format (default: `md`). Markdown locations use
   `file:start-end` for multiline symbols and `file:line` for single-line
