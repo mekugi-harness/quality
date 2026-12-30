@@ -1,4 +1,334 @@
+diff --git a/lib/css/declaration/computed-style/CSSComputedStyle.js b/lib/css/declaration/computed-style/CSSComputedStyle.js
+index 5e32395dc022be5d81f42744a1114aaf450f5121..4141b3bae026b34771f00a846dcb101b36f5e341 100644
+--- a/lib/css/declaration/computed-style/CSSComputedStyle.js
++++ b/lib/css/declaration/computed-style/CSSComputedStyle.js
+@@ -12,6 +12,157 @@ import MediaQueryList from '../../../match-media/MediaQueryList.js';
+ import WindowBrowserContext from '../../../window/WindowBrowserContext.js';
+ import CSSScopeRule from '../../rules/CSSScopeRule.js';
+ import CSSVariableFormatter from '../property-manager/utilities/CSSVariableFormatter.js';
++
++function splitTopLevelCommas(selectorText) {
++    const parts = [];
++    let paren = 0, bracket = 0, start = 0;
++    for (let i = 0, len = selectorText.length; i < len; i++) {
++        const ch = selectorText.charCodeAt(i);
++        if (ch === 92) { i++; continue; } // backslash
++        if (ch === 40) paren++;
++        else if (ch === 41) { if (paren > 0) paren--; }
++        else if (ch === 91) bracket++;
++        else if (ch === 93) { if (bracket > 0) bracket--; }
++        else if (ch === 44 && paren === 0 && bracket === 0) {
++            parts.push(selectorText.slice(start, i));
++            start = i + 1;
++        }
++    }
++    parts.push(selectorText.slice(start));
++    return parts;
++}
++
++function unescapeCSSIdent(raw) {
++    if (raw.indexOf('\\') === -1) return raw;
++    if (/\\[0-9a-fA-F]/.test(raw)) return null;
++    return raw.replace(/\\(.)/g, '$1');
++}
++
++function rightmostKey(selector) {
++    const trimmed = selector.trim();
++    if (!trimmed) return null;
++    // Find start of rightmost compound selector (after last top-level combinator)
++    let paren = 0, bracket = 0, start = 0;
++    for (let i = 0, len = trimmed.length; i < len; i++) {
++        const ch = trimmed.charCodeAt(i);
++        if (ch === 92) { i++; continue; }
++        if (ch === 40) paren++;
++        else if (ch === 41) { if (paren > 0) paren--; }
++        else if (ch === 91) bracket++;
++        else if (ch === 93) { if (bracket > 0) bracket--; }
++        else if (paren === 0 && bracket === 0 && (ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 62 || ch === 43 || ch === 126)) {
++            start = i + 1;
++        }
++    }
++    const compound = trimmed.slice(start);
++    if (!compound || compound.includes(':is(') || compound.includes(':where(')) return null;
++    let idVal = null, classVal = null, tagVal = null;
++    let i = 0, len = compound.length;
++    // Leading tag name
++    if (len > 0) {
++        const c0 = compound.charCodeAt(0);
++        if ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) {
++            let j = 1;
++            while (j < len) {
++                const cj = compound.charCodeAt(j);
++                if ((cj >= 65 && cj <= 90) || (cj >= 97 && cj <= 122) || (cj >= 48 && cj <= 57) || cj === 45) j++;
++                else break;
++            }
++            tagVal = compound.slice(0, j).toUpperCase();
++            i = j;
++        }
++    }
++    while (i < len) {
++        const ch = compound.charCodeAt(i);
++        if (ch === 91) { // [...]
++            i++;
++            while (i < len && compound.charCodeAt(i) !== 93) {
++                if (compound.charCodeAt(i) === 92) i++;
++                i++;
++            }
++            i++;
++        } else if (ch === 40) { // (...)
++            let depth = 1;
++            i++;
++            while (i < len && depth > 0) {
++                const c = compound.charCodeAt(i);
++                if (c === 92) i++;
++                else if (c === 40) depth++;
++                else if (c === 41) depth--;
++                i++;
++            }
++        } else if (ch === 35 || ch === 46) { // # or .
++            const isId = ch === 35;
++            i++;
++            const s0 = i;
++            while (i < len) {
++                const c = compound.charCodeAt(i);
++                if (c === 92) { i += 2; continue; }
++                if (c === 46 || c === 35 || c === 58 || c === 91 || c === 40) break;
++                i++;
++            }
++            const raw = compound.slice(s0, i);
++            const unesc = unescapeCSSIdent(raw);
++            if (unesc) {
++                if (isId && !idVal) idVal = unesc;
++                else if (!isId && !classVal) classVal = unesc;
++            }
++        } else {
++            i++;
++        }
++    }
++    if (idVal) return [1, idVal];
++    if (classVal) return [2, classVal];
++    if (tagVal) return [3, tagVal];
++    return null;
++}
++
++function getRuleIndex(cssRules) {
++    let idx = cssRules.__togiRuleIndex;
++    if (idx && idx.length === cssRules.length) return idx;
++    const byId = new Map();
++    const byClass = new Map();
++    const byTag = new Map();
++    const universal = [];
++    const nonStyle = [];
++    const add = (map, key, entry) => {
++        let list = map.get(key);
++        if (!list) { list = []; map.set(key, list); }
++        list.push(entry);
++    };
++    for (let i = 0, len = cssRules.length; i < len; i++) {
++        const rule = cssRules[i];
++        if (rule.type === CSSRuleTypeEnum.styleRule) {
++            const selectorText = rule.selectorText;
++            if (!selectorText) continue;
++            const entry = { rule, order: i };
++            const parts = splitTopLevelCommas(selectorText);
++            const buckets = [];
++            let ok = true;
++            for (let p = 0; p < parts.length; p++) {
++                const k = rightmostKey(parts[p]);
++                if (!k) { ok = false; break; }
++                buckets.push(k);
++            }
++            if (!ok) {
++                universal.push(entry);
++            } else {
++                for (let b = 0; b < buckets.length; b++) {
++                    const [kind, val] = buckets[b];
++                    if (kind === 1) add(byId, val, entry);
++                    else if (kind === 2) add(byClass, val, entry);
++                    else add(byTag, val, entry);
++                }
++            }
++        } else {
++            nonStyle.push(rule);
++        }
++    }
++    idx = { length: cssRules.length, byId, byClass, byTag, universal, nonStyle };
++    cssRules.__togiRuleIndex = idx;
++    return idx;
++}
++
+ const CSS_MEASUREMENT_REGEXP = /[0-9.]+(px|rem|em|vw|vh|%|vmin|vmax|cm|mm|in|pt|pc|Q)/g;
+ /**
+  * CSS Style Declaration utility
+@@ -142,13 +293,19 @@ export default class CSSComputedStyle {
+                 if (parentElement.element === this.element) {
+                     return parentElement.propertyManager;
+                 }
+-                for (const name of Object.keys(parentElement.propertyManager.properties)) {
++                const srcProps = parentElement.propertyManager.properties;
++                const dstProps = inheritedPropertyManager.properties;
++                const dstDefined = inheritedPropertyManager.definedPropertyNames;
++                for (const name of Object.keys(srcProps)) {
+                     if (CSSComputedStyleInheritedProperties[name]) {
+-                        inheritedPropertyManager.set(name, parentElement.propertyManager.get(name).value, parentElement.propertyManager.get(name).important);
++                        const prop = srcProps[name];
++                        dstProps[name] = { value: prop.value, important: prop.important };
++                        dstDefined[name] = true;
++                    }
++                    else if (name[0] === '-' && name[1] === '-') {
++                        cssVariables[name] = srcProps[name].value;
+                     }
+                 }
+-                Object.assign(cssVariables, parentElement.propertyManager.getVariables());
+-                propertyManager = inheritedPropertyManager.clone();
+             }
+             else {
+                 parentElement.cssTexts.sort((a, b) => a.priorityWeight - b.priorityWeight);
+@@ -235,7 +392,9 @@ export default class CSSComputedStyle {
+                     return propertyManager;
+                 }
+             }
+-            propertyManager = inheritedPropertyManager.clone();
++            if (i + 1 < max && !parentElements[i + 1].propertyManager) {
++                propertyManager = inheritedPropertyManager.clone();
++            }
+         }
+         return propertyManager;
+     }
+@@ -249,6 +408,12 @@ export default class CSSComputedStyle {
+         if (!root) {
+             return [];
+         }
++        const doc = root[PropertySymbol.ownerDocument] || root;
++        const ver = doc.__togiMutationVersion || 0;
++        const cached = root.__togiStyleSheetsCache;
++        if (cached && cached.ver === ver && !root.adoptedStyleSheets?.length) {
++            return cached.sheets;
++        }
+         const styleElements = (root.querySelectorAll('style,link[rel="stylesheet"]'));
+         let styleSheets = [];
+         for (const styleElement of styleElements) {
+@@ -260,6 +425,9 @@ export default class CSSComputedStyle {
+         if (root.adoptedStyleSheets) {
+             styleSheets = styleSheets.concat(root.adoptedStyleSheets);
+         }
++        if (!root.adoptedStyleSheets?.length) {
++            root.__togiStyleSheetsCache = { ver, sheets: styleSheets };
++        }
+         return styleSheets;
+     }
+     /**
+@@ -277,31 +445,67 @@ export default class CSSComputedStyle {
+             return;
+         }
+         const window = this.element[PropertySymbol.window];
+-        for (const rule of options.cssRules) {
+-            if (rule.type === CSSRuleTypeEnum.styleRule) {
+-                const selectorText = rule.selectorText;
+-                if (selectorText) {
+-                    for (const element of options.elements) {
+-                        const match = QuerySelector.matches(element.element, selectorText, {
+-                            ignoreErrors: true,
+-                            scope: options.scopeElement?.element
+-                        });
+-                        if (match) {
+-                            element.cssTexts.push({
+-                                cssText: rule[PropertySymbol.cssText],
+-                                priorityWeight: match.priorityWeight
+-                            });
+-                        }
++        const index = getRuleIndex(options.cssRules);
++        const matchOpts = {
++            ignoreErrors: true,
++            scope: options.scopeElement?.element
++        };
++        for (let ei = 0, elen = options.elements.length; ei < elen; ei++) {
++            const element = options.elements[ei];
++            const el = element.element;
++            const seen = new Set();
++            const candidates = [];
++            const collect = (list) => {
++                if (!list) return;
++                for (let j = 0, l = list.length; j < l; j++) {
++                    const entry = list[j];
++                    if (!seen.has(entry.order)) {
++                        seen.add(entry.order);
++                        candidates.push(entry);
+                     }
+                 }
++            };
++            collect(index.universal);
++            const tag = el[PropertySymbol.tagName];
++            if (tag) collect(index.byTag.get(tag));
++            const idAttr = el.getAttribute('id');
++            if (idAttr) collect(index.byId.get(idAttr));
++            const classAttr = el.getAttribute('class');
++            if (classAttr) {
++                const classes = classAttr.trim().split(/\s+/);
++                for (let c = 0; c < classes.length; c++) {
++                    collect(index.byClass.get(classes[c]));
++                }
+             }
+-            else if (rule.type === CSSRuleTypeEnum.mediaRule &&
+-                // TODO: We need to send in a predefined root font size as it will otherwise be calculated using Window.getComputedStyle(), which will cause a never ending loop. Is there another solution?
+-                new MediaQueryList({
+-                    window,
+-                    media: rule.conditionText,
+-                    rootFontSize: this.element[PropertySymbol.tagName] === 'HTML' ? 16 : null
+-                }).matches) {
++            candidates.sort((a, b) => a.order - b.order);
++            for (let ci = 0, clen = candidates.length; ci < clen; ci++) {
++                const rule = candidates[ci].rule;
++                const match = QuerySelector.matches(el, rule.selectorText, matchOpts);
++                if (match) {
++                    element.cssTexts.push({
++                        cssText: rule[PropertySymbol.cssText],
++                        priorityWeight: match.priorityWeight
++                    });
++                }
++            }
++        }
++        for (const rule of index.nonStyle) {
++            if (rule.type === CSSRuleTypeEnum.mediaRule) {
++                const isHtml = this.element[PropertySymbol.tagName] === 'HTML';
++                const mediaCache = window.__togiMediaCache || (window.__togiMediaCache = new Map());
++                const mediaKey = window.innerWidth + 'x' + window.innerHeight + ':' + (isHtml ? '1:' : '0:') + rule.conditionText;
++                let matches = mediaCache.get(mediaKey);
++                if (matches === undefined) {
++                    matches = new MediaQueryList({
++                        window,
++                        media: rule.conditionText,
++                        rootFontSize: isHtml ? 16 : null
++                    }).matches;
++                    mediaCache.set(mediaKey, matches);
++                }
++                if (!matches) {
++                    continue;
++                }
+                 this.parseCSSRules({
+                     elements: options.elements,
+                     cssRules: rule.cssRules,
+diff --git a/lib/css/declaration/property-manager/CSSPropertyManager.js b/lib/css/declaration/property-manager/CSSPropertyManager.js
+index b4195b932b5b2cc57983aa35b0b29ceee47e1139..7813152faa3865333221cb8949f68be56fbe8b95 100644
+--- a/lib/css/declaration/property-manager/CSSPropertyManager.js
++++ b/lib/css/declaration/property-manager/CSSPropertyManager.js
+@@ -516,7 +516,13 @@ export default class CSSPropertyManager {
+     clone() {
+         const _class = this.constructor;
+         const clone = new _class();
+-        clone.properties = structuredClone(this.properties);
++        const src = this.properties;
++        const dst = {};
++        for (const key in src) {
++            const prop = src[key];
++            dst[key] = { value: prop.value, important: prop.important };
++        }
++        clone.properties = dst;
+         clone.definedPropertyNames = Object.assign({}, this.definedPropertyNames);
+         return clone;
+     }
 diff --git a/lib/css/declaration/property-manager/utilities/CSSValueFormatter.js b/lib/css/declaration/property-manager/utilities/CSSValueFormatter.js
+index ce47ecaf38ac0b7129635793fdf4c56dcfc6955d..1f5bc009d56512740386680ea9aa912be9726a32 100644
 --- a/lib/css/declaration/property-manager/utilities/CSSValueFormatter.js
 +++ b/lib/css/declaration/property-manager/utilities/CSSValueFormatter.js
 @@ -1,6 +1,6 @@
@@ -10,9 +340,10 @@ diff --git a/lib/css/declaration/property-manager/utilities/CSSValueFormatter.js
  const DEGREE_REGEXP = /^[0-9]+deg$/;
  const URL_REGEXP = /^url\(\s*([^)]*)\s*\)$/;
 diff --git a/lib/match-media/MediaQueryList.js b/lib/match-media/MediaQueryList.js
+index eb36b6283ec9c80a04b3ffc23db520ced1014376..9fc15de6bf8878b4aa6139584cb35ecfbd0461f4 100644
 --- a/lib/match-media/MediaQueryList.js
 +++ b/lib/match-media/MediaQueryList.js
-@@ -87,7 +87,7 @@
+@@ -87,7 +87,7 @@ export default class MediaQueryList extends EventTarget {
      addEventListener(type, listener) {
          super.addEventListener(type, listener);
          if (type === 'change') {
@@ -22,9 +353,10 @@ diff --git a/lib/match-media/MediaQueryList.js b/lib/match-media/MediaQueryList.
                  const matches = this.matches;
                  if (matches !== matchesState) {
 diff --git a/lib/nodes/html-html-element/HTMLHtmlElement.js b/lib/nodes/html-html-element/HTMLHtmlElement.js
+index 778ec60a8d4869166f221c423e4135c2d7722418..a836b72036c79cac28e488ddc87f629d09549f2f 100644
 --- a/lib/nodes/html-html-element/HTMLHtmlElement.js
 +++ b/lib/nodes/html-html-element/HTMLHtmlElement.js
-@@ -5,5 +5,13 @@
+@@ -5,5 +5,13 @@ import HTMLElement from '../html-element/HTMLElement.js';
   * @see https://developer.mozilla.org/en-US/docs/Web/API/HTMLHtmlElement
   */
  export default class HTMLHtmlElement extends HTMLElement {
@@ -39,3 +371,18 @@ diff --git a/lib/nodes/html-html-element/HTMLHtmlElement.js b/lib/nodes/html-htm
  }
  //# sourceMappingURL=HTMLHtmlElement.js.map
 \ No newline at end of file
+diff --git a/lib/nodes/node/Node.js b/lib/nodes/node/Node.js
+index 98e0d78d459b3fa00127c9172268e399aa14906b..492b836336d1f7b9a1f33ea664ed6cfa22b445b7 100644
+--- a/lib/nodes/node/Node.js
++++ b/lib/nodes/node/Node.js
+@@ -639,6 +639,10 @@ export default class Node extends EventTarget {
+      */
+     [PropertySymbol.reportMutation](record) {
+         this[PropertySymbol.clearCache]();
++        const doc = this[PropertySymbol.ownerDocument];
++        if (doc) {
++            doc.__togiMutationVersion = (doc.__togiMutationVersion || 0) + 1;
++        }
+         const mutationListeners = this[PropertySymbol.mutationListeners];
+         if (!mutationListeners.length) {
+             return;

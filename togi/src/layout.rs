@@ -8,9 +8,10 @@ use blitz_traits::shell::{ColorScheme, Viewport};
 use cssparser::{Parser, Token};
 use data_url::DataUrl;
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once, RwLock};
 
 const ORIGIN: &str = "http://togi.invalid/";
 
@@ -82,25 +83,36 @@ fn keyboard_html(html: &str) -> Cow<'_, str> {
     Cow::Owned(output)
 }
 
-/// Serves stylesheets, fonts and images from the build directory only.
-struct BuildFiles(PathBuf);
+/// Shared cache of build files (stylesheets with keyboard CSS applied, fonts, images).
+pub struct BuildCache {
+    root: PathBuf,
+    files: RwLock<HashMap<String, Option<Bytes>>>,
+}
 
-impl NetProvider for BuildFiles {
-    fn fetch(&self, _doc: usize, request: Request, handler: Box<dyn NetHandler>) {
-        let url = request.url.to_string();
-        if request.url.scheme() == "data" {
-            return match data_url(&url) {
-                Some(bytes) => handler.bytes(url, Bytes::from(bytes)),
-                None => handler.error(url, "unsupported data URL".into()),
-            };
+impl BuildCache {
+    pub fn new(root: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            root: root.to_path_buf(),
+            files: RwLock::new(HashMap::new()),
+        })
+    }
+
+    fn load(&self, req_path: &str) -> Option<Bytes> {
+        if let Some(cached) = self
+            .files
+            .read()
+            .ok()
+            .and_then(|map| map.get(req_path).cloned())
+        {
+            return cached;
         }
-        let path = self.0.join(request.url.path().trim_start_matches('/'));
+        let path = self.root.join(req_path.trim_start_matches('/'));
         let inside = path
             .canonicalize()
-            .is_ok_and(|path| path.starts_with(&self.0));
-        match std::fs::read(&path) {
-            Ok(bytes) if inside && url.starts_with(ORIGIN) => {
-                let bytes = if request.url.path().ends_with(".css")
+            .is_ok_and(|path| path.starts_with(&self.root));
+        let loaded = match std::fs::read(&path) {
+            Ok(bytes) if inside => {
+                let bytes = if req_path.ends_with(".css")
                     && let Ok(css) = std::str::from_utf8(&bytes)
                     && let Cow::Owned(adapted) = keyboard_css(css)
                 {
@@ -108,9 +120,42 @@ impl NetProvider for BuildFiles {
                 } else {
                     bytes
                 };
-                handler.bytes(url, Bytes::from(bytes))
+                Some(Bytes::from(bytes))
             }
-            _ => handler.error(url, "outside the build directory".into()),
+            _ => None,
+        };
+        if let Ok(mut map) = self.files.write() {
+            map.insert(req_path.to_string(), loaded.clone());
+        }
+        loaded
+    }
+}
+
+/// Serves stylesheets, fonts and images from the build directory only.
+struct BuildFiles {
+    cache: Arc<BuildCache>,
+    fetched: Arc<AtomicBool>,
+}
+
+impl NetProvider for BuildFiles {
+    fn fetch(&self, _doc: usize, request: Request, handler: Box<dyn NetHandler>) {
+        let url = request.url.to_string();
+        if request.url.scheme() == "data" {
+            return match data_url(&url) {
+                Some(bytes) => {
+                    self.fetched.store(true, Ordering::Relaxed);
+                    handler.bytes(url, Bytes::from(bytes))
+                }
+                None => handler.error(url, "unsupported data URL".into()),
+            };
+        }
+        if url.starts_with(ORIGIN)
+            && let Some(bytes) = self.cache.load(request.url.path())
+        {
+            self.fetched.store(true, Ordering::Relaxed);
+            handler.bytes(url, bytes);
+        } else {
+            handler.error(url, "outside the build directory".into());
         }
     }
 }
@@ -127,9 +172,22 @@ pub struct Rendered {
     nodes: Vec<NodeId>,
 }
 
+static INIT_PREFS: Once = Once::new();
+
+#[cfg(test)]
 pub fn render(
     html: &str,
     root: &Path,
+    size: (u32, u32),
+    dark: bool,
+    fonts: &FontContext,
+) -> Rendered {
+    render_cached(html, &BuildCache::new(root), size, dark, fonts)
+}
+
+pub fn render_cached(
+    html: &str,
+    cache: &Arc<BuildCache>,
     size: (u32, u32),
     dark: bool,
     fonts: &FontContext,
@@ -139,29 +197,40 @@ pub fn render(
     } else {
         ColorScheme::Light
     };
-    // Blitz leaves `:has()` off, but shipped stylesheets rely on it.
-    stylo_static_prefs::set_pref!("layout.css.has-selector.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.grid-template-subgrid-value.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.line-clamp.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.display-webkit-box.enabled", true);
-    // Preserve paint overrides for the text contrast check.
-    stylo_static_prefs::set_pref!("layout.css.webkit-text-fill-color.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.background-clip.text.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.backdrop-filter.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.masking.enabled", true);
+    INIT_PREFS.call_once(|| {
+        // Blitz leaves `:has()` off, but shipped stylesheets rely on it.
+        stylo_static_prefs::set_pref!("layout.css.has-selector.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.grid-template-subgrid-value.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.line-clamp.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.display-webkit-box.enabled", true);
+        // Preserve paint overrides for the text contrast check.
+        stylo_static_prefs::set_pref!("layout.css.webkit-text-fill-color.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.background-clip.text.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.backdrop-filter.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.masking.enabled", true);
+    });
+    let fetched = Arc::new(AtomicBool::new(false));
     let mut doc = HtmlDocument::from_html(
         &keyboard_html(html),
         DocumentConfig {
             viewport: Some(Viewport::new(size.0, size.1, 1.0, scheme)),
             base_url: Some(ORIGIN.into()),
-            net_provider: Some(Arc::new(BuildFiles(root.to_path_buf()))),
+            net_provider: Some(Arc::new(BuildFiles {
+                cache: Arc::clone(cache),
+                fetched: Arc::clone(&fetched),
+            })),
             font_ctx: Some(fonts.clone()),
             ..Default::default()
         },
     );
-    // Stylesheets request fonts and images once parsed, so settle in passes.
+    // Stylesheets request fonts and images once parsed, so settle in passes
+    // until a pass triggers no further resource fetches.
     for _ in 0..4 {
+        fetched.store(false, Ordering::Relaxed);
         doc.resolve_at_frame_time();
+        if !fetched.load(Ordering::Relaxed) {
+            break;
+        }
     }
     let (page, nodes) = extract(&doc, size, dark);
     Rendered { doc, page, nodes }

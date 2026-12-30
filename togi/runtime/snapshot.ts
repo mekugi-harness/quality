@@ -52,6 +52,15 @@ GlobalRegistrator.register({
 });
 
 Object.assign(globalThis, streams);
+// Bundling renames happy-dom's per-window subclasses, which breaks libraries
+// like @testing-library/dom that match DOM nodes via constructor.name.
+for (const key of Object.getOwnPropertyNames(window)) {
+	if (!/^(?:(?:HTML|SVG)\w*Element|Element|Text|Comment|DocumentFragment|Document|Node)$/.test(key)) continue;
+	const ctor = (window as any)[key];
+	if (typeof ctor === 'function' && ctor.name !== key) {
+		Object.defineProperty(ctor, 'name', { value: key, configurable: true });
+	}
+}
 
 // A relative URL starts from the page's own file. Single-page apps serve that
 // file for every route, so the site root is tried as well.
@@ -176,10 +185,11 @@ const within = async <T>(work: Promise<T>, ms: number, late: T) => Promise.race(
  * Polls because happy-dom copies a subtree observer onto every inserted node,
  * which costs more than rendering the story.
  */
+const domVersion = () => (document as any).__togiMutationVersion ?? 0;
+
 async function settle(quiet: number, limit: number) {
-	const size = () => document.getElementsByTagName('*').length + (document.body.textContent?.length ?? 0) * 1e6;
 	const end = performance.now() + limit;
-	for (let last = -1, now = size(); last !== now && performance.now() < end; now = size()) {
+	for (let last = -1, now = domVersion(); last !== now && performance.now() < end; now = domVersion()) {
 		last = now;
 		await sleep(quiet);
 	}
@@ -233,8 +243,10 @@ function capture() {
 async function emitAll(base: object) {
 	for (const [index, width] of job.widths.entries()) {
 		if (index > 0) {
+			const before = domVersion();
 			(window as any).happyDOM.setViewport({ width, height: job.height });
-			await settle(40, 300);
+			await sleep(0);
+			if (domVersion() !== before) await settle(15, 250);
 		}
 		await emit({ ...base, width, ...capture() });
 	}
@@ -284,17 +296,19 @@ if (job.mode === 'app') {
 		const done = new Promise<string>((ok) => (finish = ok));
 		if (index > 0) channel?.emit('setCurrentStory', { storyId: entry.id, viewMode: 'story' });
 		// The first story can finish before the listeners above exist.
-		const ended = setInterval(() => {
+		const checkRender = () => {
 			const render = w.__STORYBOOK_PREVIEW__?.currentRender;
 			if (render?.id !== entry.id) return;
 			if (render.phase === 'finished') finish('rendered');
 			if (render.phase === 'errored') finish('play-failed');
-		}, 250);
+		};
+		checkRender();
+		const ended = setInterval(checkRender, 50);
 		const status = channel ? await within(done, job.timeoutMs, 'timeout') : 'failed';
 		clearInterval(ended);
 		// Storybook reports the render before it swaps its placeholder for the story.
-		for (let i = 0; i < 100 && document.body.classList.contains('sb-show-preparing-story'); i++) await sleep(20);
-		await settle(80, 600);
+		for (let i = 0; i < 100 && document.body.classList.contains('sb-show-preparing-story'); i++) await sleep(10);
+		await settle(15, 400);
 		await emitAll({ ...blank(entry), status, note: reason || (status === 'failed' ? (document.querySelector('#error-message')?.textContent || problems[0] || '').slice(0, 300) : '') });
 	}
 }
