@@ -638,6 +638,27 @@ pub struct SimilarFindings {
     pub truncated: bool,
 }
 
+const REMOVED_INTERFACE_NAME_LIMIT: usize = 24;
+const REMOVED_INTERFACE_REF_LIMIT: usize = 40;
+const REMOVED_INTERFACE_PER_FILE_LIMIT: usize = 4;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RemovedInterfaceRef {
+    pub name: String,
+    pub file: String,
+    pub line: usize,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RemovedInterfaceFindings {
+    pub removed_names: Vec<String>,
+    pub total_refs: usize,
+    pub refs: Vec<RemovedInterfaceRef>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct KagamiPreflight {
     pub diagnostic: StageDiagnostic,
@@ -645,6 +666,8 @@ pub struct KagamiPreflight {
     pub unchanged_dead: UnchangedDeadOutcome,
     pub similar: Option<SimilarFindings>,
     pub doc_diagnostics: Option<DeadFindings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed_interface_refs: Option<RemovedInterfaceFindings>,
     pub boundaries: Option<ChangedBoundarySummary>,
 }
 
@@ -656,6 +679,7 @@ impl KagamiPreflight {
             unchanged_dead: UnchangedDeadOutcome::Skipped { reason },
             similar: None,
             doc_diagnostics: None,
+            removed_interface_refs: None,
             boundaries: None,
         }
     }
@@ -1954,10 +1978,18 @@ impl KagamiIndex {
         };
         let doc_ms = t_docs.elapsed().as_millis();
 
+        let t_removed = Instant::now();
+        let removed_interface_refs = index.removed_interface_refs_for_scope(scope);
+        let removed_ms = t_removed.elapsed().as_millis();
+
         let diagnostic = if errors.is_empty() {
             let dead_count = dead.as_ref().map_or(0, |d| d.report.total_dead);
             let doc_count = doc_diagnostics.as_ref().map_or(0, |d| d.report.total_dead);
             let sim_count = similar.as_ref().map_or(0, |s| s.pairs.len());
+            let removed_suffix = match &removed_interface_refs {
+                Some(r) => format!(", removed_refs={} ({removed_ms}ms)", r.total_refs),
+                None => String::new(),
+            };
             let bound_suffix = match &boundaries {
                 Some(b) => format!(
                     ", boundaries={} ({} bridges, {bound_ms}ms)",
@@ -1980,7 +2012,7 @@ impl KagamiIndex {
                 "kagami",
                 "ok",
                 format!(
-                    "indexed {files_indexed} files ({symbol_count} symbols) in {build_ms}ms{scip_suffix}; dead={dead_count} ({dead_ms}ms){unchanged_suffix}, docs={doc_count} ({doc_ms}ms), similar={sim_count} ({sim_ms}ms){bound_suffix}"
+                    "indexed {files_indexed} files ({symbol_count} symbols) in {build_ms}ms{scip_suffix}; dead={dead_count} ({dead_ms}ms){unchanged_suffix}, docs={doc_count} ({doc_ms}ms){removed_suffix}, similar={sim_count} ({sim_ms}ms){bound_suffix}"
                 ),
             )
         } else {
@@ -2000,6 +2032,7 @@ impl KagamiIndex {
                 dead,
                 unchanged_dead,
                 doc_diagnostics,
+                removed_interface_refs,
                 similar,
                 boundaries,
                 diagnostic,
@@ -2769,6 +2802,172 @@ impl KagamiIndex {
             });
         }
         out
+    }
+
+    /// Sweep surviving head files for string-keyed, member-call, config, or
+    /// backticked doc references to interface/tool/feature names removed in
+    /// base..head. Uses git diff + git grep directly against pinned Git
+    /// objects so it stays offline, deterministic, and fast.
+    fn removed_interface_refs_for_scope(
+        &self,
+        scope: &KagamiDiffScope,
+    ) -> Option<RemovedInterfaceFindings> {
+        if self.inner.base_sha == self.inner.head_sha || !scope.has_code_deletions {
+            return None;
+        }
+        let Ok(head_idx) = self.resolve_ref(false) else {
+            return None;
+        };
+        let diff_out = git::local_command(&self.inner.repo)
+            .args([
+                "diff",
+                "--unified=3",
+                "--no-color",
+                &self.inner.base_sha,
+                &self.inner.head_sha,
+            ])
+            .output()
+            .ok()?;
+        if !diff_out.status.success() {
+            return None;
+        }
+        let diff_text = String::from_utf8_lossy(&diff_out.stdout);
+        let removed_names = extract_removed_interface_names(&diff_text);
+        if removed_names.is_empty() {
+            return None;
+        }
+
+        let mut grep_args: Vec<String> = vec![
+            "grep".to_string(),
+            "-n".to_string(),
+            "-I".to_string(),
+            "-F".to_string(),
+            "-w".to_string(),
+        ];
+        for name in &removed_names {
+            grep_args.push("-e".to_string());
+            grep_args.push(name.clone());
+        }
+        grep_args.push(self.inner.head_sha.clone());
+
+        let grep_out = git::local_command(&self.inner.repo)
+            .args(&grep_args)
+            .output()
+            .ok()?;
+        if !grep_out.status.success() && grep_out.stdout.is_empty() {
+            return None;
+        }
+
+        let prefix = format!("{}:", self.inner.head_sha);
+        let has_allowlist = !head_idx.allowlist.is_empty();
+        let mut raw_refs: Vec<RemovedInterfaceRef> = Vec::new();
+        let mut seen: HashSet<(String, String, usize)> = HashSet::new();
+
+        for raw_line in String::from_utf8_lossy(&grep_out.stdout).lines() {
+            let Some(rest) = raw_line.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Some((file, after_file)) = rest.split_once(':') else {
+                continue;
+            };
+            let Some((line_str, line_text)) = after_file.split_once(':') else {
+                continue;
+            };
+            let Ok(line_no) = line_str.parse::<usize>() else {
+                continue;
+            };
+            let norm_file = normalize_path(file);
+            if should_skip_removed_interface_file(&norm_file)
+                || (has_allowlist && head_idx.allowlist.contains(&norm_file))
+                || is_negative_or_compat_line(line_text)
+            {
+                continue;
+            }
+            for name in &removed_names {
+                if has_allowlist && head_idx.allowlist.contains(name) {
+                    continue;
+                }
+                if !line_references_interface(&norm_file, line_text, name) {
+                    continue;
+                }
+                if seen.insert((name.clone(), norm_file.clone(), line_no)) {
+                    let trimmed = line_text.trim();
+                    let snippet = if trimmed.len() > 140 {
+                        let mut end = 140;
+                        while !trimmed.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        format!("{}...", &trimmed[..end])
+                    } else {
+                        trimmed.to_string()
+                    };
+                    raw_refs.push(RemovedInterfaceRef {
+                        name: name.clone(),
+                        file: norm_file.clone(),
+                        line: line_no,
+                        snippet,
+                    });
+                }
+            }
+        }
+
+        if raw_refs.is_empty() {
+            return None;
+        }
+
+        raw_refs.sort_by(|a, b| {
+            let a_test = is_test_path(&a.file);
+            let b_test = is_test_path(&b.file);
+            a_test
+                .cmp(&b_test)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.file.cmp(&b.file))
+                .then_with(|| a.line.cmp(&b.line))
+        });
+
+        let total_refs = raw_refs.len();
+        let mut per_file_counts: HashMap<(String, String), usize> = HashMap::new();
+        let mut by_name: std::collections::BTreeMap<String, VecDeque<RemovedInterfaceRef>> =
+            std::collections::BTreeMap::new();
+        for item in raw_refs {
+            let count = per_file_counts
+                .entry((item.name.clone(), item.file.clone()))
+                .or_insert(0);
+            if *count >= REMOVED_INTERFACE_PER_FILE_LIMIT {
+                continue;
+            }
+            *count += 1;
+            by_name
+                .entry(item.name.clone())
+                .or_default()
+                .push_back(item);
+        }
+
+        let active_names: Vec<String> = by_name.keys().cloned().collect();
+        let mut kept = Vec::new();
+        while kept.len() < REMOVED_INTERFACE_REF_LIMIT {
+            let mut progressed = false;
+            for queue in by_name.values_mut() {
+                if let Some(item) = queue.pop_front() {
+                    kept.push(item);
+                    progressed = true;
+                    if kept.len() >= REMOVED_INTERFACE_REF_LIMIT {
+                        break;
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+
+        let truncated = total_refs > kept.len();
+        Some(RemovedInterfaceFindings {
+            removed_names: active_names,
+            total_refs,
+            refs: kept,
+            truncated,
+        })
     }
 
     fn similar_for_scope(
@@ -3915,6 +4114,222 @@ fn is_valid_symbol_token(raw: &str) -> bool {
         return false;
     }
     true
+}
+
+fn is_removed_interface_candidate(name: &str) -> bool {
+    if name.len() < 6 || name.len() > 64 {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return false;
+    }
+    let has_separator = bytes.iter().any(|b| matches!(b, b'_' | b'-'));
+    let has_camel = bytes
+        .windows(2)
+        .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase());
+    if !has_separator && !has_camel {
+        return false;
+    }
+    const IGNORED_SUFFIXES: &[&str] = &[
+        "_test",
+        "_tests",
+        "_spec",
+        "_mod",
+        "_util",
+        "_utils",
+        "_helper",
+        "_helpers",
+        "_impl",
+        "_types",
+        "_error",
+        "_errors",
+        "_config",
+        "_state",
+        "_context",
+        "_client",
+        "_server",
+        "_manager",
+        "_handler",
+        "_handlers",
+        "_options",
+        "_params",
+        "_id",
+    ];
+    let lower = name.to_ascii_lowercase();
+    !IGNORED_SUFFIXES.iter().any(|s| lower.ends_with(s))
+}
+
+fn extract_quoted_value_after(line: &str, key: &str) -> Option<String> {
+    let idx = line.find(key)?;
+    let rest = line[idx + key.len()..].trim_start();
+    let quote = rest.as_bytes().first().copied()?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let inner = &rest[1..];
+    let end = inner.find(quote as char)?;
+    Some(inner[..end].to_string())
+}
+
+fn extract_registration_names_from_line(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in [
+        "name:",
+        "name =",
+        "\"name\":",
+        "key:",
+        "key =",
+        "tool_name:",
+        "tool_name =",
+    ] {
+        if let Some(val) = extract_quoted_value_after(line, key)
+            && is_removed_interface_candidate(&val)
+        {
+            out.push(val);
+        }
+    }
+    if line.contains("const ")
+        && (line.contains("_TOOL_NAME")
+            || line.contains("_COMMAND_NAME")
+            || line.contains("_FEATURE_KEY"))
+        && let Some(val) = extract_quoted_value_after(line, "=")
+        && is_removed_interface_candidate(&val)
+    {
+        out.push(val);
+    }
+    out
+}
+
+fn extract_removed_interface_names(diff_text: &str) -> Vec<String> {
+    let mut removed: BTreeSet<String> = BTreeSet::new();
+    let mut added: HashSet<String> = HashSet::new();
+    let mut current_file = String::new();
+    let mut skip_file = false;
+    let mut in_cfg_test = false;
+    let mut recent_key: Option<String> = None;
+
+    for line in diff_text.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git a/") {
+            let path = rest.split(" b/").next().unwrap_or("").to_string();
+            current_file = normalize_path(&path);
+            skip_file = current_file.is_empty()
+                || is_markdown_path(&current_file)
+                || is_test_path(&current_file)
+                || should_skip_removed_interface_file(&current_file);
+            in_cfg_test = false;
+            recent_key = None;
+            continue;
+        }
+        if skip_file {
+            continue;
+        }
+        if line.contains("#[cfg(test)]") {
+            in_cfg_test = true;
+            continue;
+        }
+        if in_cfg_test {
+            continue;
+        }
+        if line.starts_with("deleted file mode ") {
+            let lower = current_file.to_ascii_lowercase();
+            let looks_like_interface_dir = lower.contains("/handlers/")
+                || lower.contains("/tools/")
+                || lower.contains("/commands/");
+            if looks_like_interface_dir
+                && let Some(stem) = Path::new(&current_file)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                && is_removed_interface_candidate(stem)
+            {
+                removed.insert(stem.to_string());
+            }
+            continue;
+        }
+        if line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("@@ ") {
+            recent_key = None;
+            continue;
+        }
+        if let Some(body) = line.strip_prefix('-') {
+            for name in extract_registration_names_from_line(body) {
+                removed.insert(name);
+            }
+        } else if let Some(body) = line.strip_prefix('+') {
+            for name in extract_registration_names_from_line(body) {
+                added.insert(name);
+            }
+            if body.contains("Stage::Removed")
+                && let Some(ref key) = recent_key
+            {
+                removed.insert(key.clone());
+            }
+        } else if let Some(body) = line.strip_prefix(' ')
+            && let Some(val) = extract_quoted_value_after(body, "key:")
+                .or_else(|| extract_quoted_value_after(body, "key ="))
+            && is_removed_interface_candidate(&val)
+        {
+            recent_key = Some(val);
+        }
+    }
+
+    removed
+        .into_iter()
+        .filter(|n| !added.contains(n))
+        .take(REMOVED_INTERFACE_NAME_LIMIT)
+        .collect()
+}
+
+fn should_skip_removed_interface_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    is_historical_doc_path(path)
+        || is_vendored_path(path)
+        || is_minified_asset(path)
+        || lower.ends_with(".snap")
+        || lower.ends_with(".lock")
+        || lower.ends_with("schema.json")
+        || lower.ends_with("models.json")
+}
+
+fn is_negative_or_compat_line(line: &str) -> bool {
+    line.contains("!contains(")
+        || (line.contains(".contains(") && line.contains('!'))
+        || line.contains("assert_visible_lacks")
+        || line.contains("assert_registered_lacks")
+        || line.contains("assert_lacks")
+        || line.contains("Stage::Removed")
+        || line.contains("legacy_key")
+        || line.contains("removed compatibility flag")
+}
+
+fn line_references_interface(file: &str, line: &str, name: &str) -> bool {
+    if is_markdown_path(file) {
+        return line.contains(&format!("`{name}`"))
+            || line.contains(&format!("`tools.{name}"))
+            || line.contains(&format!("`{name}("));
+    }
+    if line.contains(&format!("\"{name}\""))
+        || line.contains(&format!("'{name}'"))
+        || line.contains(&format!("`{name}`"))
+    {
+        return true;
+    }
+    if line.contains(&format!(".{name}(")) {
+        return true;
+    }
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed.strip_prefix(name) {
+        let rest_trimmed = rest.trim_start();
+        if rest_trimmed.starts_with('=') {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_historical_doc_path(path: &str) -> bool {
@@ -5337,6 +5752,95 @@ struct PreexistingDeadType {
         assert!(
             !has_diag("CHANGELOG.md", "stale_ref", "historical_api"),
             "historical CHANGELOG.md must not report stale_ref; items={items:?}"
+        );
+    }
+
+    #[test]
+    fn test_removed_interface_sweep_catches_string_and_doc_refs_and_skips_locals_and_negative_assertions()
+     {
+        let repo = TempGitRepo::new("removed-interface-sweep");
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname = \"sweepdemo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        repo.write(
+            "src/handlers/write_stdin.rs",
+            "pub fn spec_name() -> &'static str { let name = \"write_stdin\"; name }\n",
+        );
+        repo.write(
+            "src/activity.rs",
+            "pub fn label(name: &str) -> Option<&'static str> { match name { \"write_stdin\" => Some(\"Sending\"), _ => None } }\n",
+        );
+        repo.write(
+            "src/runner.rs",
+            "pub fn run() { let write_stdin = 1; let _ = write_stdin; }\n",
+        );
+        repo.write(
+            "src/tests.rs",
+            "pub fn check(s: &str) { assert!(!s.contains(\"write_stdin\")); }\n",
+        );
+        repo.write(
+            "tests/e2e.js",
+            "await tools.write_stdin({ session_id: 1 });\n",
+        );
+        repo.write(
+            "docs/testing.md",
+            "# Testing\n\nExercises `write_stdin` directly.\n",
+        );
+        repo.write("CHANGELOG.md", "# Changelog\n\nRemoved `write_stdin`.\n");
+        let base_sha = repo.commit_all("base");
+
+        std::fs::remove_file(repo.path().join("src/handlers/write_stdin.rs")).unwrap();
+        let head_sha = repo.commit_all("head");
+
+        let scope = repo.diff_scope(&base_sha, &head_sha);
+        let (_idx, preflight) = KagamiIndex::build(
+            repo.path().to_path_buf(),
+            head_sha,
+            base_sha,
+            &scope,
+            KagamiAnalysisOptions::default(),
+            DEFAULT_KAGAMI_TIMEOUT,
+        );
+        let findings = preflight
+            .removed_interface_refs
+            .expect("expected removed_interface_refs findings");
+        assert!(findings.removed_names.contains(&"write_stdin".to_string()));
+        let has_ref = |file: &str| {
+            findings
+                .refs
+                .iter()
+                .any(|r| r.name == "write_stdin" && r.file == file)
+        };
+        assert!(
+            has_ref("src/activity.rs"),
+            "expected string literal hit in src/activity.rs: {:?}",
+            findings.refs
+        );
+        assert!(
+            has_ref("tests/e2e.js"),
+            "expected member call hit in tests/e2e.js: {:?}",
+            findings.refs
+        );
+        assert!(
+            has_ref("docs/testing.md"),
+            "expected backticked doc hit in docs/testing.md: {:?}",
+            findings.refs
+        );
+        assert!(
+            !has_ref("src/runner.rs"),
+            "local variable binding must not be flagged: {:?}",
+            findings.refs
+        );
+        assert!(
+            !has_ref("src/tests.rs"),
+            "negative assertion must not be flagged: {:?}",
+            findings.refs
+        );
+        assert!(
+            !has_ref("CHANGELOG.md"),
+            "historical changelog must not be flagged: {:?}",
+            findings.refs
         );
     }
 

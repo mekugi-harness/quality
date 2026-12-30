@@ -141,6 +141,25 @@ impl Evidence {
                 write_symbol(&mut out, symbol);
             }
         }
+        if let Some(r) = &p.removed_interface_refs {
+            section(
+                &mut out,
+                "References to removed interfaces",
+                r.total_refs,
+                r.truncated,
+            );
+            for item in &r.refs {
+                writeln!(
+                    out,
+                    "    {}:{}  [{}]  {}",
+                    item.file.escape_debug(),
+                    item.line,
+                    item.name.escape_debug(),
+                    item.snippet.escape_debug(),
+                )
+                .unwrap();
+            }
+        }
         if let Some(b) = &p.boundaries {
             section(
                 &mut out,
