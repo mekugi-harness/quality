@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CACHE_SCHEMA_VERSION: u32 = 1;
 
@@ -138,6 +139,45 @@ pub(crate) fn kantei_cache_root() -> Option<PathBuf> {
 
 fn default_cache_dir() -> Option<PathBuf> {
     Some(kantei_cache_root()?.join("stages"))
+}
+
+pub(crate) fn prune_stages_dir(dir: &Path, max_age: Duration, max_bytes: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let mut survivors: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+        if now.duration_since(mtime).is_ok_and(|age| age > max_age) {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        let size = meta.len();
+        total_bytes = total_bytes.saturating_add(size);
+        survivors.push((path, size, mtime));
+    }
+
+    if total_bytes > max_bytes {
+        survivors.sort_by_key(|(_, _, mtime)| *mtime);
+        for (path, size, _) in survivors {
+            if total_bytes <= max_bytes {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total_bytes = total_bytes.saturating_sub(size);
+            }
+        }
+    }
 }
 
 struct Fnv1a64(u64);

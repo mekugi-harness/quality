@@ -1461,6 +1461,7 @@ async fn finish_by<T>(
 }
 
 pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
+    crate::worktree_pool::prune_kantei_caches_if_due();
     let (target, mut kantei_cfg) = opts.diff.resolve()?;
     let base_sha = target.base_sha.clone();
     let head_sha = target.head_sha.clone();
