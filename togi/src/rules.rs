@@ -628,12 +628,76 @@ fn icon_label(page: &Page, mut row: usize) -> Option<(Rect, f64, usize)> {
     }
 }
 
+// A full-width subgrid contributes its start margin, border and padding
+// to the first max-content track. Blitz stacks its cells instead, so use
+// the icon's intrinsic width and the insets along the shared track.
+fn subgrid_icon(page: &Page, mut row: usize, gap: f64) -> Option<(f64, f64)> {
+    let mut inset = 0.0;
+    loop {
+        let style = &page.els[row].style;
+        if !style.spans_all_columns || style.icon_track_gap != Some(gap) {
+            return None;
+        }
+        inset += style.margin[3] + style.border_width[3] + style.padding[3];
+        let first = page.flow_children(row).next()?;
+        if page.els[first].style.column_subgrid {
+            row = first;
+            continue;
+        }
+        let (icon, _, _) = icon_label(page, row)?;
+        if (page.els[first].rect.w - icon.w).abs() > 1.0 {
+            return None;
+        }
+        return Some((icon.w, inset));
+    }
+}
+
+fn shared_icon_track(page: &Page, id: usize, gap: f64, hits: &mut Vec<Hit>) {
+    let mut rows = page.flow_children(id).filter_map(|child| {
+        subgrid_icon(page, child, gap).map(|(width, inset)| (child, width, inset))
+    });
+    let Some((mut widest, width, mut min_inset)) = rows.next() else {
+        return;
+    };
+    let mut max_inset = min_inset;
+    for (child, size, inset) in rows {
+        // Different icon sizes can intentionally reserve a wider column.
+        if (size - width).abs() > 1.0 {
+            return;
+        }
+        if inset > max_inset {
+            (widest, max_inset) = (child, inset);
+        }
+        min_inset = min_inset.min(inset);
+    }
+    // Require a conspicuous gap: at least an icon wide and double the
+    // declared gutter. Small offsets are often deliberate optical alignment.
+    let extra = max_inset - min_inset;
+    if extra >= 4.0 && gap + extra >= width && extra >= gap {
+        hits.push(Hit::new(
+            Rule::InsetMismatch,
+            widest,
+            format!(
+                "subgrid inset adds {}px to another row's icon gap ({}px instead of {}px)",
+                round(extra),
+                round(gap + extra),
+                round(gap)
+            ),
+        ));
+    }
+}
+
 /// One block in a stack starts further in than its neighbours, only because of
 /// padding nobody can see.
 fn inset_mismatch(page: &Page, id: usize, hits: &mut Vec<Hit>) {
     let parent = &page.els[id];
     if !parent.stacks_vertically() || parent.style.text_align == "center" {
         return;
+    }
+    if !parent.style.column_subgrid
+        && let Some(gap) = parent.style.icon_track_gap
+    {
+        shared_icon_track(page, id, gap, hits);
     }
     let kids: Vec<_> = page.flow_children(id).collect();
     for pair in kids.windows(2) {

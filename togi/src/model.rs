@@ -99,6 +99,7 @@ pub struct Style {
     /// Gap after a leading max-content track, including through column subgrids.
     pub icon_track_gap: Option<f64>,
     pub column_subgrid: bool,
+    pub spans_all_columns: bool,
     pub text_align: String,
     pub font_size: f64,
     pub overflow_x: String,

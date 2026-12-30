@@ -359,6 +359,9 @@ fn style(doc: &BaseDocument, node: NodeId, parent: Option<&Style>) -> Style {
         display,
         icon_track_gap,
         column_subgrid,
+        spans_all_columns: column_subgrid
+            && get("grid-column-start") == "1"
+            && get("grid-column-end") == "-1",
         sticky_bottom: (position == "sticky")
             .then(|| get("bottom"))
             .filter(|value| value.ends_with("px"))

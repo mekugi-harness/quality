@@ -501,6 +501,44 @@ fn distinguishes_a_truncating_subgrid_label_from_a_clipped_box() {
 }
 
 #[test]
+fn indented_subgrid_widens_the_shared_icon_track() {
+    let checker = checker(&[Rule::InsetMismatch]);
+    let check = |parent, first, second| {
+        findings(&checker, &format!(
+            "<style>
+             main,article,section{{display:grid;grid-template-columns:subgrid;grid-column:1/-1}}
+             main{{grid-template-columns:{parent} 1fr auto;gap:8px}}
+             svg{{width:14px;height:14px}}
+             .large svg{{width:20px}}
+             .nested{{margin-left:12px;border-left:1px solid;padding-left:12px}}
+             </style>
+             <main>
+             <article class='{first}'><section><svg></svg><span>Build</span></section><pre>Output</pre></article>
+             <article class=nested style='{second}'><section><svg></svg><span>Report</span></section></article>
+             </main>"
+        ))
+    };
+    let hits = check("max-content", "", "");
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].message.contains("25px"));
+    assert!(hits[0].message.contains("33px instead of 8px"));
+    assert!(
+        check(
+            "max-content",
+            "",
+            "grid-template-columns:max-content 1fr auto"
+        )
+        .is_empty()
+    );
+    assert!(check("max-content", "nested", "").is_empty());
+    assert!(check("max-content", "large", "").is_empty());
+    assert!(check("max-content", "", "margin:0;padding:2px").is_empty());
+    assert!(check("max-content", "", "grid-column:2/-1").is_empty());
+    assert!(check("max-content", "", "display:none").is_empty());
+    assert!(check("40px", "", "").is_empty());
+}
+
+#[test]
 fn compares_labels_even_when_the_leading_icons_align() {
     let checker = checker(&[Rule::InsetMismatch]);
     let check = |gap, size, layout: &str| {
