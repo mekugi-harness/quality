@@ -127,6 +127,20 @@ const CASES: &[Case] = &[
         ],
     },
     Case {
+        rule: Rule::WrapIndent,
+        bad: "<div style='width:120px;padding:4px'><span>Schedule <span style='display:inline-block;margin-left:8px'>Tomorrow</span></span></div>",
+        good: &[
+            "<div>Schedule <span style='display:inline-block;margin-left:8px'>Tomorrow</span></div>",
+            "<div style='width:100px'>Schedule <span style='display:inline-block'>Tomorrow</span></div>",
+            "<div style='width:100px;display:flex;flex-wrap:wrap;gap:8px'>Schedule <span>Tomorrow</span></div>",
+            "<div>Schedule<br><span style='display:inline-block;margin-left:8px'>Tomorrow</span></div>",
+            "<div style='width:100px;padding-left:10px;text-indent:-10px'>Schedule <span style='display:inline-block;margin-left:8px;text-indent:0'>Tomorrow</span></div>",
+            "<ol><li style='width:100px'>Schedule <span style='display:inline-block;margin-left:8px'>Tomorrow</span></li></ol>",
+            "<div style='width:100px'><span style='margin-left:8px'>Schedule tomorrow</span></div>",
+            "<div style='width:100px'>Schedule <span>Tomorrow</span> <span style='margin-left:8px'>at</span></div>",
+        ],
+    },
+    Case {
         rule: Rule::StackedPadding,
         bad: "<div class=card style='padding:16px'><div style='padding:16px'>Twice</div></div>",
         good: &["<div class=card style='padding:16px'><div>Once</div></div>"],
@@ -435,6 +449,21 @@ fn checker(only: &[Rule]) -> Checker<'_> {
         dark: true,
         only,
         fonts: blitz_dom::FontContext::default(),
+    }
+}
+
+#[test]
+fn detects_a_plain_inline_start_after_a_sibling() {
+    let checker = checker(&[Rule::WrapIndent]);
+    for label in ["Tomorrow", "<em>Tomorrow</em>"] {
+        let hits = findings(
+            &checker,
+            &format!(
+                "<div style='width:100px'><b>Schedule</b> <span style='margin-left:8px'>{label}</span></div>"
+            ),
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].element, "span");
     }
 }
 

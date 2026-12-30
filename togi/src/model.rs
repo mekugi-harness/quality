@@ -153,6 +153,8 @@ pub struct El {
     /// Union of the element's own line boxes, trimmed of trailing whitespace.
     pub text_rect: Option<Rect>,
     pub lines: usize,
+    /// Offset from the content edge for a margin-bearing soft line start.
+    pub wrap_offset: Option<f64>,
     pub text: String,
     /// Colour behind this element, after compositing every ancestor.
     pub backdrop: Rgba,

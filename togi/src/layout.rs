@@ -7,6 +7,7 @@ use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 use blitz_traits::shell::{ColorScheme, Viewport};
 use cssparser::{Parser, Token};
 use data_url::DataUrl;
+use parley::layout::{BreakReason, PositionedLayoutItem};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -481,20 +482,28 @@ fn style(doc: &BaseDocument, node: NodeId, parent: Option<&Style>) -> Style {
 
 /// The element's own text, including text placed straight in a flex or grid
 /// container, which the engine wraps in anonymous blocks.
-fn text_box(doc: &BaseDocument, node: &Node) -> Option<(Rect, usize)> {
-    inline_box(doc, node).or_else(|| {
+fn text_box(
+    doc: &BaseDocument,
+    node: &Node,
+    wraps: &mut HashMap<NodeId, Rect>,
+) -> Option<(Rect, usize)> {
+    inline_box(doc, node, wraps).or_else(|| {
         let children = node.layout_children.borrow();
         children
             .as_ref()?
             .iter()
             .filter_map(|id| doc.get_node(*id))
             .filter(|child| matches!(child.data, NodeData::AnonymousBlock(_)))
-            .filter_map(|child| inline_box(doc, child))
+            .filter_map(|child| inline_box(doc, child, wraps))
             .reduce(|a, b| (a.0.union(b.0), a.1.max(b.1)))
     })
 }
 
-fn inline_box(doc: &BaseDocument, node: &Node) -> Option<(Rect, usize)> {
+fn inline_box(
+    doc: &BaseDocument,
+    node: &Node,
+    wraps: &mut HashMap<NodeId, Rect>,
+) -> Option<(Rect, usize)> {
     let layout = &node.element_data()?.inline_layout_data.as_ref()?.layout;
     let outer = doc.get_client_bounding_rect(node.id)?;
     let geometry = node.unrounded_layout();
@@ -502,9 +511,13 @@ fn inline_box(doc: &BaseDocument, node: &Node) -> Option<(Rect, usize)> {
     let top = outer.y + f64::from(geometry.border.top + geometry.padding.top);
     let mut all: Option<Rect> = None;
     let mut lines = 0;
+    let mut wrapped = false;
+    let mut indented = None;
     for line in layout.lines() {
         let m = line.metrics();
         let width = f64::from(m.advance - m.hanging_advance);
+        let starts_wrap = wrapped;
+        wrapped = width > 0.0 && line.break_reason() == BreakReason::Regular;
         if width <= 0.0 {
             continue;
         }
@@ -515,6 +528,33 @@ fn inline_box(doc: &BaseDocument, node: &Node) -> Option<(Rect, usize)> {
             w: width,
             h: f64::from(m.block_max_coord - m.block_min_coord),
         };
+        // A union rect loses both the line break and the order of bare text
+        // and inline children. Parley positions atomic boxes by their margin
+        // edge and identifies ordinary spans through their glyph brush.
+        if starts_wrap
+            && !layout.is_rtl()
+            && m.offset.abs() < 0.5
+            && let Some(item) = line.items().next()
+        {
+            let id = match item {
+                PositionedLayoutItem::InlineBox(b) => NodeId::from_u64(b.id),
+                PositionedLayoutItem::GlyphRun(run) => run.style().brush.id,
+            };
+            // The brush may belong to a nested emphasis element. Include
+            // its inline wrappers, but never cross a formatting context.
+            if id != node.id
+                && !*indented.get_or_insert_with(|| {
+                    px(&doc.resolved_style_value(node.id, "text-indent")) != 0.0
+                })
+            {
+                wraps.entry(id).or_insert(rect);
+                let mut parent = doc.get_node(id).and_then(Node::parent_node);
+                while let Some(span) = parent.filter(|p| p.is_non_atomic_inline()) {
+                    wraps.entry(span.id).or_insert(rect);
+                    parent = span.parent_node();
+                }
+            }
+        }
         all = Some(all.map_or(rect, |sum| sum.union(rect)));
     }
     all.map(|rect| (rect, lines))
@@ -560,6 +600,7 @@ fn name_hint(doc: &BaseDocument, node: &Node, tag: &str) -> bool {
 
 fn extract(doc: &BaseDocument, size: (u32, u32), dark: bool) -> (Page, Vec<NodeId>) {
     let mut els: Vec<El> = vec![];
+    let mut wraps = HashMap::new();
     let mut submits = Vec::new();
     let mut labelled = HashSet::new();
     let mut nodes = vec![];
@@ -609,7 +650,12 @@ fn extract(doc: &BaseDocument, size: (u32, u32), dark: bool) -> (Page, Vec<NodeI
             .unwrap_or_default()
             .moved(shift);
         let backdrop = parent.map_or(canvas, |p| els[p].style.background.over(els[p].backdrop));
-        let text_box = text_box(doc, node);
+        let text_box = text_box(doc, node, &mut wraps);
+        let wrap_offset = wraps.remove(&id).and_then(|line| {
+            // A span may continue on this line but have started earlier.
+            let x = rect.x - inherited.0 - line.x;
+            (style.margin[3] > 0.0 && rect.y - inherited.1 >= line.y - 0.5).then_some(x)
+        });
         let own_text: String = node
             .children
             .iter()
@@ -672,6 +718,7 @@ fn extract(doc: &BaseDocument, size: (u32, u32), dark: bool) -> (Page, Vec<NodeI
             ),
             rect,
             style,
+            wrap_offset,
             text_rect: text_box.map(|t| t.0.moved(shift)),
             lines: text_box.map_or(0, |t| t.1),
             text: own_text.split_whitespace().collect::<Vec<_>>().join(" "),

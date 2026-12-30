@@ -18,6 +18,7 @@ pub enum Rule {
     TextContrast,
     BorderBox,
     InsetMismatch,
+    WrapIndent,
     StackedPadding,
     UnevenPadding,
     UnnamedAction,
@@ -34,7 +35,7 @@ pub enum Rule {
     PageScroll,
 }
 
-pub const RULES: [Rule; 22] = [
+pub const RULES: [Rule; 23] = [
     Rule::FocusBorder,
     Rule::StrayDivider,
     Rule::DoubleDivider,
@@ -43,6 +44,7 @@ pub const RULES: [Rule; 22] = [
     Rule::TextContrast,
     Rule::BorderBox,
     Rule::InsetMismatch,
+    Rule::WrapIndent,
     Rule::StackedPadding,
     Rule::UnevenPadding,
     Rule::UnnamedAction,
@@ -70,6 +72,7 @@ impl Rule {
             Rule::TextContrast => "text-contrast",
             Rule::BorderBox => "border-box",
             Rule::InsetMismatch => "inset-mismatch",
+            Rule::WrapIndent => "wrap-indent",
             Rule::StackedPadding => "stacked-padding",
             Rule::UnevenPadding => "uneven-padding",
             Rule::UnnamedAction => "unnamed-action",
@@ -117,6 +120,7 @@ pub fn check(page: &Page, wanted: impl Fn(Rule) -> bool) -> Vec<Hit> {
     // over a border stack even when only the latter is requested.
     let dividers = wanted(Rule::StrayDivider);
     let contrast = wanted(Rule::TextContrast);
+    let wrap_indent = wanted(Rule::WrapIndent);
     let insets = wanted(Rule::InsetMismatch);
     let names = wanted(Rule::UnnamedAction);
     let empty = wanted(Rule::EmptyBox);
@@ -163,6 +167,9 @@ pub fn check(page: &Page, wanted: impl Fn(Rule) -> bool) -> Vec<Hit> {
         if borders {
             border_box(page, id, &mut hits);
         }
+        if wrap_indent && let Some(offset) = el.wrap_offset {
+            check_wrap_indent(page, id, offset, &mut hits);
+        }
         if insets {
             inset_mismatch(page, id, &mut hits);
         }
@@ -196,6 +203,35 @@ pub fn check(page: &Page, wanted: impl Fn(Rule) -> bool) -> Vec<Hit> {
         text_overlap(page, &mut hits);
     }
     hits
+}
+
+fn check_wrap_indent(page: &Page, id: usize, offset: f64, hits: &mut Vec<Hit>) {
+    let el = &page.els[id];
+    let margin = el.style.margin[3];
+    // Blitz includes the margin in atomic box positions, but lays out
+    // ordinary inline text as glyphs without its leading CSS margin.
+    let expected = match el.style.display.as_str() {
+        "inline-block" => margin,
+        "inline" if !el.is_replaced() => 0.0,
+        _ => return,
+    };
+    if (offset - expected).abs() > 0.5
+        || !el.in_flow()
+        || page.ancestors(id).any(|p| {
+            let parent = &page.els[p];
+            parent.tag == "li" || parent.style.display == "list-item" || parent.role == "listitem"
+        })
+    {
+        return;
+    }
+    hits.push(Hit::new(
+        Rule::WrapIndent,
+        id,
+        format!(
+            "left margin indents a wrapped line by {}px; use a gap on a wrapping flex row instead",
+            round(margin)
+        ),
+    ));
 }
 
 fn round(value: f64) -> i64 {

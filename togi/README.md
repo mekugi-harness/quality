@@ -66,6 +66,7 @@ their own data.
 | `border-stack` | A border on a surface with a background or shadow |
 | `border-box` | A container set apart by a border alone |
 | `inset-mismatch` | Content that starts further in than its neighbours |
+| `wrap-indent` | Left margin indents a wrapped inline segment |
 | `stacked-padding` | Padding added inside an already padded surface |
 | `uneven-padding` | Unequal space above and below a surface's content |
 | `empty-box` | Empty rows, frames or named status icons with no paint |

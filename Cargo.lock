@@ -2478,6 +2478,7 @@ dependencies = [
  "data-url",
  "fontique",
  "ignore",
+ "parley",
  "rayon",
  "serde",
  "serde_json",

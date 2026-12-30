@@ -16,6 +16,7 @@ data-url = "0.3"
 # Loads fontconfig at run time, so release binaries need no system library to link or start.
 fontique = { version = "0.14", default-features = false, features = ["fontconfig-dlopen"] }
 ignore.workspace = true
+parley = { version = "0.14", default-features = false, features = ["std"] }
 blitz-traits = { version = "=0.3.0-beta.8", default-features = false }
 clap.workspace = true
 rayon.workspace = true
