@@ -54,6 +54,7 @@ impl std::error::Error for PreflightError {}
 pub struct RunOptions {
     pub diff: plan::DiffOptions,
     pub review: ReviewArgs,
+    pub rereview: Option<String>,
     pub decision_log_path: Option<PathBuf>,
     pub approach_mode: Option<ApproachMode>,
     pub falsifier_model: Option<String>,
@@ -154,6 +155,14 @@ struct FalsifierResponse {
 }
 
 impl FalsifierResponse {
+    fn explains_resolution(&self) -> bool {
+        !self.notes.trim().is_empty()
+            && matches!(
+                self.rejection_reason.as_str(),
+                "unreachable" | "already_enforced_at_boundary" | "intentional_pr_scope"
+            )
+    }
+
     fn parse(raw: &str) -> Result<Self> {
         let response: Self = serde_json::from_str(response_json(raw))?;
         match (response.decision.as_str(), response.proof_type.as_str()) {
@@ -1105,7 +1114,25 @@ async fn finish_approach(
     }
 }
 
-pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
+pub async fn run_review(mut opts: RunOptions) -> Result<ReviewReport> {
+    let mut prior = Vec::new();
+    let mut rereview = None;
+    if let Some(id) = opts.rereview {
+        let report = crate::transcript::previous(&opts.diff.target.repo, &id)
+            .map_err(|e| PreflightError(format!("cannot rereview session: {e:#}")))?;
+        opts.diff.target.base = Some(report.target.head_sha);
+        prior = report.blocking_findings;
+        rereview = Some(crate::types::Rereview {
+            parent_session_id: id,
+            checks: prior
+                .iter()
+                .map(|f| crate::types::Recheck {
+                    prior_id: f.id.clone(),
+                    outcome: "unverified".into(),
+                })
+                .collect(),
+        });
+    }
     let (target, mut kantei_cfg) = opts.diff.resolve()?;
     let base_sha = target.base_sha.clone();
     let head_sha = target.head_sha.clone();
@@ -1117,6 +1144,12 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let repo = opts.diff.target.repo;
     let mut snapshots = git::Snapshots::new(&repo);
     let files = snapshots.changed_files(&base_sha, &head_sha)?;
+    if rereview.is_some() && files.is_empty() {
+        return Err(PreflightError(
+            "no changes since this session; the previous verdict still applies".into(),
+        )
+        .into());
+    }
     let diffs = git::diff_by_file(&repo, &base_sha, &head_sha)?;
     let mut metrics = git::compute_metrics(&files, &diffs);
     let mut dlog = match &opts.decision_log_path {
@@ -1162,6 +1195,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             Verdict::Clean
         };
         let report = ReviewReport {
+            session_id: transcript.session_id(),
+            rereview,
             schema_version: SCHEMA_VERSION.to_string(),
             target,
             routing: provider.routing,
@@ -1344,7 +1379,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         .filter(|f| !generated_set.contains(&f.path))
         .partition(|f| !f.is_test);
     prod.sort_by_cached_key(|f| !shard::is_interface_or_entry(&f.path));
-    let xbound_prefix = if xbound_needed {
+    let xbound_prefix = if xbound_needed || !prior.is_empty() {
         let shard_map_summary = shard_plan
             .shards
             .iter()
@@ -1699,7 +1734,27 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     .await?;
 
     let mut lcf_per_file: HashMap<String, usize> = HashMap::new();
-    let mut capped_candidates = Vec::new();
+    // Prior blockers are independent obligations, even for renamed/deleted
+    // files. Neither a critic's omissions nor the new-candidate cap can
+    // prevent them from reaching the current-head verification gate.
+    let prior_count = prior.len();
+    let mut capped_candidates = prior
+        .into_iter()
+        .map(|f| ShardCandidate {
+            origin_shard_id: file_to_shard
+                .get(&shard::normalize_repo_path(&f.file))
+                .copied(),
+            sort_shard_id: 0,
+            idx: 0,
+            channel: f.channel,
+            category: f.category,
+            severity: f.severity,
+            file: f.file,
+            lines: f.lines,
+            summary: f.summary,
+            initial_evidence: f.proof.evidence,
+        })
+        .collect::<Vec<_>>();
     for cand in deduped_candidates {
         if cand.channel == "local_control_flow" {
             let count = lcf_per_file.entry(cand.file.clone()).or_insert(0);
@@ -1743,7 +1798,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let xbound_turn_state_arc = Arc::new(s1b.turn_state);
 
     let mut falsifier_set: JoinSet<FalsifierTaskOutput> = JoinSet::new();
-    for (cand_idx, cand) in capped_candidates.into_iter().enumerate() {
+    for (cand_idx, mut cand) in capped_candidates.into_iter().enumerate() {
+        let recheck = cand_idx < prior_count;
         let f_sem = Arc::clone(&falsifier_sem);
         let l_sem = Arc::clone(&llm_sem);
         let rctx = Arc::clone(&read_ctx);
@@ -1862,7 +1918,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     &fcfg,
                     Arc::clone(&rctx),
                     prompts::StagePrompt {
-                        role_instructions: prompts::FALSIFIER_INSTRUCTIONS.to_owned(),
+                        role_instructions: if recheck {prompts::recheck_instructions()} else {prompts::FALSIFIER_INSTRUCTIONS.to_owned()},
                         user_input: diff_prefix.to_owned(),
                         stage_input: f_input,
                         response_schema: prompts::falsifier_schema(),
@@ -1934,6 +1990,12 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             }];
 
             if parsed.decision == "rejected" {
+                if recheck && !parsed.explains_resolution() {
+                    task_err = true;
+                    task_diags.push(StageDiagnostic::new(
+                        format!("falsifier_{cand_idx}"), "error", "prior blocker has no supported resolution",
+                    ));
+                }
                 let reason = if parsed.rejection_reason.is_empty() {
                     "unreachable".to_string()
                 } else {
@@ -1953,6 +2015,13 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 };
             }
 
+            if recheck {
+                // The prior coordinates refer to base. The failure endpoint
+                // on head may have moved even to a different file.
+                let endpoint = parsed.evidence.last().expect("validated nonempty trace");
+                cand.file = endpoint.file.clone();
+                cand.lines = endpoint.lines;
+            }
             let index = rctx.kagami.clone();
             let file = cand.file.clone();
             let verification = tokio::task::spawn_blocking(move || {
@@ -1968,6 +2037,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             let proof = match verification {
                 Ok(proof) => proof,
                 Err(reason_note) => {
+                    if recheck {
+                        task_err = true;
+                        task_diags.push(StageDiagnostic::new(format!("falsifier_{cand_idx}"), "error", reason_note.clone()));
+                    }
                     return FalsifierTaskOutput {
                         cand_idx,
                         result: FalsifierResult::Rejected(RejectedFinding {
@@ -2022,14 +2095,42 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     falsifier_results.sort_by_key(|r| r.cand_idx);
 
     let mut blocking_findings = Vec::new();
+    let mut promoted_prior = 0;
 
     for item in falsifier_results {
         if item.had_stage_error {
             had_stage_error = true;
         }
+        if !item.had_stage_error
+            && let Some(check) = rereview
+                .as_mut()
+                .and_then(|r| r.checks.get_mut(item.cand_idx))
+        {
+            check.outcome = match &item.result {
+                FalsifierResult::Promoted(_) => format!("F-{:03}", blocking_findings.len() + 1),
+                FalsifierResult::Rejected(_) => format!("R-{:03}", rejected_findings.len() + 1),
+                FalsifierResult::TimedOut => "unverified".into(),
+            };
+        }
         stage_diagnostics.extend(item.diagnostics);
         match item.result {
-            FalsifierResult::Promoted(finding) => blocking_findings.push(*finding),
+            FalsifierResult::Promoted(finding) => {
+                // Don't duplicate an identical prior finding rediscovered
+                // by a fix critic. Keep distinct prior obligations addressable.
+                if item.cand_idx < prior_count {
+                    promoted_prior += 1;
+                } else if blocking_findings[..promoted_prior]
+                    .iter()
+                    .any(|old: &BlockingFinding| {
+                        old.file == finding.file
+                            && old.lines == finding.lines
+                            && old.summary == finding.summary
+                    })
+                {
+                    continue;
+                }
+                blocking_findings.push(*finding);
+            }
             FalsifierResult::Rejected(mut rej) => {
                 rej.id = format!("R-{:03}", rejected_findings.len() + 1);
                 rejected_findings.push(rej);
@@ -2088,6 +2189,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     };
 
     let report = ReviewReport {
+        session_id: transcript.session_id(),
+        rereview,
         schema_version: SCHEMA_VERSION.to_string(),
         target,
         routing,

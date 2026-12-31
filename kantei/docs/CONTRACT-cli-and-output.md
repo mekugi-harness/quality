@@ -145,6 +145,16 @@ Check `diagnostic.status` and the process exit code together.
   critics see the first 4 KiB after trimming whitespace. The Falsifier
   sees the full file. The Approach Challenger can shorten or omit the
   text to fit its budget.
+- `run --rereview SESSION_ID` uses the prior head as base and checks
+  the fix diff plus every previous blocker. Use the same Git repository
+  and a local clean or blocking session with an available head. Missing
+  revisions, unchanged trees and incomplete sessions fail preflight.
+  Do not combine with `--base`, `--patch` or `--decision-log`.
+  The report includes `rereview.parent_session_id` and `rereview.checks`
+  pairing each `prior_id` with its new finding ID, rejection ID or
+  `unverified`. An unresolved check makes the verdict incomplete.
+  Other unchanged code is not independently reviewed. The previous
+  proof is evidence, not authority. New reviews use current settings.
 - `--decision-log <path>` tells `run` to carry decisions across rounds.
   Use a fixed base and a separate file per change outside the repository.
   Preflight rejects paths present in either reviewed tree.
@@ -290,6 +300,9 @@ inference. Repository config cannot set the API URL or Claude executable.
   path stops the command before inference. A later write error stops
   recording, not the review.
 - The `start` row identifies the command, time and pinned revisions.
+  For default-path reviews it also stores `session_id` and `repository`,
+  the absolute path of the shared Git directory. Linked worktrees can
+  reuse a session, but moving that directory breaks the identity check.
   Provider stages log a `request` with the expected schema, model,
   effort and service tier. Each `turn` records reported token counts.
   A cumulative count replaces earlier
@@ -300,7 +313,11 @@ inference. Repository config cannot set the API URL or Claude executable.
   contain only earlier rows. Kantei omits input prompts, tool exchanges
   and routing tokens. It masks known provider credentials. Review text
   can contain sensitive source excerpts. Protect and remove these
-  files when finished. They are never read as checkpoints or decisions.
+  files when finished. Only a default-path `run` creates a reusable
+  `session_id`, shown in JSON and Markdown. Older default runs use the
+  filename without `.jsonl` as the ID. Follow-ups read the session header
+  and final report, not intermediate model replies. They can send prior
+  findings and proof to the selected provider.
 - A completed review updates the specified decision log, including
   a complete rollback with an empty diff. An incomplete review or a
   pre-inference hard stop leaves the prior round intact.

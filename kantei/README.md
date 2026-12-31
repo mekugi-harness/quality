@@ -122,7 +122,22 @@ for machine-readable results.
 
 ### Follow-up reviews
 
-Reuse one decision log per change, keeping the base fixed. Store the log
+Copy the session ID from a review with a `clean` or `blocking` verdict.
+Commit the fix, then run:
+
+```sh
+kantei run --rereview "$session_id" --format markdown
+```
+
+This reviews **only the changes since that session** and rechecks every
+previous blocker, even if the code moved. It is not a new review of the
+whole branch. Pass `--staged` or `--working-tree` for uncommitted fixes.
+Supply `--pr-context` again if the intent matters. Runs that use the
+default transcript location print a new ID. Keep the original private
+rollout until you finish.
+
+For a full review each round, keep the base fixed and reuse one decision
+log per change instead. Store the log
 outside the repository so it cannot enter a working-tree review.
 Kantei records reported blockers and considers prior decisions when
 checking follow-up findings. It does not import test results.

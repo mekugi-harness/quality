@@ -89,7 +89,7 @@ fn inference_command(repo: &TempRepo, command: &str, args: &[&str]) -> Command {
             "--base-url",
             "http://127.0.0.1:1",
         ]);
-    if !args.contains(&"--base") {
+    if !args.contains(&"--base") && !args.contains(&"--rereview") {
         cmd.args(["--base", "HEAD^"]);
     }
     cmd.args(args);
@@ -1892,6 +1892,118 @@ fn private_transcript_preserves_the_actual_malformed_reply_and_report_without_ca
     assert_eq!(existing.status.code(), Some(2));
     assert_eq!(read_transcript(&path), entries);
     assert!(take_requests(repo.path()).is_empty());
+}
+
+#[test]
+fn session_rechecks_prior_blockers_even_if_critics_find_nothing() {
+    let repo = candidate_fixture();
+    let state = TempRepo::new("session");
+    let run = |r: &TempRepo, args: &[&str], code: i32| {
+        let output = inference_command(r, "run", args)
+            .env("XDG_STATE_HOME", state.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        if code == 2 {
+            return Value::Null;
+        }
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let answer = |reply: Value| {
+        let event = json!({"type":"result","text":reply.to_string(),"tool_calls":0});
+        fs::write(repo.path().join("decision"), format!("{event}\n")).unwrap();
+    };
+    answer(trace_proof());
+    let initial = run(&repo, &[], 1);
+    let id = initial["session_id"].as_str().unwrap();
+    let flags = ["--rereview", id];
+    let rollouts = state.path().join("kantei/rollouts");
+    let diagnostic = rollouts.join("diagnostic.jsonl");
+    let custom = run(&repo, &["--transcript", diagnostic.to_str().unwrap()], 1);
+    assert!(custom["session_id"].is_null());
+    take_requests(repo.path());
+    run(&repo, &flags, 2);
+    run(&repo, &["--rereview", "../escape"], 2);
+    run(&repo, &["--rereview", id, "--base", "HEAD^"], 2);
+    run(&fixture(20), &flags, 2);
+    assert!(take_requests(repo.path()).is_empty());
+
+    let dir = repo.path();
+    fs::write(
+        dir.join("one.rs"),
+        "// moved\npub fn total() -> u32 { 20 }\n",
+    )
+    .unwrap();
+    run_git(dir, &["commit", "-m", "attempt", "one.rs"]);
+    run(&repo, &["--rereview", "diagnostic"], 2);
+    assert!(take_requests(dir).is_empty());
+    reply_with_candidates(&repo, r#"{"candidates":[]}"#);
+    let mut moved = trace_proof();
+    moved["evidence"][1]["lines"] = json!([2, 2]);
+    answer(moved);
+    let still = run(&repo, &flags, 1);
+    assert_eq!(still["target"]["base_sha"], initial["target"]["head_sha"]);
+    assert_eq!(still["blocking_findings"][0]["lines"], json!([2, 2]));
+    assert_eq!(still["rereview"]["checks"][0]["outcome"], "F-001");
+    assert_ne!(still["session_id"], id);
+    let requests = take_requests(dir);
+    assert!(requests.iter().any(|r| {
+        let input = r["stage_input"].as_str().unwrap_or_default();
+        input.contains("wrong result")
+            && input.contains("driver.rs")
+            && input.contains("returns the wrong value")
+    }));
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r["user_input"].as_str().unwrap().contains("two.rs"))
+    );
+    answer(
+        json!({"decision":"rejected","rejection_reason":"unverified_trace","notes":"missing evidence"}),
+    );
+    // Legacy default rollouts used a timestamp, short head and PID.
+    let mut rows = read_transcript(&diagnostic);
+    let start = &mut rows[0];
+    start.as_object_mut().unwrap().remove("session_id");
+    start.as_object_mut().unwrap().remove("repository");
+    let legacy = format!(
+        "{}-run-{:.12}-42",
+        start["started_at"].as_str().unwrap().replace(':', "-"),
+        start["head_sha"].as_str().unwrap()
+    );
+    let end = rows.last_mut().unwrap();
+    end["report"].as_object_mut().unwrap().remove("session_id");
+    fs::write(
+        rollouts.join(format!("{legacy}.jsonl")),
+        format!("{}\n{}\n", rows.first().unwrap(), rows.last().unwrap()),
+    )
+    .unwrap();
+    let partial = run(&repo, &["--rereview", &legacy], 3);
+    assert_eq!(partial["rereview"]["checks"][0]["outcome"], "unverified");
+    run(
+        &repo,
+        &["--rereview", partial["session_id"].as_str().unwrap()],
+        2,
+    );
+    fs::write(dir.join("one.rs"), "pub fn total() -> u32 { 0 }\n").unwrap();
+    run_git(dir, &["add", "one.rs"]);
+    answer(
+        json!({"decision":"rejected","rejection_reason":"unreachable","notes":"total now always returns 0"}),
+    );
+    let fixed = run(
+        &repo,
+        &[
+            "--staged",
+            "--rereview",
+            still["session_id"].as_str().unwrap(),
+        ],
+        0,
+    );
+    assert_eq!(fixed["rereview"]["checks"][0]["outcome"], "R-001");
+    assert_eq!(
+        fixed["rejected_findings"][0]["notes"],
+        "total now always returns 0"
+    );
 }
 
 #[test]

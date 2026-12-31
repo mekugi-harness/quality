@@ -326,7 +326,23 @@ pub struct CoverageSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Recheck {
+    pub prior_id: String,
+    pub outcome: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Rereview {
+    pub parent_session_id: String,
+    pub checks: Vec<Recheck>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rereview: Option<Rereview>,
     pub schema_version: String,
     pub target: TargetInfo,
     pub routing: RoutingInfo,

@@ -97,6 +97,9 @@ struct RunArgs {
     diff: DiffOptions,
     #[command(flatten)]
     review: ReviewArgs,
+    /// Review fixes since a completed run and recheck its blockers
+    #[arg(long, value_name = "SESSION_ID", conflicts_with_all = ["base","patch","decision_log"])]
+    rereview: Option<String>,
     /// JSON decision log for this change (keep outside the repository)
     #[arg(long)]
     decision_log: Option<PathBuf>,
@@ -220,6 +223,7 @@ async fn main() -> ExitCode {
         Commands::Run(args) => {
             let RunArgs {
                 diff,
+                rereview,
                 decision_log,
                 review,
                 format,
@@ -240,6 +244,7 @@ async fn main() -> ExitCode {
             };
             let opts = RunOptions {
                 diff,
+                rereview,
                 review,
                 decision_log_path: decision_log,
                 approach_mode,
@@ -322,6 +327,15 @@ fn render_markdown(r: &ReviewReport) -> String {
         r.usage.stage_calls,
         r.usage.code_mode_calls,
     ));
+    if let Some(id) = &r.session_id {
+        out.push_str(&format!("- Session: `{id}`\n"));
+    }
+    if let Some(delta) = &r.rereview {
+        out.push_str(&format!("- Incremental review of `{}`: fix diff and prior blockers only. Other code was not independently reviewed.\n",delta.parent_session_id));
+        for check in &delta.checks {
+            out.push_str(&format!("- Prior {}: {}\n", check.prior_id, check.outcome));
+        }
+    }
     if r.usage.interrupted_calls > 0 {
         out.push_str(&format!(
             "- Partial usage: {} interrupted calls; only reported tokens included.\n",
@@ -532,6 +546,8 @@ mod tests {
     fn test_render_markdown_includes_circuit_breaker_reasons() {
         use crate::types::*;
         let mut report = ReviewReport {
+            session_id: None,
+            rereview: None,
             schema_version: pipeline::SCHEMA_VERSION.to_string(),
             target: TargetInfo {
                 repo: "repo".to_string(),
@@ -602,6 +618,8 @@ mod tests {
     #[test]
     fn test_render_markdown_perf_section_only_when_non_empty() {
         let mut report = ReviewReport {
+            session_id: None,
+            rereview: None,
             schema_version: pipeline::SCHEMA_VERSION.to_string(),
             target: crate::types::TargetInfo {
                 repo: ".".to_string(),
@@ -815,6 +833,8 @@ mod tests {
     #[test]
     fn test_review_report_serialization_and_coverage_markdown() {
         let report = ReviewReport {
+            session_id: None,
+            rereview: None,
             schema_version: pipeline::SCHEMA_VERSION.to_string(),
             target: crate::types::TargetInfo {
                 repo: ".".to_string(),
@@ -938,6 +958,8 @@ mod tests {
     #[test]
     fn test_render_markdown_test_quality_section_only_when_non_empty() {
         let mut report = ReviewReport {
+            session_id: None,
+            rereview: None,
             schema_version: pipeline::SCHEMA_VERSION.to_string(),
             target: crate::types::TargetInfo {
                 repo: ".".to_string(),

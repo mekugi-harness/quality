@@ -1,12 +1,13 @@
-//! Write-only diagnostics. A rollout is never a stage checkpoint.
+//! Diagnostic rollouts. Only the final report can seed a new review.
 use crate::auth::ResolvedAuth;
 use crate::git;
 use crate::pipeline::PreflightError;
 use crate::runner::StageConfig;
-use crate::types::TargetInfo;
+use crate::types::{ReviewReport, TargetInfo, Verdict};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -30,6 +31,7 @@ pub struct Transcript(Option<Arc<Rollout>>);
 
 #[derive(Debug)]
 struct Rollout {
+    session_id: Option<String>,
     start: Instant,
     file: Mutex<Option<File>>,
 }
@@ -45,12 +47,7 @@ fn destination(path: &Path) -> Result<PathBuf> {
     Ok(dir.join(path.file_name().context("expected a file name")?))
 }
 
-async fn default_path(
-    root: &Path,
-    command: &str,
-    target: &TargetInfo,
-    time: &str,
-) -> Result<PathBuf> {
+fn rollout_dir() -> Result<PathBuf> {
     let absolute = |key| {
         std::env::var_os(key)
             .map(PathBuf::from)
@@ -59,7 +56,95 @@ async fn default_path(
     let state = absolute("XDG_STATE_HOME")
         .or_else(|| absolute("HOME").map(|h| h.join(".local/state")))
         .context("no absolute XDG_STATE_HOME or HOME")?;
-    let dir = state.join("kantei/rollouts");
+    Ok(state.join("kantei/rollouts"))
+}
+
+fn repository(repo: &Path) -> Result<PathBuf> {
+    let common = git::git_stdout(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    Ok(Path::new(common.trim_end_matches('\n')).canonicalize()?)
+}
+
+pub fn previous(repo: &Path, id: &str) -> Result<ReviewReport> {
+    // Lookup only local sessions, never caller-supplied paths or aliases.
+    ensure!(
+        !id.is_empty()
+            && id.len() <= 180
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+            && !id.starts_with('.'),
+        "expected a session ID"
+    );
+    let path = destination(&rollout_dir()?.join(format!("{id}.jsonl")))?;
+    ensure!(
+        !path.starts_with(git::toplevel(repo)?.canonicalize()?)
+            && path.symlink_metadata()?.is_file(),
+        "expected a private session outside the checkout"
+    );
+    let mut rows = std::io::BufReader::new(std::fs::File::open(path)?).lines();
+    let start: Value = serde_json::from_str(&rows.next().context("empty session")??)?;
+    ensure!(
+        start["event"] == "start" && start["command"] == "run",
+        "not a review session"
+    );
+    let mut last = None;
+    for line in rows {
+        last = Some(line?);
+    }
+    let mut end: Value = serde_json::from_str(&last.context("missing final report")?)?;
+    ensure!(end["event"] == "report", "missing final report");
+    let report: ReviewReport = serde_json::from_value(end["report"].take())?;
+    ensure!(
+        matches!(report.verdict, Verdict::Clean | Verdict::Blocking)
+            && (report.verdict == Verdict::Clean) == report.blocking_findings.is_empty(),
+        "session did not complete a clean or blocking review"
+    );
+    ensure!(
+        start["head_sha"] == report.target.head_sha && start["base_sha"] == report.target.base_sha,
+        "inconsistent session metadata"
+    );
+    let same_repo = match (start.get("session_id"), start.get("repository")) {
+        (Some(Value::String(saved)), Some(Value::String(common))) => {
+            ensure!(
+                saved == id && report.session_id.as_deref() == Some(id),
+                "inconsistent session ID"
+            );
+            Path::new(common) == repository(repo)?
+        }
+        // Older headers omit both keys. Accept only the default filename
+        // produced from the recorded start time, head and process ID.
+        (None, None) if report.session_id.is_none() => {
+            let time = start["started_at"].as_str().context("missing start time")?;
+            let prefix = format!(
+                "{}-run-{:.12}-",
+                time.replace(':', "-"),
+                report.target.head_sha
+            );
+            ensure!(
+                id.strip_prefix(&prefix)
+                    .is_some_and(|pid| pid.parse::<u32>().is_ok()),
+                "not a default review transcript"
+            );
+            report.target.repo == crate::runner::repo_display(repo)
+        }
+        _ => anyhow::bail!("not a reusable review session"),
+    };
+    ensure!(same_repo, "session belongs to another repository");
+    let head = &report.target.head_sha;
+    ensure!(
+        matches!(head.len(), 40 | 64)
+            && head.bytes().all(|b| b.is_ascii_hexdigit())
+            && git::rev_parse(repo, head)?.as_ref() == Some(head),
+        "session head is no longer available"
+    );
+    Ok(report)
+}
+
+async fn default_path(root: &Path, id: &str) -> Result<PathBuf> {
+    let dir = rollout_dir()?;
     // Check the existing ancestor before creating even an empty directory.
     // This also catches a state path symlinked into the reviewed tree.
     let existing = dir
@@ -82,12 +167,7 @@ async fn default_path(
         .create(&dir)
         .await
         .with_context(|| format!("create {}", dir.display()))?;
-    Ok(dir.join(format!(
-        "{}-{command}-{:.12}-{}.jsonl",
-        time.replace(':', "-"),
-        target.head_sha,
-        std::process::id(),
-    )))
+    Ok(dir.join(format!("{id}.jsonl")))
 }
 
 impl TranscriptOptions {
@@ -105,10 +185,14 @@ impl TranscriptOptions {
             // Use the same canonical prefix as the destination, including
             // verbatim drive and UNC paths on Windows.
             let root = git::toplevel(repo)?.canonicalize()?;
-            let time = OffsetDateTime::now_utc().format(&Rfc3339)?;
+            let now = OffsetDateTime::now_utc();
+            let time = now.format(&Rfc3339)?;
+            let id = format!("{:x}-{:x}", now.unix_timestamp_nanos(), std::process::id());
+            let session_id = (command == "run" && self.transcript.is_none()).then(|| id.clone());
+            let common = session_id.as_ref().map(|_| repository(repo)).transpose()?;
             let path = match &self.transcript {
                 Some(path) => destination(path)?,
-                None => destination(&default_path(&root, command, target, &time).await?)?,
+                None => destination(&default_path(&root, &id).await?)?,
             };
             ensure!(
                 !path.starts_with(&root),
@@ -129,6 +213,7 @@ impl TranscriptOptions {
                 .await
                 .with_context(|| format!("create {}", path.display()))?;
             let start = json!({
+                "session_id":session_id,"repository":common,
                 "event":"start", "command":command, "version":env!("CARGO_PKG_VERSION"),
                 "started_at":time, "base_sha":target.base_sha, "head_sha":target.head_sha,
             });
@@ -138,6 +223,7 @@ impl TranscriptOptions {
                 eprintln!("kantei: transcript: {}", path.display());
             }
             Ok::<_, anyhow::Error>(Transcript(Some(Arc::new(Rollout {
+                session_id,
                 start: Instant::now(),
                 file: Mutex::new(Some(file)),
             }))))
@@ -160,6 +246,9 @@ impl TranscriptOptions {
 }
 
 impl Transcript {
+    pub fn session_id(&self) -> Option<String> {
+        self.0.as_ref()?.session_id.clone()
+    }
     // Record the output contract, not the raw request: the envelope also
     // contains credentials, repository content and routing state.
     pub async fn request(&self, cfg: &StageConfig, key: &str, schema: &Value) {

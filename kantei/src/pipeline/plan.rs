@@ -19,7 +19,7 @@ pub struct TargetOptions {
     pub repo: PathBuf,
     /// Base git ref (defaults to HEAD for snapshots or the repository default branch)
     #[arg(long)]
-    base: Option<String>,
+    pub(super) base: Option<String>,
     /// Head git ref for comparison
     #[arg(long, default_value = "HEAD")]
     head: String,

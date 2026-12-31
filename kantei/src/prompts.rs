@@ -142,6 +142,13 @@ pub fn advisory_critic_schema() -> Value {
     })
 }
 
+pub fn recheck_instructions() -> String {
+    format!(
+        "{FALSIFIER_INSTRUCTIONS}\n\n{}",
+        include_str!("../prompts/recheck.md")
+    )
+}
+
 pub fn falsifier_schema() -> Value {
     json!({
         "type": "object", "additionalProperties": false,
