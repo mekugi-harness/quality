@@ -102,10 +102,15 @@ class PlanTest(unittest.TestCase):
     def test_lock_only_change_follows_transitive_consumers(self):
         file = self.repo / "Cargo.lock"
         lock = file.read_text()
-        # deranged is brought in by Kantei's time dependency, not a direct dep.
-        dep = next(p for p in tomllib.loads(lock)["package"] if p["name"] == "deranged")
-        file.write_text(lock.replace(dep["checksum"], "0" * 64))
-        self.expect(["kantei"])
+        # Both tools use time, but only Kantei uses Tokio.
+        for name, consumers in (
+            ("deranged", ["kagami", "kantei"]),
+            ("tokio-macros", ["kantei"]),
+        ):
+            with self.subTest(package=name):
+                dep = next(p for p in tomllib.loads(lock)["package"] if p["name"] == name)
+                file.write_text(lock.replace(dep["checksum"], "0" * 64))
+                self.expect(consumers)
 
     def test_version_only_bump_is_not_a_rebuild(self):
         manifest = self.repo / "Cargo.toml"
