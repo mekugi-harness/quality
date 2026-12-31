@@ -144,29 +144,41 @@ fn project_rules_use_the_pinned_tree_and_scoped_shared_prefix() {
     let report = review(&repo, &["--staged", "--base", "HEAD", "--approach"], 0);
     assert!(report["coverage"]["shards_completed"].as_u64().unwrap() > 1);
     let requests = take_requests(dir);
-    assert!(
-        requests
-            .iter()
-            .any(|r| r["cache_key"].as_str().unwrap().contains("xbound"))
-    );
-    assert!(
-        requests
-            .iter()
-            .any(|r| r["cache_key"].as_str().unwrap().contains("approach-a"))
-    );
+    for (field, prompt) in [
+        (
+            "instructions",
+            include_str!("../prompts/approach-challenger.md"),
+        ),
+        ("user_input", include_str!("../prompts/cross-boundary.md")),
+        ("user_input", include_str!("../prompts/advisory.md")),
+        ("user_input", include_str!("../prompts/blocking.md")),
+    ] {
+        assert!(
+            requests
+                .iter()
+                .any(|r| r[field].as_str().unwrap().contains(prompt))
+        );
+    }
     let mut prefixes = std::collections::HashSet::new();
     for request in &requests {
         let system = request["instructions"].as_str().unwrap();
+        assert!(system.starts_with(include_str!("../prompts/shared.md")));
+        assert_eq!(
+            request["exec_description"],
+            include_str!("../prompts/exec.md")
+        );
+        assert_eq!(request["final_prompt"], include_str!("../prompts/final.md"));
         assert!(!system.contains("Root rule"));
         let input = request["user_input"].as_str().unwrap();
-        let (prefix, _) = input.split_once("End of repository rules.").unwrap();
+        let mut end = 0;
         for rule in ["Root rule", "Parent rule", "Local rule"] {
-            assert_eq!(prefix.matches(rule).count(), 1, "{prefix}");
+            assert_eq!(input.matches(rule).count(), 1, "{input}");
+            end = end.max(input.find(rule).unwrap() + rule.len());
         }
-        assert!(prefix.contains("src/api/CLAUDE.md"));
-        assert!(!prefix.contains("Dirty rule"));
-        assert!(!prefix.contains("Unrelated rule"));
-        prefixes.insert(prefix);
+        assert!(input.contains("src/api/CLAUDE.md"));
+        assert!(!input.contains("Dirty rule"));
+        assert!(!input.contains("Unrelated rule"));
+        prefixes.insert(&input[..end]);
     }
     assert_eq!(prefixes.len(), 1);
 }
@@ -452,6 +464,8 @@ fn single_shard_reuses_the_catalog_and_read_tools() {
             .rsplit_once('\n')
             .unwrap();
         let role = selector.split_whitespace().last().unwrap();
+        assert!(input.contains(include_str!("../prompts/advisory.md")));
+        assert!(input.contains(include_str!("../prompts/blocking.md")));
         let tools: Vec<_> = req["tools"]
             .as_array()
             .unwrap()
@@ -565,18 +579,14 @@ fn shard_and_cross_boundary_critics_get_intent_and_turn_limits() {
         let report = review(&repo, &args, 0);
         assert_eq!(report["coverage"]["shards_completed"], 2);
         let mut critics = Vec::new();
-        for entry in fs::read_dir(repo.path()).unwrap().flatten() {
-            if !entry.file_name().to_string_lossy().starts_with("request-") {
-                continue;
-            }
-            let req: Value = serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
+        for req in take_requests(repo.path()) {
             let role = req["user_input"].as_str().unwrap();
             let advisory = req["cache_key"].as_str().unwrap().ends_with("-advisory");
             assert_eq!(role.contains("TEST_ONLY_EXPECTATION"), advisory);
             assert!(!role.contains("GENERATED_LOCK_CONTENT"));
-            let expected = if role.contains("Cross-Boundary Blocking Critic") {
+            let expected = if role.contains(include_str!("../prompts/cross-boundary.md")) {
                 cross
-            } else if role.contains("Shard Blocking Critic") {
+            } else if role.contains(include_str!("../prompts/blocking.md")) {
                 shard
             } else {
                 continue;
@@ -1042,6 +1052,26 @@ fn trace_proof() -> Value {
 }
 
 #[test]
+fn falsifier_gets_its_role_and_rules_without_critic_roles() {
+    let repo = candidate_fixture();
+    let dir = repo.path();
+    fs::write(dir.join("AGENTS.md"), "Use the shared entry point.").unwrap();
+    run_git(dir, &["add", "AGENTS.md"]);
+    run_git(dir, &["commit", "-m", "set project rules"]);
+    decide(&repo, trace_proof(), &["--base", "HEAD^^"], 1);
+    let prompts = take_requests(dir);
+    let input = prompts
+        .iter()
+        .filter_map(|r| r["user_input"].as_str())
+        .find(|input| input.contains("\"proof_type\""))
+        .unwrap();
+    assert!(input.contains(include_str!("../prompts/falsifier.md")));
+    assert!(input.contains("Use the shared entry point."));
+    assert!(!input.contains(include_str!("../prompts/blocking.md")));
+    assert!(!input.contains(include_str!("../prompts/advisory.md")));
+}
+
+#[test]
 fn sparse_falsifier_responses_keep_their_verdicts() {
     let repo = candidate_fixture();
     let decide = |response, args: &[&str], exit| decide(&repo, response, args, exit);
@@ -1206,6 +1236,7 @@ fn unverified_expansion_still_runs_both_assessments_and_keeps_new_blockers() {
             let Some((prefix, _)) = prompt.split_once("\"unverified_blockers\"") else {
                 continue;
             };
+            assert!(prompt.contains(include_str!("../prompts/growth.md")));
             let start = prefix.rfind('{').unwrap();
             let mut objects =
                 serde_json::Deserializer::from_str(&prompt[start..]).into_iter::<Value>();

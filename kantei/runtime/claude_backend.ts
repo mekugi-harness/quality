@@ -10,7 +10,6 @@ import {
   type SDKResultMessage,
 } from '@anthropic-ai/claude-agent-sdk/core';
 import { z } from 'zod';
-import { EXEC_TOOL_DESCRIPTION } from './openai_backend.ts';
 import type {
   BackendContext,
   BackendRunResult,
@@ -195,7 +194,7 @@ export async function runClaudeBackend(
 
   const execTool = tool(
     'exec',
-    EXEC_TOOL_DESCRIPTION,
+    start.exec_description,
     { code: z.string() },
     async ({ code }) => {
       try {

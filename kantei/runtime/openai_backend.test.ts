@@ -20,7 +20,7 @@ test('a streaming critic shares its routing hint before the first turn finishes'
   try {
     const run = runOpenAIBackend({
       config, instructions: 'Review', user_input: 'input', tools: [],
-      cache_key: 'fixture', max_steps: 1, final_prompt: '',
+      exec_description: 'Read evidence', cache_key: 'fixture', max_steps: 1, final_prompt: '',
     }, config, {
       emit: event => { events.push(event); ready.resolve(); },
       rpc: async () => { throw new Error('unexpected RPC'); },
@@ -69,7 +69,7 @@ for (const extraLookup of [false, true]) {
     try {
       const result = await runOpenAIBackend({
         config, instructions: 'Review', user_input: 'Candidate #0', tools: [{ name: 'read_file' }],
-        cache_key: 'fixture', max_steps: 1, final_prompt: 'Return final JSON now',
+        exec_description: 'Read evidence', cache_key: 'fixture', max_steps: 1, final_prompt: 'Return final JSON now',
       }, config, {
         emit: () => {},
         rpc: async (type, value) => { lookups.push(value?.step); return 'guarded caller'; },

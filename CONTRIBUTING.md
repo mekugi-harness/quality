@@ -26,7 +26,11 @@ contract. Contributions are licensed under the [MIT license](LICENSE).
   checkout, run `just profile-sources ../checkout`. Compare output counts
   and repeat with a fixed `RAYON_NUM_THREADS` on the same revision.
 - [Kantei](kantei/README.md) owns the Git snapshots, review orchestration and
-  [evidence rules](kantei/docs/CONTRACT-cli-and-output.md). After runtime or Bun changes, run
+  [evidence rules](kantei/docs/CONTRACT-cli-and-output.md). Edit reviewer instructions in
+  [kantei/prompts](kantei/prompts). Start with [shared rules](kantei/prompts/shared.md), then the file for
+  the role. Rust embeds these files at compile time. JSON schemas
+  stay in [prompts.rs](kantei/src/prompts.rs) and [approach.rs](kantei/src/approach.rs).
+  After runtime or Bun changes, run
   `(cd kantei && bun install --frozen-lockfile && bun run build)`.
   Commit updates to the `kantei/src/dist/` bundle separately.
 - [Togi](togi/README.md) owns rendering and layout checks. Pair each defect

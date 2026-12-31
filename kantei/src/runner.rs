@@ -1,6 +1,7 @@
 use crate::auth::{ResolvedAuth, ServiceTier};
 use crate::git;
 use crate::kagami::{BlastQuery, KagamiIndex};
+use crate::prompts;
 use crate::types::{StageDiagnostic, UsageSummary};
 use anyhow::{Context, Result, bail};
 use kagami::graph::blast::Direction;
@@ -155,7 +156,8 @@ struct StartPayload {
     tools: Vec<RuntimeToolDef>,
     cache_key: String,
     max_steps: usize,
-    final_prompt: String,
+    exec_description: &'static str,
+    final_prompt: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -406,10 +408,13 @@ pub async fn run_stage(
     user_input.insert_str(0, &ctx.review_prefix);
     let start = StartPayload {
         config: build_runtime_provider_config(cfg),
-        instructions: format!("{}\n\n{instructions}", crate::instructions::POLICY),
-        user_input, tools: tool_defs_for_profile(profile),
-        cache_key, max_steps: cfg.max_steps,
-        final_prompt: "Turn budget reached. Emit your final strict JSON output now using only the evidence already gathered.".to_string(),
+        instructions,
+        user_input,
+        tools: tool_defs_for_profile(profile),
+        cache_key,
+        max_steps: cfg.max_steps,
+        exec_description: prompts::EXEC_DESCRIPTION,
+        final_prompt: prompts::FINAL_PROMPT,
     };
     let start_line = serde_json::to_string(&start)? + "\n";
     stdin.write_all(start_line.as_bytes()).await?;

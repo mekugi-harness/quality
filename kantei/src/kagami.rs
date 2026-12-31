@@ -297,11 +297,9 @@ impl ChangedBoundarySummary {
             }
         }
         if omitted > 0 {
-            out.push_str(&format!(
-                "... ({omitted} cross-boundary symbols omitted; use tools.kagami_blast_radius)\n"
-            ));
+            out.push_str(&format!("... ({omitted} cross-boundary symbols omitted)\n"));
         } else if self.truncated {
-            let note = "... (preflight boundary map was capped; use tools.kagami_blast_radius for additional changed symbols)\n";
+            let note = "... (preflight boundary map was capped)\n";
             if out.len() + note.len() <= max_bytes {
                 out.push_str(note);
             }

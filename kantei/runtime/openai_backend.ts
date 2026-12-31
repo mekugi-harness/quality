@@ -18,9 +18,6 @@ import {
 } from './provider.ts';
 import { executeJavaScript } from './sandbox.ts';
 
-export const EXEC_TOOL_DESCRIPTION =
-  'Run raw JavaScript in a fresh QuickJS async sandbox (no Node, filesystem, network, imports, subprocesses, or console; unawaited promises are discarded) to compose the enabled read-only tools.* functions. Locate relevant symbols before reading bodies, read only needed line ranges, batch independent calls with await Promise.all(...) or await Promise.allSettled(...), and filter/slice/select fields in JS before calling text(value) to stay within the 20 KiB per-turn output cap.';
-
 export async function runOpenAIBackend(
   start: StartMessage,
   config: OpenAIProviderConfig,
@@ -39,7 +36,7 @@ export async function runOpenAIBackend(
 
   const execTool = tool({
     name: 'exec',
-    description: EXEC_TOOL_DESCRIPTION,
+    description: start.exec_description,
     parameters: z.object({ code: z.string() }),
     errorFunction: (_context, error) => ctx.sanitize(error instanceof Error ? error.message : error),
     execute: async ({ code }) => {

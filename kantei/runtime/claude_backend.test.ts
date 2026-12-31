@@ -87,6 +87,7 @@ test('buildClaudeQueryOptions enforces read-only lockdown, fastMode, and env', (
     tools: [{ name: 'read_file' }],
     cache_key: 'kantei-abc-s0',
     max_steps: 12,
+    exec_description: 'Read evidence',
     final_prompt: 'Emit final JSON',
   };
   const dummyServer = createSdkMcpServer({
@@ -136,6 +137,7 @@ test('buildClaudeQueryOptions omits fastMode, MCP server, and allowedTools for t
     tools: [],
     cache_key: 'kantei-abc-s0',
     max_steps: 2,
+    exec_description: 'Read evidence',
     final_prompt: 'Emit final JSON',
   };
   const opts = buildClaudeQueryOptions(start, config, undefined, new AbortController());
@@ -214,6 +216,7 @@ rl.on('line', line => {
       tools: [],
       cache_key: 'test-key',
       max_steps: 2,
+      exec_description: 'Read evidence',
       final_prompt: 'Emit final JSON',
     };
 

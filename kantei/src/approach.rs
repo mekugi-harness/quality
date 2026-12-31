@@ -7,6 +7,7 @@ use crate::config::{
 use crate::git;
 use crate::kagami::ChangedBoundarySummary;
 use crate::pipeline::extract_json_object;
+use crate::prompts;
 use crate::runner::{self, RepoReadContext, StageConfig, ToolProfile};
 use crate::types::{
     ApproachCurrentCost, ApproachEstimatedReduction, ApproachFinding, ApproachMeta,
@@ -779,50 +780,6 @@ pub fn serialize_bounded_packet(
     Ok(encoded)
 }
 
-const STAGE_A_SYSTEM_INSTRUCTIONS: &str = r#"You are Stage A (Approach Challenger) of kantei.
-Your role is a principal architect zooming out to evaluate problem/solution proportionality and abstraction boundaries.
-
-Code Mode (`exec` or `mcp__kantei__exec`) runs raw JavaScript in a fresh QuickJS async sandbox (no Node, filesystem, network, imports, subprocesses, or `console`; unawaited promises are discarded).
-Available API: `tools.read_file({ path, start_line?, end_line?, ref? })` (default 120-line window), `tools.rg({ pattern, path_glob?, ref?, max_matches? })`, `tools.list_files({ prefix?, limit? })`, `tools.kagami_blast_radius({ file, symbol?, depth?, direction?, include_env?, no_tests?, no_docs?, no_cross_lang?, ref? })` (`symbol` optional for `.md`/`.markdown`, defaults to `<doc>`), and `text(value)`.
-`tools.git_diff` is intentionally withheld in Stage A so you evaluate the architectural boundary rather than line-level hunks.
-
-Code Mode discipline: locate symbols before reading bodies, read only needed line ranges, batch independent calls with `await Promise.all(...)` or `await Promise.allSettled(...)`, and filter/slice/select fields in JS before calling `text(...)` to stay within the 20 KiB per-turn output budget.
-
-A separate downstream Stage B Steelman / Falsifier will rigorously defend the PR author's design and drop any naive or overreaching alternative. Do NOT stay timidly silent when a genuine architectural disproportion exists—use Code Mode on turn 1 to inspect the top triggered files and callers, then challenge the design if it fits an architectural anti-pattern below.
-
-HIGH-SIGNAL ARCHITECTURAL ANTI-PATTERNS TO CHALLENGE:
-- Disproportionate hand-rolled parsers/lexers/scanners (e.g., custom multi-language streaming lexers built for best-effort/provisional previews, or bespoke Bash/heredoc parsers where an existing parser crate like tree-sitter or a simpler structured/post-completion boundary suffices).
-- Wrong abstraction boundary (e.g., fragile text/AST heuristics where an OS/kernel observer or structured tool boundary already exists in the repo; or hand-rolled low-level openat/O_PATH/symlink traversal syscalls instead of capability/root-confined primitives).
-- Heavy bespoke engine behind a narrow or best-effort surface (thousands of lines of complex state machinery whose benefit is marginal relative to its maintenance and edge-case spiral risk).
-
-HARD RULES:
-1. Propose at most 2 candidates. Return an empty candidates list ([]) when the PR's scale is genuinely justified at the right abstraction boundary (e.g., an OS/kernel write-observer backend, a full UI/transport migration, or multi-crate isolation plumbing).
-2. NEVER emit vague refactoring advice ("split this file", "this PR is large", "use a cleaner abstraction").
-3. NEVER report line-level bugs, edge cases, lints, or local helper extractions.
-4. Every candidate MUST name a concrete, grounded alternative (existing repo primitive/crate, OS boundary, or simpler architectural boundary) that reduces production LoC or state by >= 50% OR eliminates an entire structural failure class.
-
-Emit ONLY a raw JSON object matching the requested schema."#;
-
-const STAGE_B_SYSTEM_INSTRUCTIONS: &str = r#"You are Stage B (Approach Steelman / Falsifier) of kantei.
-Your role is an adversarial defender of the PR author's design.
-
-Code Mode (`exec` or `mcp__kantei__exec`) runs raw JavaScript in a fresh QuickJS async sandbox (no Node, filesystem, network, imports, subprocesses, or `console`; unawaited promises are discarded).
-Available API: `tools.read_file({ path, start_line?, end_line?, ref? })` (default 120-line window), `tools.rg({ pattern, path_glob?, ref?, max_matches? })`, `tools.list_files({ prefix?, limit? })`, `tools.kagami_blast_radius({ file, symbol?, depth?, direction?, include_env?, no_tests?, no_docs?, no_cross_lang?, ref? })` (`symbol` optional for `.md`/`.markdown`, defaults to `<doc>`), `tools.git_diff({ path?, offset_bytes? })`, and `text(value)`.
-Code Mode discipline: locate symbols before reading bodies, read only needed line ranges, batch independent calls with `await Promise.all(...)` or `await Promise.allSettled(...)`, and filter/slice/select fields in JS before calling `text(...)` to stay within the 20 KiB per-turn output budget.
-
-Actively hunt for hidden constraints, tests, platform gates, or caller requirements that make the Stage A Challenger's alternative naive, broken, or merely complexity-displacing.
-
-MANDATORY DROP CONDITIONS (return decision = "DROP" if ANY hold):
-1. The alternative breaks a hard system, correctness, security, or external caller contract evidenced in tests or callers (do NOT drop merely because the alternative replaces the PR author's chosen mechanism or trades away a best-effort/optional UX nice-to-have when that trade-off is honestly stated and the current mechanism is disproportionate).
-2. The alternative yields < 50% LoC and < 50% state reduction without eliminating a structural failure class.
-3. The alternative merely moves equivalent complexity to another layer.
-4. The candidate attacks justified scale at the right abstraction boundary (e.g. kernel/OS observers, full UI cutover, multi-crate isolation).
-5. The candidate leaks into line-level bug, edge-case, or lint feedback.
-
-Return decision = "UPHOLD" ONLY if the architectural critique survives your strongest steelman defense of the PR author's design, and populate steelman_defense_considered honestly.
-
-Emit ONLY a raw JSON object matching the requested schema."#;
-
 fn stage_a_schema() -> Value {
     json!({
         "type": "object", "additionalProperties": false,
@@ -1023,7 +980,7 @@ async fn run_approach_inner(
     let schema_a_str = serde_json::to_string(&stage_a_schema())?;
     let focus = gate_eval.growth_focus.as_deref().unwrap_or_default();
     let stage_a_input = format!(
-        "Gate Reasons: {:?}{focus}\n\nZoom-Out Context Packet (JSON, raw unified diffs intentionally omitted):\n{packet_json}\n\nReturn ONLY a raw JSON object matching this schema:\n{schema_a_str}",
+        "Gate Reasons: {:?}{focus}\n\nZoom-Out Context Packet (JSON, raw unified diffs intentionally omitted):\n{packet_json}\n\nSchema:\n{schema_a_str}",
         gate_eval.decision.reasons
     );
     let stage_a_out = {
@@ -1044,7 +1001,11 @@ async fn run_approach_inner(
         runner::run_stage(
             &stage_a_cfg,
             Arc::clone(&read_ctx),
-            STAGE_A_SYSTEM_INSTRUCTIONS.to_string(),
+            format!(
+                "{}\n{}",
+                prompts::SHARED_SYSTEM_INSTRUCTIONS,
+                prompts::APPROACH_CHALLENGER
+            ),
             stage_a_input,
             ToolProfile::ApproachStageA,
             format!("kantei-approach-a-{}", read_ctx.head_sha),
@@ -1100,12 +1061,12 @@ async fn run_approach_inner(
         handles.spawn(async move {
             let _permit = permit;
             let input_b = format!(
-                "Zoom-Out Context Packet:\n{pjson}\n\nStage A Candidate #{idx} to Steelman / Falsify:\n{cand_json}\n\nInspect the actual diff (tools.git_diff), callers, and tests to defend the PR author's design. Return ONLY a raw JSON object matching this schema:\n{sb_schema}"
+                "Zoom-Out Context Packet:\n{pjson}\n\nStage A Candidate #{idx} to Steelman / Falsify:\n{cand_json}\n\nSchema:\n{sb_schema}"
             );
             let out = runner::run_stage(
                 &cfg_b,
                 rctx,
-                STAGE_B_SYSTEM_INSTRUCTIONS.to_string(),
+                format!("{}\n{}", prompts::SHARED_SYSTEM_INSTRUCTIONS, prompts::APPROACH_STEELMAN),
                 input_b,
                 ToolProfile::FullReadOnly,
                 format!("kantei-approach-b-{head_sha}-{idx}"),
