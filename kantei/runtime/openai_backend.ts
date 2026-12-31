@@ -18,6 +18,12 @@ import {
 } from './provider.ts';
 import { executeJavaScript } from './sandbox.ts';
 
+// The Agents SDK's portable message types do not include developer.
+// Use its provider-native item for the Responses API role.
+function developer(content: string): AgentInputItem {
+  return { type: 'unknown', providerData: { type: 'message', role: 'developer', content } };
+}
+
 export async function runOpenAIBackend(
   start: StartMessage,
   config: OpenAIProviderConfig,
@@ -28,7 +34,7 @@ export async function runOpenAIBackend(
   const session = new MemorySession();
   const hasTools = start.tools.length > 0;
   const maxSteps = Math.max(1, start.max_steps);
-  const finalPrompt: AgentInputItem = { type: 'message', role: 'user', content: start.final_prompt };
+  const finalPrompt = developer(start.final_prompt);
   let calls = 0;
   let step = 0;
   let budgetExhausted = false;
@@ -84,18 +90,15 @@ export async function runOpenAIBackend(
     tracingDisabled: true,
   });
 
-  async function generate(input: AgentInputItem[], withTools: boolean, maxTurns: number): Promise<string> {
+  async function generate(input: AgentInputItem[], withTools: boolean): Promise<string> {
     try {
       const result = await runner.run(makeAgent(withTools), input, {
         session,
         stream: true,
-        maxTurns,
+        maxTurns: withTools ? maxSteps : 1,
         signal: ctx.signal,
         callModelInputFilter: async ({ modelData }) => {
           step++;
-          if (withTools && step > maxSteps) {
-            return { ...modelData, input: [...modelData.input, finalPrompt] };
-          }
           return modelData;
         },
       });
@@ -117,16 +120,23 @@ export async function runOpenAIBackend(
       await result.completed;
       return typeof result.finalOutput === 'string' ? result.finalOutput : JSON.stringify(result.finalOutput);
     } catch (error) {
-      if (!withTools || !(error instanceof MaxTurnsExceededError) || !error.state) throw error;
-      budgetExhausted = true;
+      if (!(error instanceof MaxTurnsExceededError) || !error.state || !hasTools || budgetExhausted) throw error;
+      // Preserve the exact prefix (including the final instruction) in
+      // the SDK history. A per-request filter would lose that instruction
+      // if a nonconforming endpoint asked for another tool anyway.
+      budgetExhausted = !withTools;
       await session.clearSession();
       await session.addItems(error.state.history);
-      return generate([finalPrompt], false, 1);
+      return generate([finalPrompt], false);
     }
   }
 
+  // Keep the pinned evidence identical across reviewers. Append the task
+  // and trusted role once, not on every tool turn.
   const initial: AgentInputItem[] = [{ type: 'message', role: 'user', content: start.user_input }];
-  const text = await generate(initial, hasTools, hasTools ? maxSteps + 1 : maxSteps);
+  if (start.stage_input) initial.push({ type: 'message', role: 'user', content: start.stage_input });
+  if (start.role_instructions) initial.push(developer(start.role_instructions));
+  const text = await generate(initial, hasTools);
   const turnState = getTurnState();
   return {
     text,

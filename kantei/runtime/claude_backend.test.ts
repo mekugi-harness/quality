@@ -88,6 +88,8 @@ test('buildClaudeQueryOptions enforces read-only lockdown, fastMode, and env', (
   const start: StartMessage = {
     config,
     instructions: 'kantei system prompt',
+    role_instructions: 'Falsify the candidate',
+    stage_input: 'Candidate #0',
     response_schema: schema,
     user_input: 'diff payload',
     tools: [{ name: 'read_file' }],
@@ -115,7 +117,7 @@ test('buildClaudeQueryOptions enforces read-only lockdown, fastMode, and env', (
   expect(opts.allowedTools).toEqual(['mcp__kantei__exec']);
   expect(opts.persistSession).toBe(false);
   expect(opts.cwd).toBe(os.tmpdir());
-  expect(opts.systemPrompt).toBe('kantei system prompt');
+  expect(opts.systemPrompt).toBe('kantei system prompt\n\nFalsify the candidate');
   expect(opts.model).toBe('opus');
   expect(opts.effort).toBe('xhigh');
   expect(opts.pathToClaudeCodeExecutable).toBe('/usr/local/bin/claude');

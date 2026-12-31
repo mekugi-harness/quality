@@ -57,7 +57,7 @@ for (const extraLookup of [false, true]) {
     : 'the last allowed lookup can inform a completed falsifier decision', async () => {
     const decision = '{"decision":"rejected","rejection_reason":"unreachable"}';
     const fetch = spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected turn'));
-    const answerTurn = extraLookup ? 3 : 2;
+    const answerTurn = extraLookup ? 4 : 3;
     for (let turn = 1; turn <= answerTurn; turn++) {
       const item = turn < answerTurn ? {
         type: 'function_call', id: 'fc' + turn, call_id: 'call' + turn, name: 'exec',
@@ -74,27 +74,40 @@ for (const extraLookup of [false, true]) {
     const lookups: unknown[] = [];
     try {
       const result = await runOpenAIBackend({
-        config, response_schema: schema, instructions: 'Review', user_input: 'Candidate #0', tools: [{ name: 'read_file' }],
-        exec_description: 'Read evidence', cache_key: 'fixture', max_steps: 1, final_prompt: 'Return final JSON now',
+        config, response_schema: schema, instructions: 'Review', tools: [{ name: 'read_file' }],
+        user_input: 'pinned evidence', stage_input: 'Candidate #0', role_instructions: 'Falsify',
+        exec_description: 'Read evidence', cache_key: 'fixture', max_steps: 2, final_prompt: 'Return final JSON now',
       }, config, {
         emit: () => {},
         rpc: async (type, value) => { lookups.push(value?.step); return 'guarded caller'; },
         sanitize: String, signal: AbortSignal.timeout(3000),
       });
-      expect(lookups).toEqual([1]);
+      expect(lookups).toEqual([1, 2]);
       expect(result).toMatchObject({
-        text: decision, tool_calls: 1, steps: answerTurn, budget_exhausted: extraLookup,
+        text: decision, tool_calls: 2, steps: answerTurn, budget_exhausted: extraLookup,
       });
-      for (const call of fetch.mock.calls) {
-        const body = await new Request(...call).json();
+      const bodies = await Promise.all(fetch.mock.calls.map(call => new Request(...call).json()));
+      const first = bodies[0];
+      expect(first.input).toEqual([
+        { role: 'user', content: 'pinned evidence' },
+        { role: 'user', content: 'Candidate #0' },
+        { role: 'developer', type: 'message', content: 'Falsify' },
+      ]);
+      let previous = first.input;
+      for (const body of bodies) {
+        expect(body.instructions).toBe('Review');
         expect(body.text?.format).toMatchObject({ type: 'json_schema', schema, strict: true });
+        expect(body.prompt_cache_key).toBe('fixture');
+        expect(JSON.stringify(body.tools)).toBe(JSON.stringify(first.tools));
+        expect(JSON.stringify(body.input.slice(0, previous.length))).toBe(JSON.stringify(previous));
+        previous = body.input;
+        expect(body.input.filter((item: { content?: string }) => item.content === 'Falsify')).toHaveLength(1);
       }
-      const answerRequest = await new Request(...fetch.mock.calls[1]).text();
-      expect(answerRequest).toContain('guarded caller');
-      expect(answerRequest).toContain('Return final JSON now');
+      expect(JSON.stringify(bodies[1].input)).toContain('guarded caller');
+      expect(bodies[2].tool_choice).toBe('none');
+      expect(bodies[2].input.at(-1)).toMatchObject({ role: 'developer', content: 'Return final JSON now' });
       if (extraLookup) {
-        const extraction = await new Request(...fetch.mock.calls[2]).json();
-        expect(extraction).toMatchObject({ tool_choice: 'none' });
+        expect(bodies[3]).toMatchObject({ tool_choice: 'none' });
       }
     } finally {
       fetch.mockRestore();
