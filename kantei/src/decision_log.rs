@@ -4,36 +4,28 @@ use crate::types::{
     Verdict,
 };
 use anyhow::{Context, Result, ensure};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-pub fn load(
-    path: &Path,
-    evidence: Option<&Path>,
-    repo: &Path,
-    target: &TargetInfo,
-) -> Result<DecisionLog> {
+pub fn load(path: &Path, repo: &Path, target: &TargetInfo) -> Result<DecisionLog> {
     // Diff hunks and lookup tools can both read pinned trees, even for
     // snapshots of untracked files. Redacting the log prompt is not enough.
     let root = git::toplevel(repo)?;
-    for (flag, file) in [("--decision-log", Some(path)), ("--evidence", evidence)] {
-        let Some(file) = file else { continue };
-        let absolute = if file.try_exists()? {
-            file.canonicalize()?
-        } else {
-            std::path::absolute(file)?
-        };
-        if let Ok(relative) = absolute.strip_prefix(&root) {
-            let name = relative
-                .to_str()
-                .context("expected UTF-8 review input path")?;
-            for sha in [&target.base_sha, &target.head_sha] {
-                ensure!(
-                    git::tree_entry(repo, sha, name)?.is_empty(),
-                    "{flag} is in the review; keep logs and evidence outside the repository"
-                );
-            }
+    let absolute = if path.try_exists()? {
+        path.canonicalize()?
+    } else {
+        std::path::absolute(path)?
+    };
+    if let Ok(relative) = absolute.strip_prefix(&root) {
+        let name = relative
+            .to_str()
+            .context("expected UTF-8 review input path")?;
+        for sha in [&target.base_sha, &target.head_sha] {
+            ensure!(
+                git::tree_entry(repo, sha, name)?.is_empty(),
+                "--decision-log is in the review; keep logs outside the repository"
+            );
         }
     }
     if !path.exists() {
@@ -57,53 +49,23 @@ fn save(path: &Path, log: &DecisionLog) -> Result<()> {
     Ok(())
 }
 
-/// Only repeated non-repro rounds can stop review before inference.
+/// A report on the same file in each of the last three completed rounds
+/// stops the next review. Multiple reports in one round count only once.
 pub fn check_circuit_breaker(log: &DecisionLog) -> Vec<String> {
-    let mut non_repro: HashMap<_, HashSet<usize>> = HashMap::new();
+    if log.rounds < 3 {
+        return Vec::new();
+    }
+    let mut reports: BTreeMap<&str, HashSet<usize>> = BTreeMap::new();
     for entry in &log.entries {
-        // Kantei records reports, not fixes. A round without a new report
-        // breaks that streak; old reports must not poison future reviews.
-        let recent_report = entry.outcome == "reported"
-            && entry.round > log.rounds.saturating_sub(3)
-            && entry.round <= log.rounds;
-        if !entry.had_repro && (entry.outcome == "fixed" || recent_report) {
-            non_repro
-                .entry((&entry.file, &entry.outcome))
-                .or_default()
-                .insert(entry.round);
+        if entry.outcome == "reported" && (log.rounds - 2..=log.rounds).contains(&entry.round) {
+            reports.entry(&entry.file).or_default().insert(entry.round);
         }
     }
-
-    let mut flagged: Vec<String> = non_repro
+    reports
         .into_iter()
-        .filter(|(_, rounds)| rounds.len() >= 3)
-        .map(|((file, _), _)| file.clone())
-        .collect();
-
-    flagged.sort();
-    flagged.dedup();
-    flagged
-}
-
-fn unverified_blockers(log: &DecisionLog) -> usize {
-    let mut reports = 0;
-    let mut verified = 0;
-    for entry in &log.entries {
-        if entry.round == log.rounds && matches!(entry.outcome.as_str(), "reported" | "fixed") {
-            reports += 1;
-            verified += usize::from(entry.had_repro);
-        }
-    }
-    // Older logs may not have entries for static-gate blockers. One
-    // verified finding must not exempt the rest of the round.
-    let blockers = log
-        .last_blocking_count
-        .unwrap_or_else(|| match &log.last_verdict {
-            Some(v) if v.eq_ignore_ascii_case("blocking") => reports.max(1),
-            Some(v) if v.eq_ignore_ascii_case("clean") => 0,
-            _ => reports,
-        });
-    blockers.saturating_sub(verified)
+        .filter(|(_, rounds)| rounds.len() == 3)
+        .map(|(file, _)| file.to_owned())
+        .collect()
 }
 
 pub fn compare_rounds(
@@ -156,7 +118,21 @@ pub fn compare_rounds(
         }
         replacement_lines = Some(replaced);
     }
-    let unverified = unverified_blockers(log);
+    let prior_blockers = log.last_blocking_count.unwrap_or_else(|| {
+        // Early logs recorded the verdict but not necessarily every blocker.
+        let reports = log
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.round == log.rounds && matches!(entry.outcome.as_str(), "reported" | "fixed")
+            })
+            .count();
+        match log.last_verdict.as_deref() {
+            Some(v) if v.eq_ignore_ascii_case("blocking") => reports.max(1),
+            Some(v) if v.eq_ignore_ascii_case("clean") => 0,
+            _ => reports,
+        }
+    });
     // Unpinned v1 logs have no net count. Retain their conservative
     // additions warning for one transition, never label it net growth.
     let growth = net.map_or_else(
@@ -164,14 +140,14 @@ pub fn compare_rounds(
         |delta| delta.max(0) as usize,
     );
     let redesign_required =
-        baseline >= 20 && unverified > 0 && growth as f64 / baseline as f64 > 0.15;
+        baseline >= 20 && prior_blockers > 0 && growth as f64 / baseline as f64 > 0.15;
     Ok(Some(RoundChange {
         prior_prod_lines_added: baseline,
         prod_net_loc_delta: net,
         replacement_lines,
         rewritten_files,
         repeated_rewrites,
-        unverified_blockers: unverified,
+        prior_blockers,
         redesign_required,
     }))
 }
@@ -197,26 +173,14 @@ impl RoundChange {
             },
         );
         format!(
-            "Production since prior round: {net}; {replacement}; {} prior blockers without repro.",
-            self.unverified_blockers
+            "Production since prior round: {net}; {replacement}; {} prior blockers.",
+            self.prior_blockers
         )
     }
 }
 
-pub fn append_round_entries(
-    log: &mut DecisionLog,
-    prod_lines_added: usize,
-    new_entries: Vec<DecisionEntry>,
-) {
-    if log.baseline_prod_loc_added.is_none() {
-        log.baseline_prod_loc_added = Some(prod_lines_added);
-    }
-    log.rounds += 1;
-    log.entries.extend(new_entries);
-}
-
 /// Only completed reviews advance the baseline. An empty diff can be
-/// a complete rollback, and must still consume matched regression proof.
+/// a complete rollback and should clear the previous blocking round.
 pub fn record(
     path: Option<&Path>,
     log: &mut DecisionLog,
@@ -232,26 +196,22 @@ pub fn record(
     };
     let target = &report.target;
     let metrics = &report.diff_metrics;
-    // Use the final report so that every blocker, including a static
-    // gate, has exactly the ID that the consumer received.
     let now = OffsetDateTime::now_utc().format(&Rfc3339)?;
-    let mut entries: Vec<_> = report
-        .blocking_findings
-        .iter()
-        .map(|f| DecisionEntry {
-            round: log.rounds + 1,
+    log.baseline_prod_loc_added
+        .get_or_insert(metrics.prod_lines_added);
+    log.rounds += 1;
+    log.entries
+        .extend(report.blocking_findings.iter().map(|f| DecisionEntry {
+            round: log.rounds,
             finding_id: Some(f.id.clone()),
-            external_repro: None,
             file: f.file.clone(),
             summary: f.summary.clone(),
             outcome: "reported".to_string(),
-            had_repro: f.proof.proof_type == "repro_test" && f.proof.verified,
+            local_metadata: Default::default(),
             prod_loc_added: metrics.prod_lines_added,
             recorded_at: now.clone(),
-        })
-        .collect();
-    entries.extend(approach_entries);
-    append_round_entries(log, metrics.prod_lines_added, entries);
+        }));
+    log.entries.extend(approach_entries);
     log.last_verdict = Some(verdict.to_owned());
     log.last_blocking_count = Some(report.blocking_findings.len());
     log.last_review = Some(LastReview {

@@ -2,7 +2,7 @@ use crate::types::DiffMetrics;
 use anyhow::{Context, Result, bail};
 use kagami::lang::is_test_path;
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,6 +30,53 @@ pub fn local_command(repo: &Path) -> Command {
         // Git before 2.45 ignores GIT_NO_LAZY_FETCH. Deny transport too.
         .env("GIT_ALLOW_PROTOCOL", "");
     cmd
+}
+
+// Let Git resolve links within the pinned tree. Dangling links, cycles,
+// out-of-tree targets and missing objects never return a blob header.
+pub fn read_blob_prefix(
+    repo: &Path,
+    head: &str,
+    path: &str,
+    limit: usize,
+) -> Option<(String, String)> {
+    if path.contains('\n') {
+        return None; // cat-file's input is one request per line.
+    }
+    let mut child = local_command(repo)
+        .args(["cat-file", "--batch", "--follow-symlinks"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let result = (|| {
+        let mut stdout = BufReader::new(child.stdout.take()?);
+        writeln!(child.stdin.take()?, "{head}:{path}").ok()?;
+        let mut header = String::new();
+        stdout.read_line(&mut header).ok()?;
+        let (oid, len) = header.trim_end().split_once(" blob ")?;
+        let size: usize = len.parse().ok()?;
+        let mut bytes = Vec::new();
+        stdout
+            .take(size.min(limit) as u64)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() < size.min(limit) || bytes.contains(&0) {
+            return None;
+        }
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(s) => s,
+            Err(e) if size > limit && e.error_len().is_none() => {
+                std::str::from_utf8(&bytes[..e.valid_up_to()]).ok()?
+            }
+            Err(_) => return None,
+        };
+        Some((oid.to_owned(), text.to_owned()))
+    })();
+    // Closing the pipe stops cat-file on an oversized blob.
+    let _ = child.wait();
+    result
 }
 
 fn checked_output(args: &[&str], out: std::process::Output) -> Result<Vec<u8>> {
@@ -200,9 +247,10 @@ pub fn materialize_ephemeral_commit(repo: &Path, mode: EphemeralHeadMode) -> Res
     Ok(commit_sha.trim().to_string())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct ChangedFile {
     pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub old_path: Option<String>,
     pub status: String,
     pub is_test: bool,
@@ -334,6 +382,14 @@ fn glob_match_segment(pat: &str, text: &str) -> bool {
     dp[p.len()][t.len()]
 }
 
+pub fn generated_files(files: &[ChangedFile], exclude_globs: &[String]) -> HashSet<String> {
+    files
+        .iter()
+        .filter(|file| is_generated_or_artifact(&file.path, exclude_globs))
+        .map(|file| file.path.clone())
+        .collect()
+}
+
 pub fn is_generated_or_artifact(path: &str, extra_globs: &[String]) -> bool {
     let norm = path.replace('\\', "/");
     let norm = norm.strip_prefix("./").unwrap_or(&norm);
@@ -351,8 +407,6 @@ pub fn is_generated_or_artifact(path: &str, extra_globs: &[String]) -> bool {
         || lower.ends_with(".min.css")
         || lower == "dist/runtime.mjs"
         || lower.ends_with("/dist/runtime.mjs")
-        || lower == "dist/ui_probe.mjs"
-        || lower.ends_with("/dist/ui_probe.mjs")
         || lower.ends_with(".zst")
         || lower.ends_with(".pb.go")
         || base.contains(".generated.")
@@ -535,7 +589,7 @@ fn parse_diff_git_header_b_path(line: &str) -> Option<String> {
     None
 }
 
-/// Reuse the same pinned classification for planning, proof and growth.
+/// Reuse the same pinned classification for planning and growth.
 pub struct Snapshots<'a> {
     pub repo: &'a Path,
     rust_tests: HashMap<String, Result<HashSet<String>, String>>,
@@ -564,25 +618,6 @@ impl<'a> Snapshots<'a> {
             .as_ref()
             .map(|paths| paths.contains(path))
             .map_err(|msg| anyhow::anyhow!("{msg}"))
-    }
-
-    /// Require every changed side to be in the requested class. Disabling
-    /// rename detection preserves both sides of cross-boundary moves.
-    pub fn changes_only(&mut self, from: &str, to: &str, tests: bool) -> Result<bool> {
-        let changes = diff_stdout(
-            self.repo,
-            &["--no-renames", "--name-status", "-z", from, to, "--"],
-        )?;
-        let mut fields = changes.split_terminator('\0');
-        while let Some(status) = fields.next() {
-            let path = fields.next().context("missing path in Git name-status")?;
-            if (status != "A" && self.is_test(from, path)? != tests)
-                || (status != "D" && self.is_test(to, path)? != tests)
-            {
-                return Ok(false);
-            }
-        }
-        Ok(!changes.is_empty())
     }
 
     pub fn changed_files(&mut self, base_sha: &str, head_sha: &str) -> Result<Vec<ChangedFile>> {
@@ -739,16 +774,23 @@ pub fn count_branches(line: &str) -> usize {
 
 pub fn commit_subjects(repo: &Path, base_sha: &str, head_sha: &str, limit: usize) -> Vec<String> {
     let range = format!("{base_sha}..{head_sha}");
-    git_stdout(repo, &["log", "--format=%s", &range])
-        .map(|out| {
-            out.lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .take(limit)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+    git_stdout(
+        repo,
+        &[
+            "log",
+            &format!("--max-count={limit}"),
+            "--format=%s",
+            &range,
+        ],
+    )
+    .map(|out| {
+        out.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 pub async fn read_file_at_ref(
@@ -870,7 +912,6 @@ mod tests {
         assert!(is_generated_or_artifact("web/static/app.min.js", &[]));
         assert!(is_generated_or_artifact("web/static/app.min.css", &[]));
         assert!(is_generated_or_artifact("src/dist/runtime.mjs", &[]));
-        assert!(is_generated_or_artifact("src/dist/ui_probe.mjs", &[]));
         assert!(is_generated_or_artifact("assets/model.zst", &[]));
         assert!(is_generated_or_artifact("proto/api.pb.go", &[]));
         assert!(is_generated_or_artifact("web/src/api.generated.ts", &[]));

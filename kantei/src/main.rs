@@ -6,30 +6,23 @@ mod config;
 mod decision_log;
 mod doctor;
 mod git;
+mod instructions;
 mod kagami;
 mod pipeline;
-mod process;
 mod prompts;
-mod repro;
 mod runner;
 mod shard;
 mod stage_cache;
-mod static_gates;
-mod togi;
+mod transcript;
 mod types;
-mod ui;
-mod verification;
-mod worktree_pool;
 
-use crate::approach_gate::ApproachMode;
-use crate::auth::ServiceTier;
 use crate::backend::Backend;
-use crate::config::InferenceConfig;
+use crate::pipeline::challenge::{ChallengeReport, render_findings};
 use crate::pipeline::evidence::Evidence;
+use crate::pipeline::inference::ReviewArgs;
 use crate::pipeline::plan::{DiffOptions, ReviewPlan, TargetOptions};
-use crate::pipeline::{PreflightError, RunOptions, VerifyReproMode};
-use crate::repro::SandboxMode;
-use crate::types::{ReviewReport, Verdict};
+use crate::pipeline::{PreflightError, RunOptions};
+use crate::types::{ApproachMode, ReviewReport, Verdict};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -49,6 +42,8 @@ struct Cli {
 enum Commands {
     /// Review a git diff range (base..head) read-only and emit a structured verdict
     Run(Box<RunArgs>),
+    /// Assess the design only, without running a correctness review
+    Challenge(Box<ChallengeArgs>),
     /// Preview blocking review coverage offline without running checks or inference
     Plan {
         #[command(flatten)]
@@ -61,19 +56,16 @@ enum Commands {
     Evidence {
         #[command(flatten)]
         target: TargetOptions,
-        /// Overlay a local SCIP index (.scip or .scip.json) on the head graph (repeatable)
-        #[arg(long = "scip")]
-        scip_files: Vec<PathBuf>,
         /// Output format for the evidence report
         #[arg(long, value_enum, default_value = "markdown")]
         format: OutputFormat,
     },
-    /// Check host prerequisites (git, bun, auth, docker, Playwright/Chromium)
+    /// Check host prerequisites (Git, Bun and inference credentials)
     Doctor {
         /// Output format for the diagnostics report
         #[arg(long, value_enum, default_value = "markdown")]
         format: OutputFormat,
-        /// Path to the target git repository (used to resolve local Playwright packages)
+        /// Repository path to identify in the host diagnostics report
         #[arg(long, default_value = ".")]
         repo: PathBuf,
         /// Restrict backend readiness checks to a single inference backend (defaults to checking both)
@@ -89,75 +81,37 @@ enum Commands {
 }
 
 #[derive(Args)]
+struct ChallengeArgs {
+    #[command(flatten)]
+    target: TargetOptions,
+    #[command(flatten)]
+    review: ReviewArgs,
+    /// Output format for the design assessment
+    #[arg(long, value_enum, default_value = "markdown")]
+    format: OutputFormat,
+}
+
+#[derive(Args)]
 struct RunArgs {
     #[command(flatten)]
     diff: DiffOptions,
-    /// Task and scope file in JSON or Markdown (blocking critics read up to 4 KiB)
-    #[arg(long)]
-    pr_context: Option<PathBuf>,
+    #[command(flatten)]
+    review: ReviewArgs,
     /// JSON decision log for this change (keep outside the repository)
     #[arg(long)]
     decision_log: Option<PathBuf>,
-    /// Trusted red/green test results for the preceding round (outside the repo, never executed)
-    #[arg(long, requires = "decision_log")]
-    evidence: Option<PathBuf>,
     /// Output format for the review report
     #[arg(long, value_enum, default_value = "json")]
     format: OutputFormat,
-    /// Policy for running reproduction tests to prove findings
-    #[arg(long, value_enum, default_value = "never")]
-    verify_repro: ReproArg,
-    /// Seconds per differential repro attempt (head and base together), within the review deadline
-    #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u64).range(10..))]
-    repro_timeout: u64,
-    /// Isolation mode for reproduction tests and static gates
-    #[arg(long, value_enum, default_value = "auto")]
-    sandbox: SandboxArg,
-    /// Docker image used when running repro verification and static gates in container mode
-    #[arg(long, default_value = "ubuntu:24.04")]
-    sandbox_image: String,
-    /// Run the repository's configured static gates and applicable [togi] builds
-    #[arg(long)]
-    static_gates: bool,
-    /// Run the configured [ui] Playwright audit on production UI changes
-    #[arg(long)]
-    browser: bool,
-    /// Explicitly skip repository static gates and [togi] (the default)
-    #[arg(long, conflicts_with = "static_gates")]
-    no_static_gates: bool,
-    /// Explicitly skip browser checks (the default)
-    #[arg(long, conflicts_with = "browser")]
-    skip_browser: bool,
-    /// Force the Approach Challenger architectural review stage on
+    /// Always run the advisory architectural review (overrides [approach].mode)
     #[arg(long, conflicts_with = "no_approach")]
     approach: bool,
-    /// Disable the Approach Challenger architectural review stage
+    /// Disable architectural review (overrides [approach].mode)
     #[arg(long, conflicts_with = "approach")]
     no_approach: bool,
-    /// Inference backend (overrides .kantei.toml [inference]; built-in default: openai)
-    #[arg(long, value_enum)]
-    backend: Option<Backend>,
-    /// Fallback inference backend when the primary backend hits a 429 rate/usage limit before any shard completes (overrides [inference].fallback_backend)
-    #[arg(long, value_enum)]
-    fallback_backend: Option<Backend>,
-    /// Harness profile name (reads ${CODEX_HOME:-~/.codex}/<profile>.config.toml on openai or ${CLAUDE_CONFIG_DIR:-~/.claude}/<profile>.settings.json on claude)
-    #[arg(short = 'p', long)]
-    profile: Option<String>,
-    /// Primary model (overrides [inference].model; defaults to harness config or built-in fallback: gpt-6.3-astra or opus)
-    #[arg(long)]
-    model: Option<String>,
     /// Falsifier model (overrides [inference].falsifier_model; falls back to the primary model)
     #[arg(long)]
     falsifier_model: Option<String>,
-    /// Subtractive Auditor model (overrides [inference].auditor_model; falls back to the primary model)
-    #[arg(long)]
-    auditor_model: Option<String>,
-    /// Reasoning effort (overrides [inference].thinking_effort; built-in fallback: medium on openai, high on claude)
-    #[arg(long)]
-    thinking_effort: Option<String>,
-    /// Provider tier (overrides [inference].service_tier; built-in fallback: fast on openai, default on claude)
-    #[arg(long, value_enum)]
-    service_tier: Option<ServiceTier>,
     /// Maximum evidence turns for the Critic before the final answer (overrides .kantei.toml [budgets]; default: 24)
     #[arg(long)]
     max_critic_steps: Option<usize>,
@@ -167,18 +121,6 @@ struct RunArgs {
     /// Maximum evidence turns per Falsifier before the final answer (overrides .kantei.toml [budgets]; default: 14)
     #[arg(long)]
     max_falsifier_steps: Option<usize>,
-    /// Target wall-clock budget in seconds for the post-preflight review pipeline (minimum 30; overrides .kantei.toml [budgets].timeout_secs and sets the default static-gate budget when [budgets].static_gates_timeout_secs is unset; default: 420)
-    #[arg(long)]
-    timeout_secs: Option<u64>,
-    /// Override the LLM API base URL (OpenAI/Codex base URL on openai, or ANTHROPIC_BASE_URL on claude)
-    #[arg(long)]
-    base_url: Option<String>,
-    /// Explicit path to the claude CLI executable when using the Claude backend (overrides CLAUDE_CODE_EXECUTABLE and PATH)
-    #[arg(long)]
-    claude_bin: Option<String>,
-    /// Optional SCIP index file(s) (.scip or .scip.json) overlaid onto the shared kagami graph (repeatable)
-    #[arg(long = "scip")]
-    scip_files: Vec<PathBuf>,
     /// Disable per-stage checkpoint cache (do not read or write cached stage outputs)
     #[arg(long)]
     no_cache: bool,
@@ -190,26 +132,6 @@ enum OutputFormat {
     Json,
     /// Human-readable Markdown report
     Markdown,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum ReproArg {
-    /// Require repro tests for local control-flow findings; allow reachability traces for others
-    Auto,
-    /// Require an executed reproduction test for every blocking finding
-    Always,
-    /// Skip reproduction test execution and allow reachability traces
-    Never,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum SandboxArg {
-    /// Use container mode in CI (CI=true/1) and isolated git worktrees locally
-    Auto,
-    /// Run reproduction tests and static gates in disposable locked git worktrees (under ./.worktrees when gitignored, else the kantei cache dir)
-    Worktree,
-    /// Run reproduction tests inside a network-isolated Docker container
-    Container,
 }
 
 #[tokio::main]
@@ -256,11 +178,7 @@ async fn main() -> ExitCode {
             }
             Err(e) => report_error(e),
         },
-        Commands::Evidence {
-            target,
-            scip_files,
-            format,
-        } => match Evidence::build(target, &scip_files) {
+        Commands::Evidence { target, format } => match Evidence::build(target) {
             Ok(report) => {
                 match format {
                     OutputFormat::Json => {
@@ -276,85 +194,60 @@ async fn main() -> ExitCode {
             }
             Err(e) => report_error(e),
         },
+        Commands::Challenge(args) => {
+            let ChallengeArgs {
+                target,
+                review,
+                format,
+            } = *args;
+            match ChallengeReport::run(target, review).await {
+                Ok(report) => {
+                    match format {
+                        OutputFormat::Json => {
+                            println!("{}", serde_json::to_string_pretty(&report).unwrap())
+                        }
+                        OutputFormat::Markdown => print!("{}", report.markdown()),
+                    }
+                    if report.failed() {
+                        ExitCode::from(3)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(e) => report_error(e),
+            }
+        }
         Commands::Run(args) => {
             let RunArgs {
                 diff,
-                pr_context,
                 decision_log,
-                evidence,
+                review,
                 format,
-                verify_repro,
-                repro_timeout,
-                sandbox,
-                sandbox_image,
-                static_gates,
-                browser,
                 approach,
                 no_approach,
-                backend,
-                fallback_backend,
-                profile,
-                model,
                 falsifier_model,
-                auditor_model,
-                thinking_effort,
-                service_tier,
                 max_critic_steps,
                 max_xbound_steps,
                 max_falsifier_steps,
-                timeout_secs,
-                base_url,
-                claude_bin,
-                scip_files,
                 no_cache,
-                // The legacy skip flags only conflict with explicit opt-ins.
-                ..
             } = *args;
             let approach_mode = if approach {
-                ApproachMode::ForceOn
+                Some(ApproachMode::Always)
             } else if no_approach {
-                ApproachMode::ForceOff
+                Some(ApproachMode::Off)
             } else {
-                ApproachMode::Auto
+                None
             };
             let opts = RunOptions {
                 diff,
-                pr_context_path: pr_context,
+                review,
                 decision_log_path: decision_log,
-                evidence_path: evidence,
-                repro_timeout: std::time::Duration::from_secs(repro_timeout),
-                verify_repro: match verify_repro {
-                    ReproArg::Auto => VerifyReproMode::Auto,
-                    ReproArg::Always => VerifyReproMode::Always,
-                    ReproArg::Never => VerifyReproMode::Never,
-                },
-                sandbox: match sandbox {
-                    SandboxArg::Auto => SandboxMode::Auto,
-                    SandboxArg::Worktree => SandboxMode::Worktree,
-                    SandboxArg::Container => SandboxMode::Container,
-                },
-                sandbox_image,
-                no_static_gates: !static_gates,
-                skip_browser: !browser,
                 approach_mode,
                 max_critic_steps,
                 max_xbound_steps,
                 max_falsifier_steps,
-                timeout_secs,
-                scip_files,
                 no_cache,
-                inference: InferenceConfig {
-                    backend,
-                    fallback_backend,
-                    profile,
-                    model,
-                    falsifier_model,
-                    auditor_model,
-                    thinking_effort,
-                    service_tier,
-                },
-                base_url,
-                claude_bin,
+                falsifier_model,
             };
             match pipeline::run_review(opts).await {
                 Ok(report) => {
@@ -400,7 +293,7 @@ fn render_markdown(r: &ReviewReport) -> String {
         None => format!("{} cached", r.usage.cached_input_tokens),
     };
     out.push_str(&format!(
-        "# kantei verdict: {:?}\n\n- Target: {}..{} ({}..{})\n- Routing: backend={}, critic={} ({}), falsifier={} ({}), auditor={} ({}), tier={}\n- Diff: {} files, prod +{} -{} (net {}), test +{} -{}, branch delta {}\n- Coverage: {}/{} shards, {} prod files ({} truncated, {} generated excluded)\n- Usage: {} tokens ({}), {} stages, {} code-mode calls\n",
+        "# kantei verdict: {:?}\n\n- Target: {}..{} ({}..{})\n- Routing: backend={}, critic={} ({}), falsifier={} ({}), tier={}\n- Diff: {} files, prod +{} -{} (net {}), test +{} -{}, branch delta {}\n- Coverage: {}/{} shards, {} prod files ({} truncated, {} generated excluded)\n- Usage: {} tokens ({}), {} stages, {} code-mode calls\n",
         r.verdict,
         r.target.base_ref,
         r.target.head_ref,
@@ -411,8 +304,6 @@ fn render_markdown(r: &ReviewReport) -> String {
         r.routing.critic_effort,
         r.routing.falsifier_model,
         r.routing.falsifier_effort,
-        r.routing.auditor_model,
-        r.routing.auditor_effort,
         r.routing.service_tier,
         r.diff_metrics.files_changed,
         r.diff_metrics.prod_lines_added,
@@ -462,16 +353,10 @@ fn render_markdown(r: &ReviewReport) -> String {
         }
     }
     out.push('\n');
-    if !r.diff_metrics.verified_finding_ids.is_empty() {
-        out.push_str(&format!(
-            "- External regression evidence (prior round): {}\n\n",
-            r.diff_metrics.verified_finding_ids.join(", ")
-        ));
-    }
     if let Some(change) = &r.diff_metrics.round_change {
         out.push_str(&format!("- {}\n\n", change.summary()));
         if change.redesign_required {
-            out.push_str("### Redesign required\n\nStop automatic fixes. Growth exceeded 15% without a repro for every prior blocker. Review the root cause and simpler alternatives before editing.\n\n");
+            out.push_str("### Redesign required\n\nStop automatic fixes. The fix grew by more than 15% after a blocking round. Review the root cause and simpler alternatives before editing.\n\n");
         }
     }
     if r.diff_metrics.circuit_breaker_triggered {
@@ -484,17 +369,6 @@ fn render_markdown(r: &ReviewReport) -> String {
             }
             out.push('\n');
         }
-    }
-    if !r.static_gates.checks.is_empty() {
-        out.push_str(&format!("### Static Gates ({})\n\n", r.static_gates.status));
-        for c in &r.static_gates.checks {
-            let icon = if c.passed { "PASS" } else { "FAIL" };
-            out.push_str(&format!(
-                "- **[{}] {}** (`{}`) — exit {}\n",
-                icon, c.name, c.command, c.exit_code
-            ));
-        }
-        out.push('\n');
     }
     let non_ok_diags: Vec<_> = r
         .coverage
@@ -541,8 +415,15 @@ fn render_markdown(r: &ReviewReport) -> String {
         out.push_str("## Bloat Candidates (Non-Blocking)\n\n");
         for b in &r.bloat_candidates {
             out.push_str(&format!(
-                "- **{} [{}]** {}:{}-{} (~{} LoC) — {}\n",
-                b.id, b.kind, b.file, b.lines[0], b.lines[1], b.estimated_loc_saved, b.rationale
+                "- **{} [{} / {}]** {}:{}-{} (~{} LoC) — {}\n",
+                b.id,
+                b.source,
+                b.kind,
+                b.file,
+                b.lines[0],
+                b.lines[1],
+                b.estimated_loc_saved,
+                b.rationale
             ));
         }
         out.push('\n');
@@ -592,61 +473,8 @@ fn render_markdown(r: &ReviewReport) -> String {
         out.push('\n');
     }
     if !r.approach_findings.is_empty() {
-        out.push_str("### Approach Challenges (Advisory — Non-Blocking)\n\n");
-        for a in &r.approach_findings {
-            out.push_str(&format!(
-                "- **{}** — {}\n  - Current cost ({} prod LoC in {}): {}\n  - Failure class risk: {}\n  - Proposed alternative ({}): {} (primitives: {})\n  - Implementation sketch: {}\n  - Trade-offs: {}\n  - Estimated reduction: ~{}% LoC, ~{}% state, eliminates failure class={} — {}\n  - Steelman defense considered: {} -> {}\n",
-                a.id,
-                a.problem_statement,
-                a.current_approach_cost.prod_loc,
-                a.current_approach_cost.files.join(", "),
-                a.current_approach_cost.complexity_summary,
-                a.failure_class_risk,
-                a.proposed_alternative.abstraction_boundary,
-                a.proposed_alternative.summary,
-                a.proposed_alternative.grounded_primitives.join(", "),
-                a.proposed_alternative.implementation_sketch,
-                if a.tradeoffs.is_empty() { "none stated".to_string() } else { a.tradeoffs.join("; ") },
-                a.estimated_reduction.loc_reduction_pct,
-                a.estimated_reduction.state_reduction_pct,
-                a.estimated_reduction.eliminates_failure_class,
-                a.estimated_reduction.rationale,
-                a.steelman_defense_considered.strongest_defense,
-                a.steelman_defense_considered.why_alternative_still_wins,
-            ));
-        }
-        out.push('\n');
-    }
-    if !r.ui_findings.is_empty() {
-        out.push_str("### UI & Browser Checks\n\n");
-        for u in &r.ui_findings {
-            out.push_str(&format!(
-                "- **{} [{} / {}]** {} @ {} — {}\n",
-                u.id, u.severity, u.kind, u.route, u.viewport, u.summary
-            ));
-            if let Some(source) = &u.source {
-                out.push_str(&format!("  - Source: `{source}`\n"));
-            }
-            if let Some(sel) = &u.selector {
-                out.push_str(&format!("  - Selector: `{sel}`\n"));
-            }
-            if let Some(det) = &u.details {
-                out.push_str(&format!("  - Details: {det}\n"));
-            }
-        }
-        out.push('\n');
-    }
-    if let Some(t) = r.ui_meta.togi.as_ref().filter(|t| t.status == "ran") {
-        out.push_str(&format!(
-            "- togi: {} states rendered, {} partly, {} blank, {} failed; {} finding(s) already in the base\n",
-            t.states_rendered, t.states_partial, t.states_blank, t.states_failed, t.existing_findings
-        ));
-        if let Some(err) = &t.base_error {
-            out.push_str(&format!(
-                "- togi could not check the base, so all findings are listed: {err}\n"
-            ));
-        }
-        out.push('\n');
+        out.push_str("### Approach Challenges (Advisory)\n\n");
+        render_findings(&mut out, &r.approach_findings);
     }
     if !r.rejected_findings.is_empty() {
         out.push_str("## Rejected by Falsifier\n\n");
@@ -663,68 +491,9 @@ fn render_markdown(r: &ReviewReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::ServiceTier;
     use crate::backend::resolve_run_settings;
-    use crate::types::{DecisionEntry, DecisionLog, DiffMetrics};
-
-    #[test]
-    fn test_circuit_breaker_triggers_after_three_non_repro_rounds() {
-        let mut log = DecisionLog::default();
-        for round in 1..=3 {
-            decision_log::append_round_entries(
-                &mut log,
-                100,
-                vec![DecisionEntry {
-                    round,
-                    finding_id: None,
-                    external_repro: None,
-                    file: "src/rewriter.rs".to_string(),
-                    summary: "edge case".to_string(),
-                    outcome: "fixed".to_string(),
-                    had_repro: false,
-                    prod_loc_added: 100 + round * 10,
-                    recorded_at: "2026-11-27T00:00:00Z".to_string(),
-                }],
-            );
-        }
-        let flagged = decision_log::check_circuit_breaker(&log);
-        assert!(flagged.iter().any(|f| f == "src/rewriter.rs"));
-    }
-
-    #[test]
-    fn test_sandbox_auto_uses_container_in_ci() {
-        assert_eq!(
-            repro::resolve_effective_sandbox(SandboxMode::Auto, true),
-            SandboxMode::Container
-        );
-        assert_eq!(
-            repro::resolve_effective_sandbox(SandboxMode::Auto, false),
-            SandboxMode::Worktree
-        );
-        assert_eq!(
-            repro::resolve_effective_sandbox(SandboxMode::Worktree, true),
-            SandboxMode::Worktree
-        );
-    }
-
-    #[test]
-    fn test_reachability_trace_policy_enforces_local_control_flow_repro() {
-        assert!(!pipeline::is_reachability_trace_allowed(
-            "local_control_flow",
-            VerifyReproMode::Auto
-        ));
-        assert!(pipeline::is_reachability_trace_allowed(
-            "cross_file_contract",
-            VerifyReproMode::Auto
-        ));
-        assert!(!pipeline::is_reachability_trace_allowed(
-            "cross_file_contract",
-            VerifyReproMode::Always
-        ));
-        assert!(pipeline::is_reachability_trace_allowed(
-            "local_control_flow",
-            VerifyReproMode::Never
-        ));
-    }
+    use crate::types::DiffMetrics;
 
     #[test]
     fn test_approach_flags_mutually_exclusive() {
@@ -737,7 +506,7 @@ mod tests {
     fn test_profile_short_and_long_flags() {
         let cli = Cli::try_parse_from(["kantei", "run", "-p", "gemini-web"]).unwrap();
         match cli.command {
-            Commands::Run(args) => assert_eq!(args.profile.as_deref(), Some("gemini-web")),
+            Commands::Run(args) => assert_eq!(args.review.profile.as_deref(), Some("gemini-web")),
             _ => panic!("expected run command"),
         }
         let doc = Cli::try_parse_from(["kantei", "doctor", "--profile", "gemini-web"]).unwrap();
@@ -773,10 +542,6 @@ mod tests {
             },
             routing: RoutingInfo::default(),
             verdict: Verdict::CircuitBreaker,
-            static_gates: StaticGateReport {
-                status: "not_configured".to_string(),
-                checks: Vec::new(),
-            },
             diff_metrics: DiffMetrics {
                 circuit_breaker_triggered: true,
                 circuit_breaker_files: vec!["src/parser.rs".to_string()],
@@ -790,8 +555,6 @@ mod tests {
             rejected_findings: Vec::new(),
             approach_findings: Vec::new(),
             approach_meta: ApproachMeta::default(),
-            ui_findings: Vec::new(),
-            ui_meta: UiMeta::default(),
             coverage: CoverageSummary::default(),
             usage: UsageSummary::default(),
         };
@@ -804,7 +567,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cli_doctor_and_skip_browser_flags() {
+    fn test_cli_doctor_and_backend_flags() {
         assert!(Cli::try_parse_from(["kantei", "doctor"]).is_ok());
         assert!(
             Cli::try_parse_from(["kantei", "doctor", "--format", "json", "--repo", "."]).is_ok()
@@ -822,7 +585,6 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["kantei", "doctor", "--backend", "openai"]).is_ok());
         assert!(Cli::try_parse_from(["kantei", "doctor", "--ui"]).is_err());
-        assert!(Cli::try_parse_from(["kantei", "run", "--skip-browser"]).is_ok());
         assert!(
             Cli::try_parse_from([
                 "kantei",
@@ -835,92 +597,12 @@ mod tests {
             .is_ok()
         );
         assert!(Cli::try_parse_from(["kantei", "run", "--kagami-bin", "/usr/bin/kagami"]).is_err());
-        assert!(Cli::try_parse_from(["kantei", "run", "--repro-timeout", "9"]).is_err());
-        let scip_cli = Cli::try_parse_from([
-            "kantei",
-            "run",
-            "--scip",
-            "a.scip",
-            "--repro-timeout",
-            "240",
-            "--scip",
-            "b.scip.json",
-        ])
-        .unwrap();
-        match scip_cli.command {
-            Commands::Run(args) => {
-                assert_eq!(args.repro_timeout, 240);
-                assert_eq!(
-                    args.scip_files,
-                    vec![PathBuf::from("a.scip"), PathBuf::from("b.scip.json")]
-                );
-            }
-            _ => panic!("expected Run command"),
-        }
-    }
-
-    #[test]
-    fn test_render_markdown_ui_section_only_when_non_empty() {
-        let mut report = ReviewReport {
-            schema_version: "0.9".to_string(),
-            target: crate::types::TargetInfo {
-                repo: ".".to_string(),
-                base_ref: "main".to_string(),
-                head_ref: "HEAD".to_string(),
-                base_sha: "1234567890".to_string(),
-                head_sha: "abcdef1234".to_string(),
-            },
-            routing: crate::types::RoutingInfo {
-                backend: "openai".to_string(),
-                critic_model: "gpt-6.1-terra".to_string(),
-                critic_effort: "xhigh".to_string(),
-                falsifier_model: "gpt-6.1-terra".to_string(),
-                falsifier_effort: "xhigh".to_string(),
-                auditor_model: "gpt-6.1-terra".to_string(),
-                auditor_effort: "low".to_string(),
-                service_tier: "fast".to_string(),
-            },
-            verdict: Verdict::Clean,
-            static_gates: crate::types::StaticGateReport {
-                status: "skipped".to_string(),
-                checks: vec![],
-            },
-            diff_metrics: DiffMetrics::default(),
-            blocking_findings: vec![],
-            doc_and_wording_findings: vec![],
-            perf_findings: vec![],
-            test_quality_findings: vec![],
-            bloat_candidates: vec![],
-            rejected_findings: vec![],
-            approach_findings: vec![],
-            approach_meta: crate::types::ApproachMeta::default(),
-            ui_findings: vec![],
-            ui_meta: crate::types::UiMeta::default(),
-            coverage: crate::types::CoverageSummary::default(),
-            usage: crate::types::UsageSummary::default(),
-        };
-        assert!(!render_markdown(&report).contains("### UI & Browser Checks"));
-        report.ui_findings.push(crate::types::UiFinding {
-            id: "UI-001".to_string(),
-            kind: "horizontal_overflow".to_string(),
-            severity: "medium".to_string(),
-            route: "/".to_string(),
-            viewport: "mobile (390x844)".to_string(),
-            summary: "Horizontal overflow detected".to_string(),
-            selector: None,
-            details: Some("scrollWidth=440px".to_string()),
-            source: Some("web/src/list.tsx:7".to_string()),
-        });
-        let md = render_markdown(&report);
-        assert!(md.contains("Source: `web/src/list.tsx:7`"));
-        assert!(md.contains("### UI & Browser Checks"));
-        assert!(md.contains("UI-001"));
     }
 
     #[test]
     fn test_render_markdown_perf_section_only_when_non_empty() {
         let mut report = ReviewReport {
-            schema_version: "0.9".to_string(),
+            schema_version: pipeline::SCHEMA_VERSION.to_string(),
             target: crate::types::TargetInfo {
                 repo: ".".to_string(),
                 base_ref: "main".to_string(),
@@ -934,15 +616,9 @@ mod tests {
                 critic_effort: "xhigh".to_string(),
                 falsifier_model: "gpt-6.1-terra".to_string(),
                 falsifier_effort: "xhigh".to_string(),
-                auditor_model: "gpt-6.1-terra".to_string(),
-                auditor_effort: "low".to_string(),
                 service_tier: "fast".to_string(),
             },
             verdict: Verdict::Clean,
-            static_gates: crate::types::StaticGateReport {
-                status: "skipped".to_string(),
-                checks: vec![],
-            },
             diff_metrics: DiffMetrics::default(),
             blocking_findings: vec![],
             doc_and_wording_findings: vec![],
@@ -952,8 +628,6 @@ mod tests {
             rejected_findings: vec![],
             approach_findings: vec![],
             approach_meta: crate::types::ApproachMeta::default(),
-            ui_findings: vec![],
-            ui_meta: crate::types::UiMeta::default(),
             coverage: crate::types::CoverageSummary::default(),
             usage: crate::types::UsageSummary::default(),
         };
@@ -982,13 +656,13 @@ mod tests {
         let cli_openai = Cli::try_parse_from(["kantei", "run"]).unwrap();
         match cli_openai.command {
             Commands::Run(args) => {
-                assert_eq!(args.backend, None);
-                let backend = args.backend.unwrap_or(Backend::Openai);
+                assert_eq!(args.review.backend, None);
+                let backend = args.review.backend.unwrap_or(Backend::Openai);
                 let (model, effort, tier) = backend::resolve_run_settings_with_default(
                     backend,
-                    args.model,
-                    args.thinking_effort,
-                    args.service_tier,
+                    args.review.model,
+                    args.review.thinking_effort,
+                    args.review.service_tier,
                     || backend.default_model().to_string(),
                 )
                 .unwrap();
@@ -999,14 +673,12 @@ mod tests {
                     backend,
                     &model,
                     args.falsifier_model.as_deref().unwrap_or(&model),
-                    args.auditor_model.as_deref().unwrap_or(&model),
                     effort.as_deref(),
                     tier,
                 );
                 assert_eq!(routing.backend, "openai");
                 assert_eq!(routing.critic_effort, "medium");
                 assert_eq!(routing.falsifier_effort, "medium");
-                assert_eq!(routing.auditor_effort, "medium");
                 assert_eq!(routing.service_tier, "fast");
             }
             _ => panic!("expected Run command"),
@@ -1015,13 +687,13 @@ mod tests {
         let cli_claude = Cli::try_parse_from(["kantei", "run", "--backend", "claude"]).unwrap();
         match cli_claude.command {
             Commands::Run(args) => {
-                assert_eq!(args.backend, Some(Backend::Claude));
-                let backend = args.backend.unwrap_or(Backend::Openai);
+                assert_eq!(args.review.backend, Some(Backend::Claude));
+                let backend = args.review.backend.unwrap_or(Backend::Openai);
                 let (model, effort, tier) = backend::resolve_run_settings_with_default(
                     backend,
-                    args.model,
-                    args.thinking_effort,
-                    args.service_tier,
+                    args.review.model,
+                    args.review.thinking_effort,
+                    args.review.service_tier,
                     || backend.default_model().to_string(),
                 )
                 .unwrap();
@@ -1032,7 +704,6 @@ mod tests {
                     backend,
                     &model,
                     args.falsifier_model.as_deref().unwrap_or(&model),
-                    args.auditor_model.as_deref().unwrap_or(&model),
                     effort.as_deref(),
                     tier,
                 );
@@ -1040,7 +711,6 @@ mod tests {
                 assert_eq!(routing.critic_model, "opus");
                 assert_eq!(routing.critic_effort, "high");
                 assert_eq!(routing.falsifier_effort, "high");
-                assert_eq!(routing.auditor_effort, "high");
                 assert_eq!(routing.service_tier, "default");
             }
             _ => panic!("expected Run command"),
@@ -1056,8 +726,6 @@ mod tests {
             "sonnet",
             "--falsifier-model",
             "opus",
-            "--auditor-model",
-            "haiku",
             "--thinking-effort",
             "max",
             "--service-tier",
@@ -1066,12 +734,12 @@ mod tests {
         .unwrap();
         match cli_claude_override.command {
             Commands::Run(args) => {
-                let backend = args.backend.unwrap_or(Backend::Openai);
+                let backend = args.review.backend.unwrap_or(Backend::Openai);
                 let (model, effort, tier) = resolve_run_settings(
                     backend,
-                    args.model,
-                    args.thinking_effort,
-                    args.service_tier,
+                    args.review.model,
+                    args.review.thinking_effort,
+                    args.review.service_tier,
                 )
                 .unwrap();
                 assert_eq!(model, "sonnet");
@@ -1081,14 +749,12 @@ mod tests {
                     backend,
                     &model,
                     args.falsifier_model.as_deref().unwrap_or(&model),
-                    args.auditor_model.as_deref().unwrap_or(&model),
                     effort.as_deref(),
                     tier,
                 );
                 assert_eq!(routing.backend, "claude");
                 assert_eq!(routing.critic_model, "sonnet");
                 assert_eq!(routing.falsifier_model, "opus");
-                assert_eq!(routing.auditor_model, "haiku");
                 assert_eq!(routing.critic_effort, "max");
                 assert_eq!(routing.service_tier, "fast");
             }
@@ -1128,18 +794,15 @@ mod tests {
             Backend::Openai,
             "gpt-6.3-astra",
             "gpt-5",
-            "gpt-6.3-astra",
             None,
             ServiceTier::Fast,
         );
         assert_eq!(r_default.critic_effort, "medium");
         assert_eq!(r_default.falsifier_effort, "medium");
-        assert_eq!(r_default.auditor_effort, "medium");
 
-        // Explicit --thinking-effort overrides Critic, Falsifier, and Auditor uniformly
+        // Explicit --thinking-effort overrides both stages.
         let r_explicit = pipeline::build_routing_info(
             Backend::Openai,
-            "gpt-5",
             "gpt-5",
             "gpt-5",
             Some("high"),
@@ -1147,11 +810,10 @@ mod tests {
         );
         assert_eq!(r_explicit.critic_effort, "high");
         assert_eq!(r_explicit.falsifier_effort, "high");
-        assert_eq!(r_explicit.auditor_effort, "high");
     }
 
     #[test]
-    fn test_review_report_v09_serialization_and_coverage_markdown() {
+    fn test_review_report_serialization_and_coverage_markdown() {
         let report = ReviewReport {
             schema_version: pipeline::SCHEMA_VERSION.to_string(),
             target: crate::types::TargetInfo {
@@ -1165,15 +827,10 @@ mod tests {
                 Backend::Claude,
                 "opus",
                 "opus",
-                "opus",
                 None,
                 ServiceTier::Default,
             ),
             verdict: Verdict::Clean,
-            static_gates: crate::types::StaticGateReport {
-                status: "skipped".to_string(),
-                checks: vec![],
-            },
             diff_metrics: DiffMetrics::default(),
             blocking_findings: vec![],
             doc_and_wording_findings: vec![],
@@ -1183,8 +840,6 @@ mod tests {
             rejected_findings: vec![],
             approach_findings: vec![],
             approach_meta: crate::types::ApproachMeta::default(),
-            ui_findings: vec![],
-            ui_meta: crate::types::UiMeta::default(),
             coverage: crate::types::CoverageSummary {
                 shards_total: 2,
                 shards_completed: 2,
@@ -1220,12 +875,11 @@ mod tests {
             },
         };
         let json: serde_json::Value = serde_json::to_value(&report).unwrap();
-        assert_eq!(json["schema_version"], "1.0");
+        assert_eq!(json["schema_version"], "2.0");
         assert_eq!(json["routing"]["backend"], "claude");
         assert_eq!(json["routing"]["critic_model"], "opus");
         assert_eq!(json["routing"]["critic_effort"], "high");
         assert_eq!(json["routing"]["falsifier_effort"], "high");
-        assert_eq!(json["routing"]["auditor_effort"], "high");
         assert_eq!(json["routing"]["service_tier"], "default");
         assert_eq!(json["coverage"]["shards_total"], 2);
         assert_eq!(json["coverage"]["shards_completed"], 2);
@@ -1266,7 +920,9 @@ mod tests {
                 .is_none()
         );
         let md = render_markdown(&report);
-        assert!(md.contains("- Routing: backend=claude, critic=opus (high), falsifier=opus (high), auditor=opus (high), tier=default"));
+        assert!(md.contains(
+            "- Routing: backend=claude, critic=opus (high), falsifier=opus (high), tier=default"
+        ));
         assert!(
             md.contains("- Coverage: 2/2 shards, 5 prod files (0 truncated, 1 generated excluded)")
         );
@@ -1282,7 +938,7 @@ mod tests {
     #[test]
     fn test_render_markdown_test_quality_section_only_when_non_empty() {
         let mut report = ReviewReport {
-            schema_version: "0.9".to_string(),
+            schema_version: pipeline::SCHEMA_VERSION.to_string(),
             target: crate::types::TargetInfo {
                 repo: ".".to_string(),
                 base_ref: "main".to_string(),
@@ -1294,15 +950,10 @@ mod tests {
                 Backend::Openai,
                 "gpt-6.1-terra",
                 "gpt-6.1-terra",
-                "gpt-6.1-terra",
                 None,
                 ServiceTier::Fast,
             ),
             verdict: Verdict::Clean,
-            static_gates: crate::types::StaticGateReport {
-                status: "skipped".to_string(),
-                checks: vec![],
-            },
             diff_metrics: DiffMetrics::default(),
             blocking_findings: vec![],
             doc_and_wording_findings: vec![],
@@ -1312,8 +963,6 @@ mod tests {
             rejected_findings: vec![],
             approach_findings: vec![],
             approach_meta: crate::types::ApproachMeta::default(),
-            ui_findings: vec![],
-            ui_meta: crate::types::UiMeta::default(),
             coverage: crate::types::CoverageSummary::default(),
             usage: crate::types::UsageSummary::default(),
         };

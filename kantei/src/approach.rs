@@ -1,27 +1,33 @@
-use crate::approach_gate::{FileGateSummary, GateEvaluation};
+use crate::approach_gate::{self, FileGateSummary, GateEvaluation};
 use crate::auth::{ResolvedAuth, ServiceTier};
 use crate::config::{
     BudgetsConfig, DEFAULT_APPROACH_STAGE_A_STEPS, DEFAULT_APPROACH_STAGE_B_STEPS,
     DEFAULT_APPROACH_STAGE_TIMEOUT_SECS, DEFAULT_APPROACH_TOTAL_TIMEOUT_SECS,
 };
 use crate::git;
-use crate::kagami::ChangedBoundarySummary;
-use crate::pipeline::extract_json_object;
+use crate::kagami::{
+    ChangedBoundarySummary, DeadFindings, FileStructure, KagamiPreflight, SimilarFindings,
+};
+use crate::pipeline::response_json;
+use crate::prompts;
 use crate::runner::{self, RepoReadContext, StageConfig, ToolProfile};
 use crate::types::{
-    ApproachCurrentCost, ApproachEstimatedReduction, ApproachFinding, ApproachMeta,
-    ApproachProposedAlternative, ApproachSteelmanDefense, DecisionEntry,
+    ApproachCurrentCost, ApproachEstimatedReduction, ApproachFinding, ApproachGateDecision,
+    ApproachMeta, ApproachMode, ApproachProposedAlternative, ApproachSteelmanDefense,
+    DecisionEntry, RoutingInfo, StageDiagnostic,
 };
 use anyhow::{Context, Result, bail};
+use kagami::model::{Confidence, SymbolKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub const MAX_CONTEXT_PACKET_BYTES: usize = 18 * 1024;
 const MAX_PR_CONTEXT_BYTES: usize = 4 * 1024;
+const MAX_APPROACH_CANDIDATES: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ApproachBudget {
@@ -100,11 +106,10 @@ fn is_false(b: &bool) -> bool {
 pub struct DeadScaffoldingItem {
     pub file: String,
     pub symbol: String,
-    pub kind: String,
+    pub kind: SymbolKind,
     pub reason: String,
     pub lines: [usize; 2],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub confidence: Option<String>,
+    pub confidence: Confidence,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -118,88 +123,26 @@ pub struct DeadScaffoldingSummary {
 }
 
 impl DeadScaffoldingSummary {
-    pub fn from_kagami_value(val: &Value) -> Option<Self> {
-        let obj = val.as_object()?;
-        let raw_syms = obj.get("symbols").and_then(Value::as_array);
-        let mut items = Vec::new();
-        if let Some(arr) = raw_syms {
-            for entry in arr {
-                let Some(e) = entry.as_object() else {
-                    continue;
-                };
-                let file = e
-                    .get("file")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let symbol = e
-                    .get("symbol")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                if file.is_empty() && symbol.is_empty() {
-                    continue;
-                }
-                let kind = e
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_string();
-                let reason = e
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unreferenced")
-                    .to_string();
-                let start = e
-                    .get("span")
-                    .and_then(|sp| sp.get("start_line"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as usize;
-                let end = e
-                    .get("span")
-                    .and_then(|sp| sp.get("end_line"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(start as u64) as usize;
-                let confidence = e
-                    .get("confidence")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                items.push(DeadScaffoldingItem {
-                    file,
-                    symbol,
-                    kind,
-                    reason,
-                    lines: [start, end],
-                    confidence,
-                });
-            }
-        }
-        let total_dead = obj
-            .get("total_dead")
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .unwrap_or(items.len());
-        let unreferenced = obj
-            .get("unreferenced")
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .unwrap_or(0);
-        let unreachable_clusters = obj
-            .get("unreachable_clusters")
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .unwrap_or(0);
-        if total_dead == 0 && items.is_empty() {
-            return None;
-        }
-        let truncated = items.len() > 15;
-        items.truncate(15);
-        Some(Self {
-            total_dead,
-            unreferenced,
-            unreachable_clusters,
-            items,
-            truncated,
+    fn from_findings(dead: &DeadFindings) -> Option<Self> {
+        let report = &dead.report;
+        (report.total_dead > 0).then(|| Self {
+            total_dead: report.total_dead,
+            unreferenced: report.unreferenced,
+            unreachable_clusters: report.unreachable_clusters,
+            items: report
+                .symbols
+                .iter()
+                .take(15)
+                .map(|s| DeadScaffoldingItem {
+                    file: s.file.clone(),
+                    symbol: s.symbol.clone(),
+                    kind: s.kind,
+                    reason: s.reason.clone(),
+                    lines: [s.span.start_line, s.span.end_line],
+                    confidence: s.confidence,
+                })
+                .collect(),
+            truncated: dead.truncated || report.symbols.len() > 15,
         })
     }
 }
@@ -224,80 +167,24 @@ pub struct SimilarImplementationsSummary {
 }
 
 impl SimilarImplementationsSummary {
-    pub fn from_kagami_value(val: &Value) -> Option<Self> {
-        let arr = val.as_array()?;
-        if arr.is_empty() {
-            return None;
-        }
-        let mut items = Vec::new();
-        for entry in arr {
-            let Some(e) = entry.as_object() else {
-                continue;
-            };
-            let file_a = e
-                .get("file_a")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let symbol_a = e
-                .get("symbol_a")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let file_b = e
-                .get("file_b")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let symbol_b = e
-                .get("symbol_b")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if file_a.is_empty() && file_b.is_empty() {
-                continue;
-            }
-            let a_start = e
-                .get("span_a")
-                .and_then(|sp| sp.get("start_line"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as usize;
-            let a_end = e
-                .get("span_a")
-                .and_then(|sp| sp.get("end_line"))
-                .and_then(Value::as_u64)
-                .unwrap_or(a_start as u64) as usize;
-            let b_start = e
-                .get("span_b")
-                .and_then(|sp| sp.get("start_line"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as usize;
-            let b_end = e
-                .get("span_b")
-                .and_then(|sp| sp.get("end_line"))
-                .and_then(Value::as_u64)
-                .unwrap_or(b_start as u64) as usize;
-            let score = e.get("score").and_then(Value::as_f64).unwrap_or(0.0);
-            items.push(SimilarImplementationItem {
-                file_a,
-                symbol_a,
-                lines_a: [a_start, a_end],
-                file_b,
-                symbol_b,
-                lines_b: [b_start, b_end],
-                score: (score * 1000.0).round() / 1000.0,
-            });
-        }
-        let total_pairs = items.len();
-        if total_pairs == 0 {
-            return None;
-        }
-        let truncated = items.len() > 10;
-        items.truncate(10);
-        Some(Self {
-            total_pairs,
-            items,
-            truncated,
+    fn from_findings(similar: &SimilarFindings) -> Option<Self> {
+        (!similar.pairs.is_empty()).then(|| Self {
+            total_pairs: similar.total_pairs,
+            items: similar
+                .pairs
+                .iter()
+                .take(10)
+                .map(|p| SimilarImplementationItem {
+                    file_a: p.file_a.clone(),
+                    symbol_a: p.symbol_a.clone(),
+                    lines_a: [p.span_a.start_line, p.span_a.end_line],
+                    file_b: p.file_b.clone(),
+                    symbol_b: p.symbol_b.clone(),
+                    lines_b: [p.span_b.start_line, p.span_b.end_line],
+                    score: (p.score * 1000.0).round() / 1000.0,
+                })
+                .collect(),
+            truncated: similar.truncated || similar.pairs.len() > 10,
         })
     }
 }
@@ -315,7 +202,9 @@ pub struct KagamiBoundaryMap {
 #[derive(Debug, Clone, Serialize)]
 pub struct ApproachContextPacket {
     pub pr_intent: ApproachPrIntent,
+    pub changed_files_total: usize,
     pub file_concentration: Vec<FileGateSummary>,
+    pub other_changes: Vec<git::ChangedFile>,
     pub kagami_boundary_map: KagamiBoundaryMap,
     pub new_surface_inventory: NewSurfaceInventory,
     pub repo_primitives: RepoPrimitives,
@@ -336,6 +225,23 @@ struct StageAResponse {
     candidates: Vec<ApproachCandidate>,
 }
 
+impl StageAResponse {
+    fn parse(text: &str) -> Result<Self> {
+        let response: Self = serde_json::from_str(response_json(text))?;
+        let count = response.candidates.len();
+        if count > MAX_APPROACH_CANDIDATES {
+            bail!("received {count} proposals, expected at most {MAX_APPROACH_CANDIDATES}");
+        }
+        for (idx, candidate) in response.candidates.iter().enumerate() {
+            let primitives = &candidate.proposed_alternative.grounded_primitives;
+            if primitives.is_empty() || primitives.iter().any(|item| item.trim().is_empty()) {
+                bail!("candidate #{idx} must name concrete grounded_primitives");
+            }
+        }
+        Ok(response)
+    }
+}
+
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 enum StageBDecision {
     #[serde(rename = "UPHOLD")]
@@ -347,18 +253,26 @@ enum StageBDecision {
 #[derive(Debug, Deserialize)]
 struct StageBResponse {
     decision: StageBDecision,
-    #[serde(default)]
     drop_reason: String,
     steelman_defense_considered: ApproachSteelmanDefense,
-    #[serde(default)]
-    refined_reduction: Option<ApproachEstimatedReduction>,
+    refined_reduction: ApproachEstimatedReduction,
 }
 
+#[derive(Default)]
 pub struct ApproachOutcome {
     pub findings: Vec<ApproachFinding>,
     pub meta: ApproachMeta,
     pub dropped_log_entries: Vec<DecisionEntry>,
-    pub had_error: bool,
+    pub stage_a_rate_limited: bool,
+}
+
+impl ApproachOutcome {
+    pub fn diagnostic(&self) -> Option<StageDiagnostic> {
+        self.meta.gate.triggered.then(|| match &self.meta.error {
+            Some(error) => StageDiagnostic::new("approach", "error", error),
+            None => StageDiagnostic::new("approach", "ok", ""),
+        })
+    }
 }
 
 /// Rust-core invariant from SPEC-0002 Section 5:
@@ -367,55 +281,36 @@ pub fn satisfies_reduction_invariant(est: &ApproachEstimatedReduction) -> bool {
     est.loc_reduction_pct >= 50 || est.state_reduction_pct >= 50 || est.eliminates_failure_class
 }
 
-fn promote_stage_b_candidate(
-    id: String,
-    cand: ApproachCandidate,
-    stage_b: StageBResponse,
-) -> Result<ApproachFinding, String> {
-    if stage_b.decision != StageBDecision::Uphold {
-        let reason = if stage_b.drop_reason.trim().is_empty() {
-            "stage B decision=DROP".to_string()
-        } else {
-            stage_b.drop_reason
-        };
-        return Err(reason);
+impl StageBResponse {
+    fn parse(text: &str) -> Result<Self> {
+        let response: Self = serde_json::from_str(response_json(text))?;
+        let defense = &response.steelman_defense_considered;
+        if response.decision == StageBDecision::Uphold
+            && (defense.strongest_defense.trim().is_empty()
+                || defense.why_alternative_still_wins.trim().is_empty())
+        {
+            bail!("UPHOLD requires a defense and why the alternative still wins");
+        }
+        Ok(response)
     }
-    let est = stage_b
-        .refined_reduction
-        .unwrap_or(cand.estimated_reduction);
-    if !satisfies_reduction_invariant(&est) {
-        return Err(format!(
-            "failed reduction invariant (loc={}%, state={}%, eliminates_failure_class={})",
-            est.loc_reduction_pct, est.state_reduction_pct, est.eliminates_failure_class
-        ));
+
+    // Only a valid decision can become an approach_dropped log entry.
+    fn rejection(&self) -> Option<String> {
+        if self.decision == StageBDecision::Drop {
+            return Some(if self.drop_reason.trim().is_empty() {
+                "stage B decision=DROP".to_string()
+            } else {
+                self.drop_reason.clone()
+            });
+        }
+        let est = &self.refined_reduction;
+        (!satisfies_reduction_invariant(est)).then(|| {
+            format!(
+                "failed reduction invariant (loc={}%, state={}%, eliminates_failure_class={})",
+                est.loc_reduction_pct, est.state_reduction_pct, est.eliminates_failure_class
+            )
+        })
     }
-    if stage_b
-        .steelman_defense_considered
-        .strongest_defense
-        .trim()
-        .is_empty()
-        || stage_b
-            .steelman_defense_considered
-            .why_alternative_still_wins
-            .trim()
-            .is_empty()
-    {
-        return Err("missing steelman_defense_considered".to_string());
-    }
-    if cand.proposed_alternative.grounded_primitives.is_empty() {
-        return Err("missing grounded_primitives in proposed_alternative".to_string());
-    }
-    Ok(ApproachFinding {
-        id,
-        blocking: false,
-        problem_statement: cand.problem_statement,
-        current_approach_cost: cand.current_approach_cost,
-        failure_class_risk: cand.failure_class_risk,
-        proposed_alternative: cand.proposed_alternative,
-        tradeoffs: cand.tradeoffs,
-        estimated_reduction: est,
-        steelman_defense_considered: stage_b.steelman_defense_considered,
-    })
 }
 
 pub(crate) fn bounded_pr_context(text: &str) -> String {
@@ -436,6 +331,7 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
 fn build_new_surface_inventory<'a>(
     paths: impl Iterator<Item = &'a str>,
     diffs: &git::PinnedDiff,
+    structure: &HashMap<String, FileStructure>,
 ) -> NewSurfaceInventory {
     let mut public_types = Vec::new();
     let mut unsafe_and_syscalls = Vec::new();
@@ -446,54 +342,32 @@ fn build_new_surface_inventory<'a>(
     files.sort();
 
     for path in files {
-        let is_manifest = path.ends_with("Cargo.toml")
-            || path.ends_with("package.json")
-            || path.ends_with("go.mod");
-        for raw in diffs.added_lines(path) {
-            let t = raw.trim();
-            if t.is_empty() || t.starts_with("//") || (t.starts_with('#') && !t.starts_with("#[")) {
-                continue;
+        let lines = diffs.added_lines(path).map(str::trim);
+        if approach_gate::is_manifest(path) {
+            let remaining = 30 - manifest_deltas.len();
+            manifest_deltas.extend(
+                lines
+                    .filter(|s| !s.is_empty() && !s.starts_with('#') && !s.starts_with("//"))
+                    .take(remaining)
+                    .map(|s| format!("{path}: {}", truncate_utf8(s, 120))),
+            );
+            continue;
+        }
+        let Some(facts) = structure.get(path) else {
+            continue;
+        };
+        for (i, line) in lines.enumerate() {
+            let excerpt = || format!("{path}: {}", truncate_utf8(line, 120));
+            if public_types.len() < FileStructure::MAX_PUBLIC && facts.public_types.contains(&i) {
+                public_types.push(excerpt());
             }
-            if is_manifest {
-                if manifest_deltas.len() < 30 {
-                    manifest_deltas.push(format!("{path}: {}", truncate_utf8(t, 120)));
-                }
-                continue;
-            }
-            if public_types.len() < 40
-                && (t.starts_with("pub struct ")
-                    || t.starts_with("pub enum ")
-                    || t.starts_with("pub trait ")
-                    || t.starts_with("pub(crate) struct ")
-                    || t.starts_with("pub(crate) enum ")
-                    || t.starts_with("export interface ")
-                    || t.starts_with("export class "))
+            if unsafe_and_syscalls.len() < FileStructure::MAX_LOW_LEVEL
+                && facts.low_level.contains(&i)
             {
-                public_types.push(format!("{path}: {}", truncate_utf8(t, 120)));
+                unsafe_and_syscalls.push(excerpt());
             }
-            if unsafe_and_syscalls.len() < 30
-                && (t.contains("unsafe ")
-                    || t.contains("unsafe{")
-                    || t.contains("libc::")
-                    || t.contains("openat")
-                    || t.contains("O_PATH")
-                    || t.contains("O_SEARCH")
-                    || t.contains("O_NOFOLLOW")
-                    || t.contains("seccomp")
-                    || t.contains("ioctl"))
-            {
-                unsafe_and_syscalls.push(format!("{path}: {}", truncate_utf8(t, 120)));
-            }
-            if routes.len() < 25
-                && (t.contains(".route(")
-                    || t.contains("#[get(")
-                    || t.contains("#[post(")
-                    || t.contains("#[put(")
-                    || t.contains("#[delete(")
-                    || t.contains("/api/")
-                    || t.contains("Router::new"))
-            {
-                routes.push(format!("{path}: {}", truncate_utf8(t, 120)));
+            if routes.len() < FileStructure::MAX_ROUTES && facts.routes.contains(&i) {
+                routes.push(excerpt());
             }
         }
     }
@@ -506,40 +380,100 @@ fn build_new_surface_inventory<'a>(
     }
 }
 
-fn collect_repo_primitives(repo: &Path, head_sha: &str) -> RepoPrimitives {
-    let candidates = [
-        "Cargo.toml",
-        "codex-rs/Cargo.toml",
-        "package.json",
-        "go.mod",
-    ];
-    let mut manifests = Vec::new();
-    for path in candidates {
-        if let Ok(content) =
-            git::git_stdout(repo, &["cat-file", "blob", &format!("{head_sha}:{path}")])
-        {
-            let compact = truncate_utf8(&git::numbered_lines(&content, 1, 140), 1600);
-            manifests.push(format!("=== {path} ===\n{compact}"));
+fn collect_repo_primitives(
+    ctx: &RepoReadContext,
+    gate: &GateEvaluation,
+    exclude_globs: &[String],
+) -> RepoPrimitives {
+    // Reuse the pinned tree listing, even for manifests Kagami doesn't
+    // parse. A failed graph must not make us read the working directory.
+    let fallback;
+    let paths = match ctx.kagami.head_paths() {
+        Some(paths) => paths,
+        None => {
+            let raw = git::git_bytes(
+                &ctx.repo,
+                &[
+                    "ls-tree",
+                    "-rz",
+                    "--full-tree",
+                    "--name-only",
+                    &ctx.head_sha,
+                ],
+            )
+            .unwrap_or_default();
+            fallback = raw
+                .split(|&b| b == 0)
+                .filter_map(|p| std::str::from_utf8(p).ok())
+                .filter(|path| approach_gate::is_manifest(path))
+                .map(str::to_owned)
+                .collect();
+            &fallback
         }
-    }
+    };
+    let touched_dirs: HashSet<_> = gate
+        .file_summaries
+        .iter()
+        .map(|f| &f.path)
+        .chain(&gate.manifest_changes)
+        .flat_map(|path| path.match_indices('/').map(move |(i, _)| &path[..i]))
+        .collect();
+    let mut candidates: Vec<_> = paths
+        .iter()
+        .filter(|p| {
+            approach_gate::is_manifest(p)
+                && !approach_gate::is_vendored(p)
+                && !kagami::lang::is_test_path(p)
+                && !git::is_generated_or_artifact(p, exclude_globs)
+        })
+        .collect();
+    // Prefer the workspace and members that own the changed files over
+    // unrelated packages. Limit both Git probes and bytes per manifest.
+    candidates.sort_unstable_by_key(|path| {
+        let (priority, depth) = match path.rsplit_once('/') {
+            None => (0, 0),
+            Some((dir, _)) if touched_dirs.contains(dir) => {
+                (1, usize::MAX - dir.matches('/').count())
+            }
+            Some((dir, _)) => (2, dir.matches('/').count()),
+        };
+        (priority, depth, *path)
+    });
+    let manifests = candidates
+        .into_iter()
+        .take(8)
+        .filter_map(|path| {
+            let (_, content) = git::read_blob_prefix(&ctx.repo, &ctx.head_sha, path, 1600)?;
+            let compact = truncate_utf8(&git::numbered_lines(&content, 1, 140), 1600);
+            Some(format!("=== {path} ===\n{compact}"))
+        })
+        .collect();
     RepoPrimitives { manifests }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_context_packet(
     ctx: &RepoReadContext,
     pr_context_text: &str,
     gate_eval: &GateEvaluation,
-    kagami_boundaries: Option<&ChangedBoundarySummary>,
-    kagami_dead: Option<&Value>,
-    kagami_similar: Option<&Value>,
+    files: &[git::ChangedFile],
+    evidence: &KagamiPreflight,
+    exclude_globs: &[String],
 ) -> ApproachContextPacket {
     let pr_intent = ApproachPrIntent {
         pr_context: bounded_pr_context(pr_context_text),
         commit_subjects: git::commit_subjects(&ctx.repo, &ctx.base_sha, &ctx.head_sha, 30),
     };
-    let file_concentration = gate_eval.file_summaries.iter().take(25).cloned().collect();
-    let changed_symbol_boundaries = kagami_boundaries.cloned().map(|mut b| {
+    let file_concentration: Vec<_> = gate_eval.file_summaries.iter().take(25).cloned().collect();
+    // The gate measures production growth. It is not the change manifest:
+    // a forced review might contain only tests, config, or a pure rename.
+    let ranked: HashSet<_> = file_concentration.iter().map(|f| &f.path).collect();
+    let other_changes = files
+        .iter()
+        .filter(|f| !ranked.contains(&f.path))
+        .take(25)
+        .cloned()
+        .collect();
+    let changed_symbol_boundaries = evidence.boundaries.clone().map(|mut b| {
         if b.symbols.len() > 20 {
             b.symbols.truncate(20);
             b.truncated = true;
@@ -548,9 +482,14 @@ fn build_context_packet(
     });
     let kagami_boundary_map = KagamiBoundaryMap {
         changed_symbol_boundaries,
-        dead_scaffolding: kagami_dead.and_then(DeadScaffoldingSummary::from_kagami_value),
-        similar_implementations: kagami_similar
-            .and_then(SimilarImplementationsSummary::from_kagami_value),
+        dead_scaffolding: evidence
+            .dead
+            .as_ref()
+            .and_then(DeadScaffoldingSummary::from_findings),
+        similar_implementations: evidence
+            .similar
+            .as_ref()
+            .and_then(SimilarImplementationsSummary::from_findings),
     };
     // Only a triggered stage needs this inventory. Reuse the eligible paths
     // from the gate rather than carrying a second copy of every addition.
@@ -558,14 +497,18 @@ fn build_context_packet(
         gate_eval
             .file_summaries
             .iter()
-            .map(|file| file.path.as_str()),
+            .map(|file| file.path.as_str())
+            .chain(gate_eval.manifest_changes.iter().map(String::as_str)),
         &ctx.diffs,
+        &evidence.structure,
     );
-    let repo_primitives = collect_repo_primitives(&ctx.repo, &ctx.head_sha);
+    let repo_primitives = collect_repo_primitives(ctx, gate_eval, exclude_globs);
 
     ApproachContextPacket {
         pr_intent,
+        changed_files_total: files.len(),
         file_concentration,
+        other_changes,
         kagami_boundary_map,
         new_surface_inventory,
         repo_primitives,
@@ -651,6 +594,7 @@ pub fn serialize_bounded_packet(
     packet.pr_intent.pr_context = truncate_utf8(&packet.pr_intent.pr_context, 1500);
     packet.pr_intent.commit_subjects.truncate(15);
     packet.file_concentration.truncate(15);
+    packet.other_changes.truncate(15);
     packet.new_surface_inventory.public_types.truncate(12);
     packet
         .new_surface_inventory
@@ -672,6 +616,7 @@ pub fn serialize_bounded_packet(
     packet.pr_intent.pr_context = truncate_utf8(&packet.pr_intent.pr_context, 800);
     packet.pr_intent.commit_subjects.truncate(8);
     packet.file_concentration.truncate(10);
+    packet.other_changes.truncate(10);
     packet.new_surface_inventory.public_types.truncate(6);
     packet.new_surface_inventory.unsafe_and_syscalls.truncate(6);
     packet.new_surface_inventory.routes.truncate(4);
@@ -708,6 +653,10 @@ pub fn serialize_bounded_packet(
         }
         if !packet.new_surface_inventory.public_types.is_empty() {
             packet.new_surface_inventory.public_types.pop();
+            shrunk = true;
+        }
+        if packet.other_changes.len() > 1 {
+            packet.other_changes.pop();
             shrunk = true;
         }
         if packet.file_concentration.len() > 1 {
@@ -754,8 +703,8 @@ pub fn serialize_bounded_packet(
             {
                 b.symbols.clear();
                 b.truncated = true;
-            } else if !packet.file_concentration.is_empty() {
-                packet.file_concentration.clear();
+            } else if !packet.file_concentration.is_empty() && !packet.other_changes.is_empty() {
+                packet.other_changes.clear();
             } else if packet.kagami_boundary_map.similar_implementations.is_some() {
                 packet.kagami_boundary_map.similar_implementations = None;
             } else if packet.kagami_boundary_map.dead_scaffolding.is_some() {
@@ -779,50 +728,6 @@ pub fn serialize_bounded_packet(
     Ok(encoded)
 }
 
-const STAGE_A_SYSTEM_INSTRUCTIONS: &str = r#"You are Stage A (Approach Challenger) of kantei.
-Your role is a principal architect zooming out to evaluate problem/solution proportionality and abstraction boundaries.
-
-Code Mode (`exec` or `mcp__kantei__exec`) runs raw JavaScript in a fresh QuickJS async sandbox (no Node, filesystem, network, imports, subprocesses, or `console`; unawaited promises are discarded).
-Available API: `tools.read_file({ path, start_line?, end_line?, ref? })` (default 120-line window), `tools.rg({ pattern, path_glob?, ref?, max_matches? })`, `tools.list_files({ prefix?, limit? })`, `tools.kagami_blast_radius({ file, symbol?, depth?, direction?, include_env?, no_tests?, no_docs?, no_cross_lang?, ref? })` (`symbol` optional for `.md`/`.markdown`, defaults to `<doc>`), and `text(value)`.
-`tools.git_diff` is intentionally withheld in Stage A so you evaluate the architectural boundary rather than line-level hunks.
-
-Code Mode discipline: locate symbols before reading bodies, read only needed line ranges, batch independent calls with `await Promise.all(...)` or `await Promise.allSettled(...)`, and filter/slice/select fields in JS before calling `text(...)` to stay within the 20 KiB per-turn output budget.
-
-A separate downstream Stage B Steelman / Falsifier will rigorously defend the PR author's design and drop any naive or overreaching alternative. Do NOT stay timidly silent when a genuine architectural disproportion exists—use Code Mode on turn 1 to inspect the top triggered files and callers, then challenge the design if it fits an architectural anti-pattern below.
-
-HIGH-SIGNAL ARCHITECTURAL ANTI-PATTERNS TO CHALLENGE:
-- Disproportionate hand-rolled parsers/lexers/scanners (e.g., custom multi-language streaming lexers built for best-effort/provisional previews, or bespoke Bash/heredoc parsers where an existing parser crate like tree-sitter or a simpler structured/post-completion boundary suffices).
-- Wrong abstraction boundary (e.g., fragile text/AST heuristics where an OS/kernel observer or structured tool boundary already exists in the repo; or hand-rolled low-level openat/O_PATH/symlink traversal syscalls instead of capability/root-confined primitives).
-- Heavy bespoke engine behind a narrow or best-effort surface (thousands of lines of complex state machinery whose benefit is marginal relative to its maintenance and edge-case spiral risk).
-
-HARD RULES:
-1. Propose at most 2 candidates. Return an empty candidates list ([]) when the PR's scale is genuinely justified at the right abstraction boundary (e.g., an OS/kernel write-observer backend, a full UI/transport migration, or multi-crate isolation plumbing).
-2. NEVER emit vague refactoring advice ("split this file", "this PR is large", "use a cleaner abstraction").
-3. NEVER report line-level bugs, edge cases, lints, or local helper extractions.
-4. Every candidate MUST name a concrete, grounded alternative (existing repo primitive/crate, OS boundary, or simpler architectural boundary) that reduces production LoC or state by >= 50% OR eliminates an entire structural failure class.
-
-Emit ONLY a raw JSON object matching the requested schema."#;
-
-const STAGE_B_SYSTEM_INSTRUCTIONS: &str = r#"You are Stage B (Approach Steelman / Falsifier) of kantei.
-Your role is an adversarial defender of the PR author's design.
-
-Code Mode (`exec` or `mcp__kantei__exec`) runs raw JavaScript in a fresh QuickJS async sandbox (no Node, filesystem, network, imports, subprocesses, or `console`; unawaited promises are discarded).
-Available API: `tools.read_file({ path, start_line?, end_line?, ref? })` (default 120-line window), `tools.rg({ pattern, path_glob?, ref?, max_matches? })`, `tools.list_files({ prefix?, limit? })`, `tools.kagami_blast_radius({ file, symbol?, depth?, direction?, include_env?, no_tests?, no_docs?, no_cross_lang?, ref? })` (`symbol` optional for `.md`/`.markdown`, defaults to `<doc>`), `tools.git_diff({ path?, offset_bytes? })`, and `text(value)`.
-Code Mode discipline: locate symbols before reading bodies, read only needed line ranges, batch independent calls with `await Promise.all(...)` or `await Promise.allSettled(...)`, and filter/slice/select fields in JS before calling `text(...)` to stay within the 20 KiB per-turn output budget.
-
-Actively hunt for hidden constraints, tests, platform gates, or caller requirements that make the Stage A Challenger's alternative naive, broken, or merely complexity-displacing.
-
-MANDATORY DROP CONDITIONS (return decision = "DROP" if ANY hold):
-1. The alternative breaks a hard system, correctness, security, or external caller contract evidenced in tests or callers (do NOT drop merely because the alternative replaces the PR author's chosen mechanism or trades away a best-effort/optional UX nice-to-have when that trade-off is honestly stated and the current mechanism is disproportionate).
-2. The alternative yields < 50% LoC and < 50% state reduction without eliminating a structural failure class.
-3. The alternative merely moves equivalent complexity to another layer.
-4. The candidate attacks justified scale at the right abstraction boundary (e.g. kernel/OS observers, full UI cutover, multi-crate isolation).
-5. The candidate leaks into line-level bug, edge-case, or lint feedback.
-
-Return decision = "UPHOLD" ONLY if the architectural critique survives your strongest steelman defense of the PR author's design, and populate steelman_defense_considered honestly.
-
-Emit ONLY a raw JSON object matching the requested schema."#;
-
 fn stage_a_schema() -> Value {
     json!({
         "type": "object", "additionalProperties": false,
@@ -830,7 +735,7 @@ fn stage_a_schema() -> Value {
         "properties": {
             "candidates": {
                 "type": "array",
-                "maxItems": 2,
+                "maxItems": MAX_APPROACH_CANDIDATES,
                 "items": {
                     "type": "object", "additionalProperties": false,
                     "required": ["problem_statement", "current_approach_cost", "failure_class_risk", "proposed_alternative", "tradeoffs", "estimated_reduction"],
@@ -852,7 +757,7 @@ fn stage_a_schema() -> Value {
                             "properties": {
                                 "summary": { "type": "string" },
                                 "abstraction_boundary": { "type": "string" },
-                                "grounded_primitives": { "type": "array", "items": { "type": "string" } },
+                                "grounded_primitives": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
                                 "implementation_sketch": { "type": "string" }
                             }
                         },
@@ -903,332 +808,292 @@ fn stage_b_schema() -> Value {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn run_approach_pipeline(
-    auth: &ResolvedAuth,
-    model: &str,
-    service_tier: ServiceTier,
-    thinking_effort: &str,
-    read_ctx: Arc<RepoReadContext>,
-    pr_context_text: &str,
-    gate_eval: &GateEvaluation,
-    kagami_boundaries: Option<&ChangedBoundarySummary>,
-    kagami_dead: Option<&Value>,
-    kagami_similar: Option<&Value>,
-    round_number: usize,
-    prod_lines_added: usize,
-    overall_deadline: Instant,
+pub struct ApproachPlan {
+    pub gate: ApproachGateDecision,
+    pub growth_focus: Option<String>,
+    packet: Result<String>,
     budget: ApproachBudget,
-    llm_sem: Arc<tokio::sync::Semaphore>,
-) -> ApproachOutcome {
-    let approach_deadline =
-        overall_deadline.min(Instant::now() + Duration::from_secs(budget.total_cap_secs));
-
-    let run_res = run_approach_inner(
-        auth,
-        model,
-        service_tier,
-        thinking_effort,
-        read_ctx,
-        pr_context_text,
-        gate_eval,
-        kagami_boundaries,
-        kagami_dead,
-        kagami_similar,
-        round_number,
-        prod_lines_added,
-        approach_deadline,
-        budget,
-        llm_sem,
-    )
-    .await;
-
-    match run_res {
-        Ok((findings, candidates_proposed, candidates_dropped, dropped_log_entries, errors)) => {
-            let candidates_upheld = findings.len();
-            let had_err = !errors.is_empty();
-            ApproachOutcome {
-                findings,
-                meta: ApproachMeta {
-                    status: if had_err {
-                        "skipped_error".to_string()
-                    } else {
-                        "ran".to_string()
-                    },
-                    gate: gate_eval.decision.clone(),
-                    candidates_proposed,
-                    candidates_upheld,
-                    candidates_dropped,
-                    error: if had_err {
-                        Some(errors.join("; "))
-                    } else {
-                        None
-                    },
-                },
-                dropped_log_entries,
-                had_error: had_err,
-            }
-        }
-        Err(err) => ApproachOutcome {
-            findings: Vec::new(),
-            meta: ApproachMeta {
-                status: "skipped_error".to_string(),
-                gate: gate_eval.decision.clone(),
-                candidates_proposed: 0,
-                candidates_upheld: 0,
-                candidates_dropped: 0,
-                error: Some(format!("{err:#}")),
-            },
-            dropped_log_entries: Vec::new(),
-            had_error: true,
-        },
-    }
+    pub read_ctx: Arc<RepoReadContext>,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_approach_inner(
-    auth: &ResolvedAuth,
-    model: &str,
-    service_tier: ServiceTier,
-    thinking_effort: &str,
-    read_ctx: Arc<RepoReadContext>,
-    pr_context_text: &str,
-    gate_eval: &GateEvaluation,
-    kagami_boundaries: Option<&ChangedBoundarySummary>,
-    kagami_dead: Option<&Value>,
-    kagami_similar: Option<&Value>,
-    round_number: usize,
-    prod_lines_added: usize,
-    approach_deadline: Instant,
-    budget: ApproachBudget,
-    llm_sem: Arc<tokio::sync::Semaphore>,
-) -> Result<(
-    Vec<ApproachFinding>,
-    usize,
-    usize,
-    Vec<DecisionEntry>,
-    Vec<String>,
-)> {
-    let mut packet = build_context_packet(
-        &read_ctx,
-        pr_context_text,
-        gate_eval,
-        kagami_boundaries,
-        kagami_dead,
-        kagami_similar,
-    );
-    let packet_json = serialize_bounded_packet(&mut packet, MAX_CONTEXT_PACKET_BYTES)?;
-    let stage_timeout_ms = budget.stage_timeout_secs.saturating_mul(1_000);
-    let minimum = Duration::from_secs(5);
-    let schema_a_str = serde_json::to_string(&stage_a_schema())?;
-    let focus = gate_eval.growth_focus.as_deref().unwrap_or_default();
-    let stage_a_input = format!(
-        "Gate Reasons: {:?}{focus}\n\nZoom-Out Context Packet (JSON, raw unified diffs intentionally omitted):\n{packet_json}\n\nReturn ONLY a raw JSON object matching this schema:\n{schema_a_str}",
-        gate_eval.decision.reasons
-    );
-    let stage_a_out = {
-        let (_permit, remaining) = runner::acquire_stage_slot(&llm_sem, approach_deadline, minimum)
-            .await?
-            .context("Approach Stage A skipped: insufficient time remaining")?;
-        let stage_a_cfg = StageConfig {
+impl ApproachPlan {
+    // Build the packet once on the preflight worker, not on the executor
+    // or for changes that won't use inference.
+    pub fn prepare(
+        read_ctx: Arc<RepoReadContext>,
+        pr_context: &str,
+        gate: GateEvaluation,
+        files: &[git::ChangedFile],
+        evidence: &KagamiPreflight,
+        exclude_globs: &[String],
+        budget: ApproachBudget,
+    ) -> Self {
+        let packet = if gate.decision.triggered {
+            let mut packet =
+                build_context_packet(&read_ctx, pr_context, &gate, files, evidence, exclude_globs);
+            serialize_bounded_packet(&mut packet, MAX_CONTEXT_PACKET_BYTES)
+        } else {
+            Ok(String::new())
+        };
+        Self {
+            gate: gate.decision,
+            growth_focus: gate.growth_focus,
+            packet,
+            budget,
+            read_ctx,
+        }
+    }
+
+    pub fn failed(&self, error: String) -> ApproachOutcome {
+        ApproachOutcome {
+            meta: ApproachMeta {
+                status: "skipped_error".into(),
+                error: Some(error),
+                gate: self.gate.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// The total cap already includes the review timeout. Charge all
+    /// provider attempts to the same clock, starting after preflight.
+    pub fn deadline(&self, start: Instant) -> Instant {
+        start + Duration::from_secs(self.budget.total_cap_secs)
+    }
+
+    pub async fn run(
+        self: Arc<Self>,
+        auth: ResolvedAuth,
+        routing: RoutingInfo,
+        service_tier: ServiceTier,
+        approach_deadline: Instant,
+        llm_sem: Arc<tokio::sync::Semaphore>,
+        log_round: Option<(usize, usize)>,
+    ) -> Result<ApproachOutcome> {
+        if !self.gate.triggered {
+            return Ok(ApproachOutcome {
+                meta: ApproachMeta {
+                    status: if self.gate.override_mode == ApproachMode::Off {
+                        "disabled"
+                    } else {
+                        "gated_out"
+                    }
+                    .into(),
+                    gate: self.gate.clone(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+        let packet_json = self
+            .packet
+            .as_ref()
+            .map_err(|err| anyhow::anyhow!("{err:#}"))?;
+        let budget = self.budget;
+        let read_ctx = &self.read_ctx;
+        let stage_timeout_ms = budget.stage_timeout_secs.saturating_mul(1_000);
+        let stage_config = |max_steps, remaining: u64| StageConfig {
             stage: "approach".into(),
             auth: auth.clone(),
-            model: model.to_string(),
+            model: routing.critic_model.clone(),
             service_tier,
-            thinking_effort: thinking_effort.to_string(),
-            max_steps: budget.stage_a_max_steps,
+            thinking_effort: routing.critic_effort.clone(),
+            max_steps,
             timeout_ms: remaining.min(stage_timeout_ms),
             prefix_ready: None,
             initial_turn_state: None,
         };
-        runner::run_stage(
-            &stage_a_cfg,
-            Arc::clone(&read_ctx),
-            STAGE_A_SYSTEM_INSTRUCTIONS.to_string(),
-            stage_a_input,
-            true,
-            ToolProfile::ApproachStageA,
-            format!("kantei-approach-a-{}", read_ctx.head_sha),
-        )
-        .await
-        .context("Approach Challenger Stage A failed")?
-    };
-    let mut errors: Vec<String> = Vec::new();
-    if stage_a_out.budget_exhausted {
-        errors.push(format!(
-            "Stage A exhausted step budget ({} steps)",
-            budget.stage_a_max_steps
-        ));
-    }
-
-    let mut stage_a_parsed: StageAResponse =
-        serde_json::from_str(extract_json_object(&stage_a_out.text))
-            .with_context(|| format!("parse Approach Stage A JSON: {}", stage_a_out.text))?;
-    stage_a_parsed.candidates.truncate(2);
-    let candidates_proposed = stage_a_parsed.candidates.len();
-    if candidates_proposed == 0 {
-        return Ok((Vec::new(), 0, 0, Vec::new(), errors));
-    }
-
-    // Stage B: Parallel per-candidate Steelman / Falsifier with FULL read-only Code Mode (including git_diff)
-    let schema_b_str = serde_json::to_string(&stage_b_schema())?;
-    let mut handles = tokio::task::JoinSet::new();
-    for (idx, cand) in stage_a_parsed.candidates.into_iter().enumerate() {
-        let Some((permit, remaining)) =
-            runner::acquire_stage_slot(&llm_sem, approach_deadline, minimum).await?
-        else {
-            errors.push(format!(
-                "Stage B candidate #{idx} skipped: insufficient time remaining"
-            ));
-            break;
-        };
-        let cfg_b = StageConfig {
-            stage: "approach".into(),
-            auth: auth.clone(),
-            model: model.to_string(),
-            service_tier,
-            thinking_effort: thinking_effort.to_string(),
-            max_steps: budget.stage_b_max_steps,
-            timeout_ms: remaining.min(stage_timeout_ms),
-            prefix_ready: None,
-            initial_turn_state: None,
-        };
-        let rctx = Arc::clone(&read_ctx);
-        let pjson = packet_json.clone();
-        let sb_schema = schema_b_str.clone();
-        let cand_json = serde_json::to_string_pretty(&cand)?;
-        let head_sha = read_ctx.head_sha.clone();
-        handles.spawn(async move {
-            let _permit = permit;
-            let input_b = format!(
-                "Zoom-Out Context Packet:\n{pjson}\n\nStage A Candidate #{idx} to Steelman / Falsify:\n{cand_json}\n\nInspect the actual diff (tools.git_diff), callers, and tests to defend the PR author's design. Return ONLY a raw JSON object matching this schema:\n{sb_schema}"
-            );
-            let out = runner::run_stage(
-                &cfg_b,
-                rctx,
-                STAGE_B_SYSTEM_INSTRUCTIONS.to_string(),
-                input_b,
-                true,
-                ToolProfile::FullReadOnly,
-                format!("kantei-approach-b-{head_sha}-{idx}"),
+        let minimum = Duration::from_secs(5);
+        let schema_a_str = serde_json::to_string(&stage_a_schema())?;
+        let focus = self.growth_focus.as_deref().unwrap_or_default();
+        let stage_a_input = format!(
+            "Gate Reasons: {:?}{focus}\n\nZoom-Out Context Packet (JSON, raw unified diffs intentionally omitted):\n{packet_json}\n\nSchema:\n{schema_a_str}",
+            self.gate.reasons
+        );
+        let stage_a_out = {
+            let (_permit, remaining) =
+                runner::acquire_stage_slot(&llm_sem, approach_deadline, minimum)
+                    .await?
+                    .context("Approach Stage A skipped: insufficient time remaining")?;
+            let stage_a_cfg = stage_config(budget.stage_a_max_steps, remaining);
+            match runner::run_stage(
+                &stage_a_cfg,
+                Arc::clone(read_ctx),
+                format!(
+                    "{}\n{}",
+                    prompts::SHARED_SYSTEM_INSTRUCTIONS,
+                    prompts::APPROACH_CHALLENGER
+                ),
+                stage_a_input,
+                stage_a_schema(),
+                ToolProfile::ApproachStageA,
+                format!("kantei-approach-a-{}", read_ctx.head_sha),
             )
-            .await;
-            (idx, cand, out)
-        });
-    }
-
-    let mut findings = Vec::new();
-    let mut dropped_log_entries = Vec::new();
-    let mut candidates_dropped = 0;
-    let now_rfc3339 = OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .unwrap_or_default();
-
-    // Dropping the group on deadline also cancels its outstanding sidecars.
-    let mut results = Vec::new();
-    while let Some(result) = handles.join_next().await {
-        match result {
-            Ok(triple) => results.push(triple),
-            Err(e) => {
-                errors.push(format!("Stage B task panicked/cancelled: {e}"));
-                candidates_dropped += 1;
-            }
-        }
-    }
-    results.sort_by_key(|(idx, _, _)| *idx);
-    for (idx, cand, res) in results {
-        let out = match res {
-            Ok(o) => o,
-            Err(e) => {
-                errors.push(format!("Stage B candidate #{idx} failed: {e:#}"));
-                candidates_dropped += 1;
-                continue;
+            .await
+            {
+                Ok(output) => output,
+                Err(err) => {
+                    return Ok(ApproachOutcome {
+                        stage_a_rate_limited: crate::pipeline::is_rate_limit_error(&format!(
+                            "{err:#}"
+                        )),
+                        ..self.failed(format!("Approach Challenger Stage A failed: {err:#}"))
+                    });
+                }
             }
         };
-        if out.budget_exhausted {
+        let mut errors: Vec<String> = Vec::new();
+        if stage_a_out.budget_exhausted {
             errors.push(format!(
-                "Stage B candidate #{idx} exhausted step budget ({} steps)",
-                budget.stage_b_max_steps
+                "Stage A exhausted step budget ({} steps)",
+                budget.stage_a_max_steps
             ));
         }
-        let parsed: StageBResponse = match serde_json::from_str(extract_json_object(&out.text)) {
-            Ok(p) => p,
-            Err(e) => {
-                errors.push(format!("Stage B candidate #{idx} JSON parse error: {e}"));
-                candidates_dropped += 1;
-                continue;
-            }
-        };
-        let first_file = cand
-            .current_approach_cost
-            .files
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "<architecture>".to_string());
-        let summary_for_log = cand.problem_statement.clone();
-        let finding_id = format!("A-{:03}", findings.len() + 1);
-        match promote_stage_b_candidate(finding_id, cand, parsed) {
-            Ok(f) => findings.push(f),
-            Err(drop_reason) => {
-                candidates_dropped += 1;
-                dropped_log_entries.push(DecisionEntry {
-                    round: round_number,
-                    finding_id: None,
-                    external_repro: None,
-                    file: first_file,
-                    summary: format!(
-                        "Approach candidate dropped: {summary_for_log} ({drop_reason})"
+
+        let stage_a_parsed = StageAResponse::parse(&stage_a_out.text)
+            .context("invalid Approach Stage A response")?;
+        let candidates_proposed = stage_a_parsed.candidates.len();
+
+        // Stage B: Parallel per-candidate Steelman / Falsifier with FULL read-only Code Mode (including git_diff)
+        let schema_b_str = serde_json::to_string(&stage_b_schema())?;
+        let mut handles = tokio::task::JoinSet::new();
+        for (idx, cand) in stage_a_parsed.candidates.into_iter().enumerate() {
+            let Some((permit, remaining)) =
+                runner::acquire_stage_slot(&llm_sem, approach_deadline, minimum).await?
+            else {
+                errors.push(format!(
+                    "Stage B candidate #{idx} skipped: insufficient time remaining"
+                ));
+                break;
+            };
+            let cfg_b = stage_config(budget.stage_b_max_steps, remaining);
+            let rctx = Arc::clone(read_ctx);
+            let cand_json = serde_json::to_string_pretty(&cand)?;
+            let input = format!(
+                "Zoom-Out Context Packet:\n{packet_json}\n\nStage A Candidate #{idx} to Steelman / Falsify:\n{cand_json}\n\nSchema:\n{schema_b_str}"
+            );
+            let key = format!("kantei-approach-b-{}-{idx}", read_ctx.head_sha);
+            handles.spawn(async move {
+                let _permit = permit;
+                let out = runner::run_stage(
+                    &cfg_b,
+                    rctx,
+                    format!(
+                        "{}\n{}",
+                        prompts::SHARED_SYSTEM_INSTRUCTIONS,
+                        prompts::APPROACH_STEELMAN
                     ),
-                    outcome: "approach_dropped".to_string(),
-                    had_repro: false,
-                    prod_loc_added: prod_lines_added,
-                    recorded_at: now_rfc3339.clone(),
-                });
+                    input,
+                    stage_b_schema(),
+                    ToolProfile::FullReadOnly,
+                    key,
+                )
+                .await;
+                (idx, cand, out)
+            });
+        }
+
+        let mut findings = Vec::new();
+        let mut dropped_log_entries = Vec::new();
+        let mut candidates_dropped = 0;
+        let now_rfc3339 = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .unwrap_or_default();
+
+        // Dropping the group on deadline also cancels its outstanding sidecars.
+        let mut results = Vec::new();
+        while let Some(result) = handles.join_next().await {
+            match result {
+                Ok(triple) => results.push(triple),
+                Err(e) => {
+                    errors.push(format!("Stage B task panicked/cancelled: {e}"));
+                }
             }
         }
-    }
+        results.sort_by_key(|(idx, _, _)| *idx);
+        for (idx, cand, res) in results {
+            let out = match res {
+                Ok(o) => o,
+                Err(e) => {
+                    errors.push(format!("Stage B candidate #{idx} failed: {e:#}"));
+                    continue;
+                }
+            };
+            if out.budget_exhausted {
+                errors.push(format!(
+                    "Stage B candidate #{idx} exhausted step budget ({} steps)",
+                    budget.stage_b_max_steps
+                ));
+            }
+            let decision = match StageBResponse::parse(&out.text) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    errors.push(format!("Stage B candidate #{idx} invalid response: {e}"));
+                    continue;
+                }
+            };
+            if let Some(reason) = decision.rejection() {
+                candidates_dropped += 1;
+                if let Some((round, prod_loc_added)) = log_round {
+                    dropped_log_entries.push(DecisionEntry {
+                        round,
+                        finding_id: None,
+                        file: cand
+                            .current_approach_cost
+                            .files
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| "<architecture>".to_string()),
+                        summary: format!(
+                            "Approach candidate dropped: {} ({reason})",
+                            cand.problem_statement
+                        ),
+                        outcome: "approach_dropped".to_string(),
+                        local_metadata: Default::default(),
+                        prod_loc_added,
+                        recorded_at: now_rfc3339.clone(),
+                    });
+                }
+                continue;
+            }
+            findings.push(ApproachFinding {
+                id: format!("A-{:03}", findings.len() + 1),
+                blocking: false,
+                problem_statement: cand.problem_statement,
+                current_approach_cost: cand.current_approach_cost,
+                failure_class_risk: cand.failure_class_risk,
+                proposed_alternative: cand.proposed_alternative,
+                tradeoffs: cand.tradeoffs,
+                estimated_reduction: decision.refined_reduction,
+                steelman_defense_considered: decision.steelman_defense_considered,
+            });
+        }
 
-    Ok((
-        findings,
-        candidates_proposed,
-        candidates_dropped,
-        dropped_log_entries,
-        errors,
-    ))
+        Ok(ApproachOutcome {
+            meta: ApproachMeta {
+                status: if errors.is_empty() {
+                    "ran"
+                } else {
+                    "skipped_error"
+                }
+                .into(),
+                gate: self.gate.clone(),
+                candidates_proposed,
+                candidates_upheld: findings.len(),
+                candidates_dropped,
+                error: (!errors.is_empty()).then(|| errors.join("; ")),
+            },
+            findings,
+            dropped_log_entries,
+            stage_a_rate_limited: false,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn sample_candidate(loc: u32, state: u32, eliminates: bool) -> ApproachCandidate {
-        ApproachCandidate {
-            problem_statement: "Provisional live diff preview for shell commands".to_string(),
-            current_approach_cost: ApproachCurrentCost {
-                prod_loc: 2830,
-                files: vec!["src/shell_edit_stream.rs".to_string()],
-                complexity_summary: "Hand-rolled 3-language incremental lexer".to_string(),
-            },
-            failure_class_risk: "Unbounded lexical edge-case spiral across JS/Shell/Python"
-                .to_string(),
-            proposed_alternative: ApproachProposedAlternative {
-                summary: "Use post-completion OS diff capture or structured patch tool".to_string(),
-                abstraction_boundary: "OS write observer / structured tool boundary".to_string(),
-                grounded_primitives: vec!["codex-exec-track".to_string()],
-                implementation_sketch: "Emit preview from apply_patch or settle on turn/completed"
-                    .to_string(),
-            },
-            tradeoffs: vec![
-                "No token-by-token provisional preview for raw bash redirections".to_string(),
-            ],
-            estimated_reduction: ApproachEstimatedReduction {
-                loc_reduction_pct: loc,
-                state_reduction_pct: state,
-                eliminates_failure_class: eliminates,
-                rationale: "Removes 3-language streaming lexer".to_string(),
-            },
-        }
-    }
 
     #[test]
     fn test_reduction_invariant_enforced() {
@@ -1266,40 +1131,6 @@ mod tests {
     }
 
     #[test]
-    fn test_promote_stage_b_enforces_invariant_and_steelman() {
-        let weak_cand = sample_candidate(30, 20, false);
-        let uphold = StageBResponse {
-            decision: StageBDecision::Uphold,
-            drop_reason: String::new(),
-            steelman_defense_considered: ApproachSteelmanDefense {
-                strongest_defense: "Users like live previews".to_string(),
-                why_alternative_still_wins: "2.8k LOC lexer is disproportionate".to_string(),
-            },
-            refined_reduction: None,
-        };
-        assert!(promote_stage_b_candidate("A-001".to_string(), weak_cand, uphold).is_err());
-
-        let strong_cand = sample_candidate(80, 90, true);
-        let uphold2 = StageBResponse {
-            decision: StageBDecision::Uphold,
-            drop_reason: String::new(),
-            steelman_defense_considered: ApproachSteelmanDefense {
-                strongest_defense: "Users like live previews".to_string(),
-                why_alternative_still_wins: "2.8k LOC lexer is disproportionate".to_string(),
-            },
-            refined_reduction: None,
-        };
-        let promoted =
-            promote_stage_b_candidate("A-001".to_string(), strong_cand, uphold2).unwrap();
-        assert!(!promoted.blocking);
-        assert_eq!(promoted.id, "A-001");
-
-        // Unknown decision strings must fail deserialization (fail-closed under --approach)
-        let bad_json = r#"{"decision":"uphold","drop_reason":"","steelman_defense_considered":{"strongest_defense":"a","why_alternative_still_wins":"b"},"refined_reduction":null}"#;
-        assert!(serde_json::from_str::<StageBResponse>(bad_json).is_err());
-    }
-
-    #[test]
     fn test_packet_respects_18kb_cap() {
         use crate::kagami::{ChangedSymbolBoundary, CrossBoundaryEdge};
 
@@ -1330,10 +1161,10 @@ mod tests {
             .map(|i| DeadScaffoldingItem {
                 file: format!("src/dead_{i}.rs"),
                 symbol: format!("unused_helper_{i}"),
-                kind: "function".to_string(),
+                kind: SymbolKind::Function,
                 reason: "unreferenced".to_string(),
                 lines: [1 + i, 12 + i],
-                confidence: Some("resolved".to_string()),
+                confidence: Confidence::Resolved,
             })
             .collect();
         let similar_items: Vec<SimilarImplementationItem> = (0..15)
@@ -1353,7 +1184,18 @@ mod tests {
                 pr_context: "x".repeat(4000),
                 commit_subjects: vec!["feat: big change".to_string(); 30],
             },
+            changed_files_total: 25,
             file_concentration: Vec::new(),
+            other_changes: (0..25)
+                .map(|i| git::ChangedFile {
+                    path: format!("config/{i}.toml"),
+                    status: "M".into(),
+                    old_path: None,
+                    is_test: false,
+                    added: 1,
+                    deleted: 1,
+                })
+                .collect(),
             kagami_boundary_map: KagamiBoundaryMap {
                 changed_symbol_boundaries: Some(ChangedBoundarySummary {
                     total_changed_symbols: 25,
@@ -1395,6 +1237,7 @@ mod tests {
         };
         let serialized = serialize_bounded_packet(&mut packet, MAX_CONTEXT_PACKET_BYTES).unwrap();
         assert!(serialized.len() <= MAX_CONTEXT_PACKET_BYTES);
+        assert_eq!(packet.other_changes[0].path, "config/0.toml");
 
         // Proportional trimming must preserve all three Kagami sections (not null them out prematurely)
         let b = packet
@@ -1423,70 +1266,6 @@ mod tests {
         assert!(!s.items.is_empty());
         assert_eq!(s.total_pairs, 15);
         assert!(s.truncated);
-    }
-
-    #[test]
-    fn test_surface_inventory_captures_attribute_routes() {
-        let diffs = git::PinnedDiff::parse(
-            concat!(
-                "diff --git a/src/http.rs b/src/http.rs\n",
-                "@@ -0,0 +1,2 @@\n",
-                "+#[get(\"/api/items\")]\n",
-                "+pub struct ItemResponse { id: u64 }\n",
-            )
-            .into(),
-        );
-        let inv = build_new_surface_inventory(["src/http.rs"].into_iter(), &diffs);
-        assert_eq!(inv.routes.len(), 1);
-        assert!(inv.routes[0].contains("#[get("));
-        assert_eq!(inv.public_types.len(), 1);
-    }
-
-    #[test]
-    fn test_kagami_boundary_map_typed_parsing_from_raw_kagami_json() {
-        let dead_val = json!({
-            "total_dead": 2,
-            "unreferenced": 2,
-            "unreachable_clusters": 0,
-            "symbols": [
-                {
-                    "symbol": "stale_helper",
-                    "kind": "function",
-                    "lang": "rust",
-                    "file": "src/util.rs",
-                    "span": { "start_line": 12, "end_line": 20 },
-                    "reason": "unreferenced",
-                    "confidence": "resolved"
-                }
-            ]
-        });
-        let sim_val = json!([
-            {
-                "score": 0.91234,
-                "match_kind": "near",
-                "symbol_a": "parse_a",
-                "file_a": "src/a.rs",
-                "lang_a": "rust",
-                "span_a": { "start_line": 5, "end_line": 25 },
-                "symbol_b": "parse_b",
-                "file_b": "src/b.rs",
-                "lang_b": "rust",
-                "span_b": { "start_line": 10, "end_line": 30 },
-                "ir_nodes_a": 24,
-                "ir_nodes_b": 24,
-                "reason": "similar"
-            }
-        ]);
-        let dead = DeadScaffoldingSummary::from_kagami_value(&dead_val).expect("dead summary");
-        assert_eq!(dead.total_dead, 2);
-        assert_eq!(dead.items.len(), 1);
-        assert_eq!(dead.items[0].symbol, "stale_helper");
-        assert_eq!(dead.items[0].lines, [12, 20]);
-
-        let sim = SimilarImplementationsSummary::from_kagami_value(&sim_val).expect("sim summary");
-        assert_eq!(sim.total_pairs, 1);
-        assert_eq!(sim.items[0].symbol_a, "parse_a");
-        assert_eq!(sim.items[0].score, 0.912);
     }
 
     #[test]

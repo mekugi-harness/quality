@@ -9,6 +9,7 @@ use globset::GlobSet;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::Serialize;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -949,14 +950,44 @@ fn hash_str_slice(tag: &str, items: &[String]) -> u64 {
 
 pub fn pair_similarity(a: &IrFunc, b: &IrFunc, strict_literals: bool) -> f64 {
     let norm_opts = NormalizeOptions { strict_literals };
-    let na = normalize_func(a, norm_opts);
-    let nb = normalize_func(b, norm_opts);
-    if compute_ir_exact_hash(&na) == compute_ir_exact_hash(&nb) {
-        return 1.0;
+    let a = PreparedBody::from_normalized(normalize_func(a, norm_opts));
+    let b = PreparedBody::from_normalized(normalize_func(b, norm_opts));
+    a.similarity(&b)
+}
+
+/// Reuse a canonical body across pair comparisons. Exact matches never
+/// need feature extraction, and unpaired bodies need no hashing at all.
+pub struct PreparedBody {
+    body: IrNode,
+    hash: OnceCell<[u8; 32]>,
+    features: OnceCell<Vec<(u64, u32)>>,
+}
+
+impl PreparedBody {
+    pub fn from_normalized(body: IrNode) -> Self {
+        Self {
+            body,
+            hash: OnceCell::new(),
+            features: OnceCell::new(),
+        }
     }
-    let fa = extract_sorted_features(&na);
-    let fb = extract_sorted_features(&nb);
-    weighted_dice_sorted(&fa, &fb)
+
+    fn exact_hash(&self) -> &[u8; 32] {
+        self.hash.get_or_init(|| compute_ir_exact_hash(&self.body))
+    }
+
+    fn sorted_features(&self) -> &[(u64, u32)] {
+        self.features
+            .get_or_init(|| extract_sorted_features(&self.body))
+    }
+
+    /// Compare bodies prepared with the same normalization options.
+    pub fn similarity(&self, other: &Self) -> f64 {
+        if self.exact_hash() == other.exact_hash() {
+            return 1.0;
+        }
+        weighted_dice_sorted(self.sorted_features(), other.sorted_features())
+    }
 }
 
 fn compute_ir_exact_hash(node: &IrNode) -> [u8; 32] {

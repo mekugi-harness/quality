@@ -18,9 +18,6 @@ import {
 } from './provider.ts';
 import { executeJavaScript } from './sandbox.ts';
 
-export const EXEC_TOOL_DESCRIPTION =
-  'Run raw JavaScript in a fresh QuickJS async sandbox (no Node, filesystem, network, imports, subprocesses, or console; unawaited promises are discarded) to compose the enabled read-only tools.* functions. Locate relevant symbols before reading bodies, read only needed line ranges, batch independent calls with await Promise.all(...) or await Promise.allSettled(...), and filter/slice/select fields in JS before calling text(value) to stay within the 20 KiB per-turn output cap.';
-
 export async function runOpenAIBackend(
   start: StartMessage,
   config: OpenAIProviderConfig,
@@ -29,7 +26,7 @@ export async function runOpenAIBackend(
   setTracingDisabled(true);
   const { client, getTurnState } = createClient(config, start.cache_key);
   const session = new MemorySession();
-  const allowTools = (start.allow_tool_calls ?? true) && start.tools.length > 0;
+  const hasTools = start.tools.length > 0;
   const maxSteps = Math.max(1, start.max_steps);
   const finalPrompt: AgentInputItem = { type: 'message', role: 'user', content: start.final_prompt };
   let calls = 0;
@@ -39,12 +36,12 @@ export async function runOpenAIBackend(
 
   const execTool = tool({
     name: 'exec',
-    description: EXEC_TOOL_DESCRIPTION,
+    description: start.exec_description,
     parameters: z.object({ code: z.string() }),
     errorFunction: (_context, error) => ctx.sanitize(error instanceof Error ? error.message : error),
     execute: async ({ code }) => {
       // The reserved answer turn may consume the last lookup, not run another.
-      if (!allowTools || step > maxSteps) return start.final_prompt;
+      if (step > maxSteps) return start.final_prompt;
       return executeJavaScript(
         code,
         start.tools.map(t => t.name),
@@ -62,15 +59,20 @@ export async function runOpenAIBackend(
       name: 'kantei',
       model: config.model,
       instructions: start.instructions,
-      tools: start.tools.length > 0 ? [execTool] : [],
+      tools: hasTools ? [execTool] : [],
       modelSettings: {
         store: false,
         parallelToolCalls: false,
-        ...(!withTools && start.tools.length > 0 ? { toolChoice: 'none' as const } : {}),
+        ...(!withTools && hasTools ? { toolChoice: 'none' as const } : {}),
         reasoning: config.thinking_effort
           ? { effort: config.thinking_effort as any, summary: 'auto' }
           : undefined,
         providerData: {
+          // Constrain generation but keep the original text for Rust's
+          // validation and diagnostics, even on nonconforming endpoints.
+          text: { format: {
+            type: 'json_schema', name: 'kantei', strict: true, schema: start.response_schema,
+          } },
           ...(start.cache_key ? { prompt_cache_key: start.cache_key } : {}),
           ...(config.service_tier ? { service_tier: config.service_tier } : {}),
         },
@@ -124,7 +126,7 @@ export async function runOpenAIBackend(
   }
 
   const initial: AgentInputItem[] = [{ type: 'message', role: 'user', content: start.user_input }];
-  const text = await generate(initial, allowTools, allowTools ? maxSteps + 1 : maxSteps);
+  const text = await generate(initial, hasTools, hasTools ? maxSteps + 1 : maxSteps);
   const turnState = getTurnState();
   return {
     text,

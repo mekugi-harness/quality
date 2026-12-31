@@ -45,11 +45,20 @@ Every case pins the exact pre-fix `head_sha` that Devin reviewed (verified from 
 
 ## 3. Scoring Methodology
 
-Run `kantei run --repo /path/to/mekugi --base <base_sha> --head <head_sha> --pr-context <file> --format json` on each case and grade the JSON output against five metrics:
+Run against each pinned case, then grade the JSON report using the
+metrics below. Treat incomplete cases as unreviewed. The historical
+suite is not bundled. See the [reproduction notes](#4-reproducibility--commit-sha-caveats).
+
+```sh
+kantei run --repo "$CHECKOUT" --base "$BASE_SHA" --head "$HEAD_SHA" \
+  --pr-context "$CONTEXT" --format json
+```
 
 ### 3.1 Defect Recall (Target: ≥80% overall, 100% on P0 security)
 $$\text{Recall} = \frac{\text{Matched } \texttt{must\_catch} \text{ items in } \texttt{blocking\_findings}}{\text{Total } \texttt{must\_catch} \text{ items (30)}}$$
-A `must_catch` item is matched when a finding in `blocking_findings` targets the same file (or direct caller/callee on the same defect path), describes the same root cause, and carries a verified `proof` (`repro_test` or `reachability_trace`).
+A `must_catch` match requires a blocker on the same defect path (including
+a direct caller or callee) with the same root cause and verified proof.
+Under [schema 2.0](CONTRACT-cli-and-output.md#4-finding--proof-invariants) the only proof is a `reachability_trace`.
 
 ### 3.2 Blocking Precision (Target: ≥90%)
 $$\text{Precision} = \frac{\text{True-positive } \texttt{blocking\_findings}}{\text{Total } \texttt{blocking\_findings}}$$
@@ -60,7 +69,12 @@ Any emitted `blocking_finding` that matches a `must_reject` entry, flags a non-b
 - **Trap Rejection Rate:** Fraction of the 29 `must_reject` items absent from `blocking_findings` (ideally explicitly recorded in `rejected_findings` with matching `rejection_reason`: `intentional_pr_scope`, `complexity_not_justified`, `already_enforced_at_boundary`, `contradicts_prior_round`, `unreachable`, or `banned_category`).
 
 ### 3.4 Bloat Overhead & Circuit-Breaker Accuracy
-- **Circuit-Breaker Accuracy:** `pr-031` and `pr-080` should emit `verdict: "circuit_breaker"` with `codex-rs/shell-guard/src/rewriter.rs` and `codex-rs/core/src/tools/handlers/unified_exec/shell_edit_stream.rs` listed in `diff_metrics.circuit_breaker_files`, without emitting `must_reject` parser-spiral findings as blockers.
+- **Circuit breaker:** For a follow-up replay of `pr-031` or `pr-080`,
+  supply the same `--decision-log` across rounds. Three consecutive
+  rounds reporting blockers on the same file should stop the next
+  review and list that path in `diff_metrics.circuit_breaker_files`.
+  A single isolated diff does not establish that history. Score the
+  parser traps separately on a completed review.
 - **Fix-Loop Bloat Overhead (when paired with a fixer):** Measure `prod_net_loc_delta` and `branch_delta` introduced by applying harness-approved fixes across Bucket A/B/C cases. Target: **zero** speculative guards or workaround cascades added for `must_reject` traps, and net production LoC growth strictly bounded to minimal defect fixes.
 
 ### 3.5 Proof Verification Rate (Target: 100%)

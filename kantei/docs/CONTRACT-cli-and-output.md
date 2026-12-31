@@ -1,20 +1,22 @@
 # CONTRACT: CLI & Output Schema
 
-> **Status:** Planned (draft contract; subject to change before v0.1 implementation).
+> **Status:** Implemented. Report schema `2.0` follows [ADR-0004](ADR-0004-read-only-review-cutover.md).
 
-## 1. Planned CLI Surface
+## 1. CLI Surface
 
 ```text
 kantei run [options]
+kantei challenge [options]
 kantei plan [options]
 kantei evidence [options]
+kantei doctor [options]
 ```
 
 ### Offline review plan
 
 Use `kantei plan` to inspect blocking review coverage before starting
 checks or inference. It needs local Git data and skips backend setup,
-UI audits, static gates, indexing, and review stages.
+source indexing and review stages.
 
 - `--repo`, `--base`, and `--head` select the same range as `run`.
 - Use `--staged` or `--working-tree` to replace the head with a snapshot.
@@ -72,10 +74,7 @@ CLI options apply only to `plan` and `run`.
 The reviewed `[diff].exclude_globs`, test paths and generated files
 limit which production changes can trigger a code result. Other files
 can still supply graph context. The reviewed `[kagami]` settings
-control indexing, confidence and similarity. Repeat `--scip PATH` to
-supply local indexes alongside `[kagami].scip_files`. Config paths
-must be inside the repository. Overlays come from disk and apply only
-to the head graph.
+control indexing, confidence and similarity.
 
 Markdown is the default. With `--format json`, stdout contains
 `target` and `files_changed` as in the plan, a Kagami `diagnostic`
@@ -123,160 +122,127 @@ Check `diagnostic.status` and the process exit code together.
 - `ok` and `skipped` exit with `0`, including when results are
   limited. An empty diff skips indexing and reports `skipped`.
 - `error` exits with `3`. The report includes the reason and any
-  usable rows. This covers invalid pinned `.kagami.toml`, missing
-  SCIP files and index failures. Timings in `diagnostic.message`
-  vary between runs.
+  usable rows. This covers invalid pinned `.kagami.toml` and index
+  failures. Timings in `diagnostic.message` vary between runs.
 - Invalid arguments, refs or `.kantei.toml` exit with `2`. Git
   failures before analysis exit with `3`. Both cases emit an error
   on stderr without a report.
 
-### Core Options (Planned)
-- `--repo <path>`: Path to the target git repository (default: current working directory).
-- `--base <ref>`: Base git ref for comparison (default: repository default branch, or `HEAD` for `--staged`, `--working-tree`, and `--patch`).
-- `--head <ref>`: Head git ref for comparison (default: `HEAD`).
-- `--patch <path|->`: Apply a unified diff/patch file (or `-` to read from stdin, e.g. `mchanges amber1..amber3 | kantei run --patch -`) into an unreferenced ephemeral git commit without modifying the index or working tree. Conflicts with `--staged` and `--working-tree`. When `--base` is omitted and forward application onto `HEAD` fails on a dirty working tree, Kantei reverse-applies the patch onto an ephemeral working-tree snapshot to preserve the exact diff range and surrounding context.
+### Core options
+
+- `--repo <path>` selects the repository. The default is the working
+  directory.
+- `--base <ref>` defaults to the repository's default branch, or `HEAD`
+  for `--staged`, `--working-tree` and `--patch`.
+- `--head <ref>` defaults to `HEAD`.
+- `--patch <path|->` applies a unified patch from a file or stdin to a
+  temporary Git index. It conflicts with `--staged` and `--working-tree`.
+  If `--base` is omitted and the patch will not apply to `HEAD`, Kantei
+  can reverse it on a working-tree snapshot to recover the base.
 - `--pr-context <path>`: Optional JSON or Markdown file. Lead with the
   user or agent task and its expected result. Name non-goals, intentional
   removals and what belongs to a different PR in the stack. Blocking
   critics see the first 4 KiB after trimming whitespace. The Falsifier
   sees the full file. The Approach Challenger can shorten or omit the
   text to fit its budget.
-- `--decision-log <path>`: Reuse one log per change across rounds.
-  If each of the last three rounds reported the same file without an
-  executable repro, the next review stops before inference. On
-  `circuit_breaker`, stop automatic edits and reassess the evidence.
-- `--evidence <path>`: Import [external regression evidence](#external-regression-evidence)
-  for the last round. Requires `--decision-log`. This is separate from
-  the offline `kantei evidence` command.
-  Keep both files outside the repository. If a supplied path appears
-  in either reviewed tree, even unchanged, preflight rejects it. This
-  includes snapshots such as `--working-tree`. Kantei cannot identify
-  private copies you do not specify.
-- `--format <json|markdown>`: Output format (default: `json`).
-- `--max-critic-steps`, `--max-xbound-steps`, `--max-falsifier-steps`:
-  Limit evidence turns per reviewer. Each falsifier gets 14 by default.
-  The CLI treats zero as one turn. `.kantei.toml` rejects zero.
-  One turn can batch multiple lookups. The reviewer can answer after
-  the last lookup. If a falsifier requests another lookup instead,
-  Kantei denies it and reports `incomplete` even if a final extraction
-  recovers JSON. All turns share the review deadline.
-- `--repro-timeout <seconds>`: Budget per differential attempt, shared
-  by checkout, head and base (default 90, minimum 10). For cold builds,
-  increase this and the overall `--timeout-secs` budget. Process shutdown
-  and cleanup can extend elapsed time beyond these budgets.
-- `--verify-repro <auto|always|never>`: Defaults to `never`. Reviewers
-  must trace failures through the source. Unexecuted test patches cannot
-  block. Use `auto` for differential tests with eligible trace fallbacks
-  or `always` to require executable proof.
-- `--no-cache`: Bypass local stage checkpoints for this run. Otherwise,
-  Kantei can reuse completed blocking, advisory and audit results for
-  the same revisions, prompt and inference settings. It still checks
-  candidates against the diff and runs the applicable proof steps.
-  A graph error or an external SCIP index disables reviewer checkpoints.
-  Provider prompt caching is separate.
-- `--static-gates`: Run matching repository checks and `[togi]` builds.
-  Conflicts with `--no-static-gates`, the default.
-- `--browser`: Run configured Playwright checks on production UI changes.
-  Conflicts with `--skip-browser`, the default. Neither option enables
-  reproduction tests.
-- `--backend <openai|claude>`: Inference backend SDK to run all stages on (default: `openai`).
-- `-p, --profile <name>`: Harness profile name. Loads `${CODEX_HOME:-~/.codex}/<name>.config.toml` on `openai` (model, reasoning effort, service tier, and `[model_providers.<provider>]` endpoint/credentials) or `${CLAUDE_CONFIG_DIR:-~/.claude}/<name>.settings.json` on `claude` (model, effort, `ANTHROPIC_BASE_URL`, credentials, and allowlisted provider env). Also supported on `kantei doctor` and via `.kantei.toml` `[inference].profile`.
-- `--model <model>`: Reviewer model for Critic and default for other stages (defaults to `${CODEX_HOME:-~/.codex}/config.toml` `.model` or `gpt-6.3-astra` on `openai`; `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` `.model` or `opus` on `claude`).
-- `--falsifier-model <model>`: Optional override model for the Falsifier stage (defaults to the primary model).
-- `--auditor-model <model>`: Optional override model for the Subtractive Auditor stage (defaults to the primary model).
-- `--thinking-effort <effort>`: Reasoning effort level, validated per backend.
-  - On `openai`: defaults to `medium`; allowed: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
-  - On `claude`: defaults to `high`; allowed: `low`, `medium`, `high`, `xhigh`, `max`.
-- `--service-tier <fast|default|flex>`: Provider service tier.
-  - On `openai`: defaults to `fast` (mapped to OpenAI `priority`), supports `fast`, `default`, and `flex`.
-  - On `claude`: defaults to `default`; explicit `fast` enables SDK `fastMode`; `flex` fails fast with exit code `2`.
-- `--base-url <url>`: Override the LLM API base URL (OpenAI/Codex base URL on `openai`, or `ANTHROPIC_BASE_URL` on `claude`).
-- `--claude-bin <path>`: Explicit path to the `claude` CLI executable when using the Claude backend (overrides `CLAUDE_CODE_EXECUTABLE` and `PATH`).
-- `--scip <path>`: Repeatable path to a SCIP index file (`.scip` or `.scip.json`) overlaid onto the shared in-memory `kagami` `CodeGraph` (also configurable via `.kantei.toml` `[kagami].scip_files`, alongside `min_confidence`, `cross_lang_similar`, and `min_similarity`).
+- `--decision-log <path>` tells `run` to carry decisions across rounds.
+  Use a fixed base and a separate file per change outside the repository.
+  Preflight rejects paths present in either reviewed tree.
+- `--transcript <path>` opts in to a private [JSONL record](#side-effect-guarantees)
+  for `run` or `challenge`. Give a new filename in an existing directory
+  outside the checkout, separate from the decision log and PR context.
+- `--approach` / `--no-approach`: Override `[approach].mode` for
+  `kantei run`. Choose `auto` (default), `always` or `off` in the
+  reviewed `.kantei.toml`. An invalid mode is a configuration error
+  (exit `2`). A failed challenger stage cannot change the verdict.
+- `--format <json|markdown>` defaults to JSON for `run` and Markdown
+  for the other commands.
+- `--timeout-secs` sets the review time after preflight (minimum 30,
+  default 420). The limit includes retries. In `[budgets]`, set
+  `timeout_secs` and optionally `critic_budget_fraction` (default 0.65,
+  range 0.2 to 0.9) to leave time for falsification.
+- `--max-critic-steps` (default 24), `--max-xbound-steps` (default the
+  larger of the critic limit and 36) and `--max-falsifier-steps`
+  (default 14) limit evidence turns per reviewer in `run`. One turn can
+  batch multiple lookups. A final answer turn follows the last lookup.
+  The CLI treats zero as one turn. Config rejects zero.
+- `--no-cache` bypasses local stage checkpoints for `run`. Normally,
+  completed blocking and advisory critic stages can be reused for
+  matching revisions, prompts and inference settings. A Kagami graph
+  error disables these checkpoints.
+- `--backend <openai|claude>` selects the provider (default OpenAI).
+- `--fallback-backend <openai|claude>` permits one alternate provider
+  on a `429` during Stage A in `challenge`. In `run`, every shard must
+  hit a rate limit, with no other blocking stage error or retained
+  candidate. A switch uses the time left on the original clock.
+- `-p` or `--profile <name>` selects a harness profile. OpenAI reads
+  `${CODEX_HOME:-~/.codex}/<name>.config.toml`. Claude reads
+  `${CLAUDE_CONFIG_DIR:-~/.claude}/<name>.settings.json`.
+- `--model` sets the primary model. Built-in defaults are `gpt-6.3-astra`
+  for OpenAI and `opus` for Claude. `--falsifier-model` overrides the
+  correctness falsifier in `run` only.
+- `--thinking-effort` defaults to `medium` for OpenAI and `high` for Claude.
+- `--service-tier <fast|default|flex>` defaults to `fast` for OpenAI,
+  `default` for a custom OpenAI provider and `default` for Claude.
+  Claude rejects `flex` with exit `2`.
+- `--base-url` overrides the API endpoint. `--claude-bin` selects the
+  Claude CLI executable.
 
-### External regression evidence
+### Standalone Architectural Challenge (`kantei challenge`)
 
-Use a trusted CI producer to pair each reported finding with one
-regression case. The producer is responsible for the truth of the
-results and the mapping from test case and file to defect. A passing
-suite, a proposed test or a claim that the fix works is not enough.
-Kantei checks consistency and Git history, not the authenticity of a
-JSON file.
+Use the same target flags as `run` (`--repo`, `--base`, `--head`,
+`--staged`, `--working-tree`, `--patch`), `--pr-context`, `--timeout-secs`
+and `--transcript`, plus the primary model and backend options. Both
+stages use the primary model. This command ignores `[approach].mode`;
+it does not use shards, critics, correctness falsifiers, checkpoints
+or a decision log.
 
-Example `verification.json` for the first round. Replace the illustrative
-commit IDs and run IDs with the actual ones:
+Kantei prepares a bounded packet of design evidence, including
+Kagami boundaries, dead symbols, similar implementations and workspace
+manifests. Stage A can inspect the pinned files but not the raw diff.
+A separate Stage B checks each proposal against the full diff and
+callers. Only upheld proposals appear in the results.
 
-```json
-{
-  "schema_version": "kantei.verification.v1",
-  "round": 1,
-  "pairs": [
-    {
-      "finding_id": "F-001",
-      "test_path": "tests/items.rs",
-      "before": {
-        "test_id": "preserves_empty_items",
-        "command": "cargo test --test items -- --exact preserves_empty_items",
-        "run_id": "ci-21",
-        "head_sha": "1111111111111111111111111111111111111111",
-        "clean_revision": true,
-        "tests_run": 1,
-        "exit_code": 101,
-        "outcome": "failed"
-      },
-      "after": {
-        "test_id": "preserves_empty_items",
-        "command": "cargo test --test items -- --exact preserves_empty_items",
-        "run_id": "ci-22",
-        "head_sha": "2222222222222222222222222222222222222222",
-        "clean_revision": true,
-        "tests_run": 1,
-        "exit_code": 0,
-        "outcome": "passed"
-      }
-    }
-  ]
-}
+Markdown is the default. With `--format json`, stdout contains:
+
+- `schema_version`, `target`, `backend`, `model`, `thinking_effort`
+  and `service_tier` for the assessment.
+- `approach_meta` and `approach_findings` as in `run` below.
+- `stage_diagnostics` and `usage`, with no correctness `verdict`.
+
+Findings are advisory. Exit `0` means the assessment finished or the
+diff was empty (`empty_diff`, no inference). Invalid options, refs or
+configuration return `2`. Analysis, runtime, provider, budget or response
+errors return `3`. A partial result is not a completed assessment.
+
+### Project Instructions (`[instructions]`)
+
+By default, `kantei run` and `kantei challenge` read `AGENTS.md` and
+`CLAUDE.md` from the pinned head. They visit the root and ancestor
+directories of changed paths, including both sides of a rename. The
+root comes first, followed by directories in path order and files in
+configured order. Use relative names without `.` or `..` components.
+Only in-tree links resolve. Identical blobs share one excerpt. The
+byte limit covers source labels and text, cut at a UTF-8 boundary.
+
+These rules are evidence about repository conventions. They cannot
+change tool permissions, proof requirements or response schemas.
+Set `enabled = false` to disable automatic inclusion, not to hide files
+from the diff or read tools. Configure in `.kantei.toml`:
+
+```toml
+[instructions]
+enabled = true
+files = ["AGENTS.md", "CLAUDE.md"]
+max_bytes = 16384
+
+[approach]
+mode = "auto" # auto | always | off
 ```
-
-- Use the same base and the previous round's unverified `F-...` IDs.
-  Include at least one pair. Do not reuse cases, finding IDs or run IDs.
-  A static gate's finding ID also works if an individual case from the
-  gate reproduces the failure.
-- Run the same command and named test on two clean revisions. The case
-  itself must fail (positive exit) and then pass (zero). A setup failure
-  or skipped test is not a failing case.
-- Set `test_path` to the repository-relative path of the regression
-  test, using forward slashes. It must name the same regular file with
-  identical content and mode in both revisions. A test embedded in an
-  implementation file edited by the fix does not qualify.
-- Use full commit IDs available locally. The failing revision must be
-  the prior head or its direct, single-parent child changing only test
-  paths (for example, under `test/` or `tests/`). The passing revision
-  must be the new review head. Between those runs, change implementation
-  files but no test paths. Kantei checks common test layouts in addition
-  to `test_path`. Include the same new tests on both revisions, even if
-  using a separate branch.
-- For Rust, Kantei also follows module declarations in the pinned Git
-  trees. For example, `#[cfg(test)] mod fixtures;` makes
-  `src/fixtures.rs` test-only unless a production module loads it too.
-  A single test function does not make its whole file a test. Each
-  changed path must qualify on every side where it exists, including
-  moves and deletions. Planning keeps ambiguous files in production
-  review. An unavailable module tree cannot prove a Rust-only change.
-- Kantei never executes these commands. Invalid evidence exits 2 before
-  inference and does not update the log. The log keeps the matched
-  test and run IDs and revisions locally, not the commands or output.
-  These identifiers are not added to inference prompts.
-- Older decision logs still work, but without saved revision and
-  finding IDs they cannot accept evidence. Run a review to record them.
-  Upgrade all writers before sharing logs. Writers older than 0.13.0
-  drop the new fields, including imported proof details, on save.
-  Back up the log before downgrading.
 
 ### Repository Inference Defaults
 
-`kantei run` reads the optional `[inference]` section in `.kantei.toml` from
+`run` and `challenge` read `[inference]` from `.kantei.toml` in
 the reviewed head, staged index, or working-tree snapshot. If the reviewed
 commit is the checked-out `HEAD` and has no config file, Kantei can use an
 uncommitted `.kantei.toml` from the repository root.
@@ -287,49 +253,65 @@ uncommitted `.kantei.toml` from the repository root.
 | `fallback_backend` | `--fallback-backend` |
 | `profile` | `-p` / `--profile` |
 | `model` | `--model` |
-| `falsifier_model` | `--falsifier-model` |
-| `auditor_model` | `--auditor-model` |
+| `falsifier_model` | `--falsifier-model` (`run` only) |
 | `thinking_effort` | `--thinking-effort` |
 | `service_tier` | `--service-tier` |
 
-CLI overrides take precedence over the corresponding config keys. Omitted
-settings use the built-in defaults for the effective backend and models.
-Config values apply to the configured backend (OpenAI if omitted). If
-`--backend` switches providers, Kantei ignores the repository's model,
-effort, and tier settings. Invalid effective settings fail before inference.
-Repository config cannot set the API base URL or the Claude executable.
-`kantei doctor` remains a host check and checks both backends by default.
+Explicit CLI settings win. For the model, effort and tier, an explicit
+`--profile` takes priority over repository values. A profile selected by
+the repository instead supplies defaults for omitted values. In the
+absence of a model selection, Kantei can use the harness model before
+falling back to the built-in provider default.
+
+Settings apply to the configured backend (OpenAI if omitted). If
+`--backend` switches providers, Kantei ignores the repository's profile,
+model, effort and tier settings. Invalid effective settings fail before
+inference. Repository config cannot set the API URL or Claude executable.
+[`doctor`](SPEC-0003-doctor-and-browser-ui.md) checks the host, not repository defaults.
 
 ### Side-Effect Guarantees
 
-- `plan`, `evidence` and `run` use a temporary index for snapshots.
-  The resulting Git objects are unreferenced. Branches and the user's
-  index stay in place. Git applies local clean filters when taking a
-  working-tree snapshot.
-- `evidence` builds its graphs in memory. It writes no Kagami index
-  or review checkpoint.
-- `kantei run` is **read-only** with respect to the user's working tree and git index (including embedded `kagami` indexing, which reads pinned git objects in memory and never creates `.kagami/` files in the target repository).
-- When `--verify-repro` executes tests, it must operate inside an isolated temporary worktree and remove it on exit.
+- Git snapshots use a temporary index and create unreferenced objects.
+  Branches, the working tree and the user's index stay in place.
+  Git applies local clean filters when taking a working-tree snapshot.
+- No command builds the reviewed project, runs its tests, creates
+  worktrees or launches containers or browsers. Embedded Kagami analysis
+  runs in memory without writing a `.kagami` index.
+- `run` can write and prune stage checkpoints in the user cache unless
+  `--no-cache` is set. `plan`, `evidence` and `challenge` do not use them.
+- `--transcript` creates a new file (mode `0600` on Unix) without
+  overwriting existing paths. The `start` row identifies the command,
+  time and pinned revisions. Each `response` row has the stage, request
+  key, backend, model, elapsed milliseconds, source (`provider` or
+  `cache`), budget status and final `text` before parsing. The `report`
+  row holds the resulting JSON report, including diagnostics, even on
+  incomplete reviews. Interrupted runs may contain only earlier rows.
+  Kantei omits input prompts, raw tool exchanges, provider settings and
+  routing tokens. It masks known provider credentials. Review text can
+  contain sensitive source excerpts. Protect and remove the file when
+  finished. Transcripts are never read as checkpoints or decisions.
 - A completed review updates the specified decision log, including
   a complete rollback with an empty diff. An incomplete review or a
   pre-inference hard stop leaves the prior round intact.
 
-## 2. Exit Codes (Planned)
+## 2. Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Clean review, passing plan with or without warnings, or evidence. |
-| `1` | `blocking`, `redesign_required` or `circuit_breaker`. |
+| `0` | Clean review or successful challenge, plan, evidence or doctor. |
+| `1` | `blocking`, `redesign_required`, `circuit_breaker` or failed doctor. |
 | `2` | Blocked plan, usage error, configuration error, or invalid Git ref. |
-| `3` | Infrastructure, static gate, provider or evidence analysis failure. |
+| `3` | Incomplete review, assessment, evidence or runtime failure. |
 
-## 3. JSON Output Schema (`v1.0`)
+## 3. JSON output schema (`2.0`)
 
-This schema and its verdict rules apply to `kantei run`.
+The following example shows a `run` report with illustrative values.
+The list of stage diagnostics is shortened. `round_change` is omitted
+when no previous round can be compared.
 
 ```json
 {
-  "schema_version": "1.0",
+  "schema_version": "2.0",
   "target": {
     "repo": "/path/to/repo",
     "base_ref": "main",
@@ -343,119 +325,116 @@ This schema and its verdict rules apply to `kantei run`.
     "critic_effort": "medium",
     "falsifier_model": "gpt-6.3-astra",
     "falsifier_effort": "medium",
-    "auditor_model": "gpt-6.3-astra",
-    "auditor_effort": "medium",
     "service_tier": "fast"
   },
-  "verdict": "clean|blocking|redesign_required|circuit_breaker|incomplete",
-  "static_gates": {
-    "status": "passed | failed | skipped | not_configured",
-    "checks": []
-  },
+  "verdict": "blocking",
   "diff_metrics": {
-    "files_changed": 0,
-    "prod_lines_added": 0,
-    "prod_lines_deleted": 0,
-    "prod_net_loc_delta": 0,
-    "test_lines_added": 0,
-    "test_lines_deleted": 0,
-    "branch_delta": 0,
+    "files_changed": 3,
+    "prod_lines_added": 90,
+    "prod_lines_deleted": 30,
+    "prod_net_loc_delta": 60,
+    "test_lines_added": 18,
+    "test_lines_deleted": 1,
+    "branch_delta": 6,
     "circuit_breaker_triggered": false,
     "circuit_breaker_files": [],
-    "verified_finding_ids": ["F-001"],
     "round_change": {
       "prior_prod_lines_added": 100,
       "prod_net_loc_delta": 20,
       "replacement_lines": 15,
       "rewritten_files": ["src/items.rs"],
       "repeated_rewrites": [],
-      "unverified_blockers": 0,
+      "prior_blockers": 0,
       "redesign_required": false
     }
   },
   "blocking_findings": [
     {
       "id": "F-001",
-      "channel": "cross_file_contract | concurrency_lifecycle | security | local_control_flow | ci_build_or_config",
-      "category": "correctness | concurrency | data_loss | security | contract_regression | performance_cliff",
-      "severity": "P0 | P1",
-      "file": "path/to/file",
+      "channel": "cross_file_contract",
+      "category": "correctness",
+      "severity": "P1",
+      "file": "src/items.rs",
       "lines": [10, 24],
-      "summary": "Concrete defect description",
+      "summary": "The export drops empty items.",
       "proof": {
-        "type": "repro_test | reachability_trace | static_gate",
+        "type": "reachability_trace",
         "verified": true,
-        "evidence": "Failing test command + output OR entry_point -> call_path -> failing_state"
+        "evidence": "main.rs:41 (run) -> src/items.rs:14 (export) skips ''"
       },
-      "falsifier_notes": "Why the finding survived falsification"
+      "falsifier_notes": "The caller accepts empty items."
     }
   ],
-  "doc_and_wording_findings": [],
+  "doc_and_wording_findings": [
+    {
+      "id": "D-001",
+      "file": "README.md",
+      "lines": [5, 5],
+      "summary": "The example still uses the old option."
+    }
+  ],
   "perf_findings": [
     {
       "id": "P-001",
-      "file": "path/to/file",
+      "file": "src/items.rs",
       "lines": [42, 55],
-      "kind": "redundant_allocation | full_pass_rescan | repeated_work_in_loop | unnecessary_clone | blocking_on_hot_path",
-      "hot_path": "per-delta stream callback",
-      "summary": "Concrete hot-path inefficiency description",
-      "suggested_fix": "Simple, idiomatic fix without unsafe or complex caching"
+      "kind": "repeated_work_in_loop",
+      "hot_path": "per-item formatting",
+      "summary": "Rebuilds the column map on every row.",
+      "suggested_fix": "Build it once before iterating."
     }
   ],
   "test_quality_findings": [
     {
       "id": "T-001",
-      "file": "path/to/file_test.rs",
+      "file": "tests/export.rs",
       "lines": [12, 28],
-      "kind": "tautological_test | change_detector_test | redundant_test_case | slow_or_sleep_test",
+      "kind": "tautological_test",
       "test_name": "test_mock_returns_token",
-      "summary": "Concrete explanation of why the test is tautological, brittle, redundant, or unnecessarily slow",
-      "suggested_fix": "Delete the test or rewrite to assert observable behavior"
+      "summary": "The test only checks its mock.",
+      "suggested_fix": "Assert the exported rows instead."
     }
   ],
   "bloat_candidates": [
     {
       "id": "B-001",
-      "source": "kagami_dead | kagami_similar | subtractive_auditor",
-      "file": "path/to/file",
-      "lines": [40, 62],
-      "kind": "redundant_validation | dead_branch | speculative_abstraction | defensive_wrapper | duplicate_helper",
-      "rationale": "Why this code is unnecessary given existing invariants",
+      "source": "kagami_dead",
+      "file": "src/items.rs",
+      "lines": [60, 77],
+      "kind": "dead_branch",
+      "rationale": "No remaining callers of format_legacy.",
       "estimated_loc_saved": 18
     }
   ],
   "rejected_findings": [
     {
       "id": "R-001",
-      "summary": "Dropped candidate finding",
-      "rejection_reason": "unreachable | already_enforced_at_boundary | intentional_pr_scope | contradicts_prior_round | unverified_repro | banned_category | complexity_not_justified"
+      "file": "src/items.rs",
+      "summary": "A negative count would wrap.",
+      "rejection_reason": "already_enforced_at_boundary",
+      "notes": "The parser checks the range before dispatch."
     }
   ],
-  "ui_findings": [
-    {
-      "id": "UI-001",
-      "kind": "horizontal_overflow | clipped_control | low_contrast | ... | a togi rule",
-      "severity": "medium",
-      "route": "route, or story id from togi",
-      "viewport": "390px",
-      "summary": "Concrete defect description",
-      "selector": "div.row",
-      "details": "seen 2x",
-      "source": "web/src/list.tsx:12"
-    }
-  ],
-  "ui_meta": {
-    "status": "ran | skipped_no_ui_changes | skipped_not_configured | skipped_by_flag",
-    "routes_checked": 0,
-    "viewports_checked": 0,
-    "togi": {
-      "status": "ran | skipped_no_ui_changes | skipped_by_flag",
-      "states_rendered": 120,
-      "states_partial": 0,
-      "states_blank": 0,
-      "states_failed": 0,
-      "existing_findings": 3
-    }
+  "approach_findings": [],
+  "approach_meta": {
+    "status": "ran",
+    "gate": {
+      "triggered": true,
+      "override_mode": "auto",
+      "reasons": ["structural_mechanism"],
+      "metrics": {
+        "prod_added_loc": 90,
+        "prod_deleted_loc": 30,
+        "prod_net_loc": 60,
+        "max_file_added_loc": 90,
+        "max_branch_density": 0.156,
+        "structural_mechanism_hits": 1,
+        "surface_expansion_files": 0
+      }
+    },
+    "candidates_proposed": 1,
+    "candidates_upheld": 0,
+    "candidates_dropped": 1
   },
   "usage": {
     "input_tokens": 12000,
@@ -464,23 +443,23 @@ This schema and its verdict rules apply to `kantei run`.
     "interrupted_calls": 0,
     "output_tokens": 450,
     "total_tokens": 12450,
-    "stage_calls": 1,
-    "code_mode_calls": 2
+    "stage_calls": 6,
+    "code_mode_calls": 12
   },
   "coverage": {
     "shards_total": 1,
     "shards_completed": 1,
-    "prod_files_included": 0,
+    "prod_files_included": 2,
     "truncated_prod_files": [],
     "excluded_generated_files": [],
     "stage_diagnostics": [
       {
-        "stage": "static_gates | kagami | shard_critic_0 | xbound_critic | advisory_critic | subtractive_auditor | falsifier_0 | approach",
-        "status": "ok | error | skipped",
+        "stage": "shard_critic_0",
+        "status": "ok",
         "message": "",
-        "input_tokens": 12000,
-        "cached_input_tokens": 9600,
-        "output_tokens": 450,
+        "input_tokens": 2000,
+        "cached_input_tokens": 1600,
+        "output_tokens": 90,
         "cache_hit_pct": 80.0
       }
     ]
@@ -488,9 +467,19 @@ This schema and its verdict rules apply to `kantei run`.
 }
 ```
 
-`ui_meta.togi` is present when `[togi]` is configured. Its optional
-`base_error` says why the base could not be checked. `ui_findings` then
-lists all of the head's togi findings, not only the new ones.
+`verdict` is `clean`, `blocking`, `redesign_required`, `circuit_breaker`
+or `incomplete`. Check coverage as well as the verdict. Diagnostic
+statuses include `ok`, `warning`, `skipped` and `error`. Stages include
+`kagami`, `shard_critic_N`, `xbound_critic`, `advisory_critic`,
+`falsifier_N` and `approach`. Cross-boundary step exhaustion alone is a
+warning if all shard critics completed.
+
+Each inference stage expects one complete JSON object. A malformed
+blocking critic reply makes the review incomplete. If the object is
+complete but an individual candidate is malformed, the diagnostic
+identifies the first invalid array index and the retained count.
+Valid candidates still go to the falsifier. Kantei never fills in a
+missing severity, counts the shard as complete or caches that reply.
 
 The `usage` totals include reported turns from interrupted calls.
 `interrupted_calls` counts sidecars that started but returned no result.
@@ -500,19 +489,73 @@ input volume and the overall hit rate is unknown. Such stage rows omit
 both cache fields. An explicit zero is a measured miss. Checkpoint reuse
 is a separate diagnostic and does not consume model tokens.
 
+The [Approach Challenger](SPEC-0002-approach-challenger.md#5-output-contract) reports `ran`, `disabled`, `gated_out`
+or `skipped_error` in `approach_meta.status`. The last includes an
+`error` message. The gate gives the effective mode, structural metrics
+and reasons. Each upheld finding has an `A-` ID, `blocking: false`,
+a concrete alternative and the strongest defense considered.
+
 For a nonempty diff with no production shards, the advisory critic
 must complete or the verdict is `incomplete` (exit 3). Only that critic
 reviews test hunks. A complete cached review counts. Advisory findings
 remain non-blocking.
 
+### Finding values
+
+- Blocking channels: `cross_file_contract`, `concurrency_lifecycle`,
+  `security`, `local_control_flow` and `ci_build_or_config`. A blocker
+  has severity `P0` or `P1` and category `correctness`, `concurrency`,
+  `data_loss`, `security`, `contract_regression` or `performance_cliff`.
+- Performance kinds: `redundant_allocation`, `full_pass_rescan`,
+  `repeated_work_in_loop`, `unnecessary_clone` and `blocking_on_hot_path`.
+- Test quality kinds: `tautological_test`, `change_detector_test`,
+  `redundant_test_case` and `slow_or_sleep_test`.
+- Bloat kinds: `redundant_validation`, `dead_branch`,
+  `speculative_abstraction`, `defensive_wrapper`, `duplicate_helper`
+  and `project_rule`.
+- Rejection reasons: `unreachable`, `already_enforced_at_boundary`,
+  `intentional_pr_scope`, `contradicts_prior_round`, `unverified_trace`,
+  `banned_category` and `complexity_not_justified`.
+
 ## 4. Finding & Proof Invariants
 
-- **No proof, no block:** Any finding lacking a verified `repro_test`, a verified `static_gate` failure (deterministic executable check in an isolated `head_sha` worktree/container, which also satisfies `--verify-repro always`), or a concrete `reachability_trace` is forbidden from appearing in `blocking_findings`.
-- **Non-blocking channel isolation:** `doc_and_wording_findings`, `perf_findings`, `test_quality_findings`, and `bloat_candidates` are non-blocking channels and must not flip `verdict` to `blocking`. Severe algorithmic/OOM/blocking cliffs remain in `blocking_findings` (`category: "performance_cliff"`); moderate hot-path inefficiencies go to `perf_findings` (entries whose `file` does not exist at `head_sha` or `base_sha` or whose `hot_path` is empty are dropped); tautological, change-detector, redundant, or unnecessarily slow tests go to `test_quality_findings` (entries whose `file` does not exist at `head_sha` or `base_sha`, whose `test_name` or `summary` is empty, or whose `kind` is unrecognized are dropped). Cold-path micro-optimizations and bloat-inducing hacks are prohibited.
-- **Anti-ping-pong invariant:** Any candidate finding that contradicts an entry in `--decision-log` must be rejected with `contradicts_prior_round` unless the underlying requirement explicitly changed.
-- **Repeated fixes:** Three rounds marked `fixed` without repros on a
-  file, or unverified reports for that file in all three latest rounds,
-  stop review before inference. Only this hard stop sets
+The `bloat_candidates` list includes newly dead symbols in changed
+and unchanged files (`kagami_dead`) and new structural matches
+(`kagami_similar`). Among the bounded head pairs shown by `evidence`,
+Kantei looks for a new function or a pair that did not meet the
+configured threshold at the base. Kantei follows Git renames and
+matches unambiguous function names. A removed helper can explain one
+rename with an identical normalized body in the same file. When several
+copies are indistinguishable, Kantei assigns those matches in source
+order. It prefers a new or structurally changed helper over one with
+only a comment edit. It reports a changed span once. These estimates
+are not proof that code is safe to delete.
+
+The advisory critic adds semantic simplifications and concrete project
+rule violations (`advisory_critic`). Its response cannot relabel
+deterministic rows. Failed or missing responses leave them intact.
+
+- **No proof, no block:** A blocker needs a `reachability_trace`
+  corroborated against the pinned head and Kagami graph. At least
+  one hop must cover the reported location. For removed code, report
+  a surviving affected caller or contract, not a deleted span. Cite
+  `path:line (symbol)` or `path:start-end (symbol)`. For a local
+  identifier that the graph cannot resolve, Kantei can check the
+  identifier token in the cited source range, including in supported
+  source files excluded from the graph. A single line at the start of
+  an indexed definition can stand for its span. This check does not
+  create new graph edges. Uncorroborated traces are rejected with
+  `unverified_trace`.
+- **Advisory channels:** Documentation, performance, test quality,
+  bloat and approach findings never block. Severe performance cliffs
+  belong in the blocking channel. Performance findings need a hot path.
+  Test quality findings need a test name and summary. Both require a
+  recognized kind and a file present at the base or head.
+- **Prior decisions:** The falsifier must reject a candidate that
+  contradicts a logged decision with `contradicts_prior_round` unless
+  the underlying requirement explicitly changed.
+- **Repeated rounds:** Three consecutive rounds reporting blockers on
+  the same file stop the next review before inference. Only this stop sets
   `circuit_breaker_triggered` and lists `circuit_breaker_files`.
 - **Growth:** `round_change` compares the latest two rounds, not the
   first and last. For a fixed base, subtract the prior production net
@@ -521,19 +564,18 @@ remain non-blocking.
   rewrites in consecutive fix rounds separately. Unavailable replacement
   counts are null. Without comparable prior metrics, the net is null
   and the guard conservatively compares gross additions instead.
-- **Evidence:** `verified_finding_ids` lists imported IDs, not findings
-  from the current review. Both it and `round_change` are omitted when
-  not applicable. Each unverified blocker counts independently.
-- **Pause:** When the preceding round added at least 20 production lines,
-  growth above 15% of those additions with any unverified blocker
-  triggers a growth assessment. The auditor and, unless disabled,
-  Approach Challenger assess simpler alternatives. A completed review
-  returns `redesign_required` even if new blockers also exist. Preserve
-  those findings and halt automatic fixes. Missing required coverage
-  or no completed growth assessment returns `incomplete` instead.
-- **Banned categories:** Style nits, formatting, speculative future-proofing, and defensive checks on trusted internal paths are rejected by schema/policy and recorded only under `rejected_findings` if emitted by the critic.
+- **Pause:** When the preceding round added at least 20 production lines
+  and reported blocking findings, net production growth above 15% of those
+  additions triggers a growth assessment. Approach Challenger (unless
+  disabled) and the Unified Advisory Critic assess simpler alternatives. A
+  completed review returns `redesign_required` even if new blockers also
+  exist. Preserve those findings and halt automatic fixes.
+- **Out of scope:** Style nits, speculative future-proofing and
+  defensive checks on trusted internal paths are not blockers.
 
-## 5. Versioning & Compatibility
+## 5. Versioning and compatibility
 
-- `schema_version` follows `major.minor`. Additive fields increment `minor`; breaking renames or semantic changes increment `major`.
-- Consumers should ignore unknown fields and branch strictly on `verdict` and `blocking_findings`.
+`schema_version` follows `major.minor`. Additive fields increment
+`minor`. Breaking renames or semantic changes increment `major`. Ignore
+unknown fields. For `run`, branch on `verdict` and `blocking_findings`.
+An incomplete review is not a clean result.

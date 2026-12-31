@@ -19,21 +19,6 @@ pub struct TargetInfo {
     pub head_sha: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StaticCheckResult {
-    pub name: String,
-    pub command: String,
-    pub passed: bool,
-    pub exit_code: i32,
-    pub output_excerpt: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StaticGateReport {
-    pub status: String, // "passed" | "failed" | "skipped"
-    pub checks: Vec<StaticCheckResult>,
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DiffMetrics {
     pub files_changed: usize,
@@ -45,8 +30,6 @@ pub struct DiffMetrics {
     pub branch_delta: isize,
     pub circuit_breaker_triggered: bool,
     pub circuit_breaker_files: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub verified_finding_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_change: Option<RoundChange>,
 }
@@ -58,14 +41,14 @@ pub struct RoundChange {
     pub replacement_lines: Option<usize>,
     pub rewritten_files: Vec<String>,
     pub repeated_rewrites: Vec<String>,
-    pub unverified_blockers: usize,
+    pub prior_blockers: usize,
     pub redesign_required: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FindingProof {
     #[serde(rename = "type")]
-    pub proof_type: String, // "repro_test" | "reachability_trace"
+    pub proof_type: String,
     pub verified: bool,
     pub evidence: String,
 }
@@ -116,7 +99,7 @@ pub struct TestQualityFinding {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BloatCandidate {
     pub id: String,
-    pub source: String, // "kagami_dead" | "kagami_similar" | "subtractive_auditor"
+    pub source: String, // "kagami_dead" | "kagami_similar" | "advisory_critic"
     pub file: String,
     pub lines: [usize; 2],
     pub kind: String,
@@ -148,6 +131,15 @@ pub struct UsageSummary {
     pub code_mode_calls: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApproachMode {
+    #[default]
+    Auto,
+    Always,
+    Off,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ApproachGateMetrics {
     pub prod_added_loc: usize,
@@ -155,27 +147,16 @@ pub struct ApproachGateMetrics {
     pub prod_net_loc: isize,
     pub max_file_added_loc: usize,
     pub max_branch_density: f64,
-    pub custom_mechanism_hits: usize,
+    pub structural_mechanism_hits: usize,
     pub surface_expansion_files: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ApproachGateDecision {
     pub triggered: bool,
-    pub override_mode: String, // "auto" | "force_on" | "force_off"
+    pub override_mode: ApproachMode,
     pub reasons: Vec<String>,
     pub metrics: ApproachGateMetrics,
-}
-
-impl Default for ApproachGateDecision {
-    fn default() -> Self {
-        Self {
-            triggered: false,
-            override_mode: "auto".to_string(),
-            reasons: Vec::new(),
-            metrics: ApproachGateMetrics::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -244,58 +225,6 @@ pub struct ApproachFinding {
     pub steelman_defense_considered: ApproachSteelmanDefense,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UiFinding {
-    pub id: String,
-    pub kind: String, // "console_error" | "page_error" | "failed_request" | "horizontal_overflow" | "clipped_control" | "low_contrast" | a togi rule such as "stray-divider"
-    pub severity: String,
-    pub route: String,
-    pub viewport: String,
-    pub summary: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub selector: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub details: Option<String>,
-    /// `path:line` in the repository, known for togi findings only.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
-}
-
-/// What togi looked at in the head. Defects the base already has are only counted.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TogiMeta {
-    pub status: String, // "skipped_no_ui_changes" | "skipped_by_flag" | "ran"
-    pub states_rendered: usize,
-    pub states_partial: usize,
-    pub states_blank: usize,
-    pub states_failed: usize,
-    pub existing_findings: usize,
-    /// Why the base could not be compared; every finding is then reported.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UiMeta {
-    pub status: String, // "skipped_no_ui_changes" | "skipped_not_configured" | "skipped_by_flag" | "ran"
-    pub routes_checked: usize,
-    pub viewports_checked: usize,
-    /// Present when `.kantei.toml` has a `[togi]` section.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub togi: Option<TogiMeta>,
-}
-
-impl Default for UiMeta {
-    fn default() -> Self {
-        Self {
-            status: "skipped_no_ui_changes".to_string(),
-            routes_checked: 0,
-            viewports_checked: 0,
-            togi: None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RoutingInfo {
     #[serde(default)]
@@ -304,8 +233,6 @@ pub struct RoutingInfo {
     pub critic_effort: String,
     pub falsifier_model: String,
     pub falsifier_effort: String,
-    pub auditor_model: String,
-    pub auditor_effort: String,
     pub service_tier: String,
 }
 
@@ -404,7 +331,6 @@ pub struct ReviewReport {
     pub target: TargetInfo,
     pub routing: RoutingInfo,
     pub verdict: Verdict,
-    pub static_gates: StaticGateReport,
     pub diff_metrics: DiffMetrics,
     pub blocking_findings: Vec<BlockingFinding>,
     pub doc_and_wording_findings: Vec<DocWordingFinding>,
@@ -414,8 +340,6 @@ pub struct ReviewReport {
     pub rejected_findings: Vec<RejectedFinding>,
     pub approach_findings: Vec<ApproachFinding>,
     pub approach_meta: ApproachMeta,
-    pub ui_findings: Vec<UiFinding>,
-    pub ui_meta: UiMeta,
     #[serde(default)]
     pub coverage: CoverageSummary,
     pub usage: UsageSummary,
@@ -426,24 +350,14 @@ pub struct DecisionEntry {
     pub round: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finding_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub external_repro: Option<ExternalRepro>,
     pub file: String,
     pub summary: String,
-    pub outcome: String, // "reported" | "fixed" | "accepted_tradeoff" | "intentional_scope" | "dismissed_fp" | "superseded"
-    pub had_repro: bool,
+    pub outcome: String,
     pub prod_loc_added: usize,
     pub recorded_at: String,
-}
-
-/// Local audit links only. Commands and raw test output are not retained.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExternalRepro {
-    pub test_id: String,
-    pub before_sha: String,
-    pub after_sha: String,
-    pub before_run_id: String,
-    pub after_run_id: String,
+    // Preserve private annotations on existing log entries, never model input.
+    #[serde(flatten)]
+    pub local_metadata: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

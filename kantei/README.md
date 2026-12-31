@@ -14,16 +14,15 @@ asking reviewers to prove and challenge findings:
   contexts, independent of the coding agent's conversation history.
 - **Cross-language context:** Embeds [Kagami](../kagami/README.md) in memory on pinned
   Git revisions for caller tracing, reachability and similarity checks.
-  Pass `--scip` to add compiler-exact index data.
-- **Evidence:** A blocking finding needs a differential reproduction
-  or a reachability trace corroborated by Kagami.
-- **Review stages:** A scoped critic, parallel falsifiers and a
-  subtractive auditor challenge each change. An optional approach
-  challenger looks for simpler designs. A decision log tracks earlier
-  rounds and a circuit breaker limits repeated findings.
-- **Optional UI checks:** On UI changes, `--browser` runs the configured
-  Playwright audit. With `[togi]`, `--static-gates` also builds both
-  revisions and reports new layout defects using [Togi](../togi/README.md).
+- **Evidence:** A blocking finding needs a source trace corroborated by
+  Kagami against the pinned head. A test suggestion is not proof.
+- **Review stages:** Critics look for defects. Falsifiers try to
+  disprove them. Advisory review covers docs, performance, tests,
+  simplifications and project rules. An optional approach challenger
+  looks for simpler designs. A decision log tracks earlier rounds.
+- **Bloat candidates:** Kagami also reports newly dead symbols and
+  duplicates without asking a model. These suggestions do not block
+  a review. Check for dynamic callers before removing code.
 
 ## Installation
 
@@ -73,7 +72,7 @@ matching pair, even if both functions already existed. Check the
 [evidence limits](docs/CONTRACT-cli-and-output.md#offline-evidence)
 before interpreting an empty list.
 
-A full review also requires Bun 1.2.0 or later and credentials for OpenAI
+Model reviews require Bun 1.2.0 or later and credentials for OpenAI
 (`codex login` or `OPENAI_API_KEY`) or Claude (`claude auth login` or
 `ANTHROPIC_API_KEY` with the `claude` CLI on `PATH`).
 
@@ -84,18 +83,13 @@ kantei doctor
 # Run against the default base..HEAD range with the configured backend
 kantei run --format markdown
 
-# Target an explicit range or overlay SCIP indices
+# Target an explicit range
 kantei run --base origin/main --head HEAD --format json
-kantei run --scip index.scip --format markdown
 ```
 
-By default, Kantei checks source citations instead of running tests.
-A repository's `.kantei.toml` alone does not start builds or previews.
-To reproduce the previous behavior, combine these independent options:
-
-- `--verify-repro auto` lets Kantei run targeted reproduction tests.
-- `--static-gates` runs configured checks and applicable Togi builds.
-- `--browser` starts the configured preview and Playwright on UI changes.
+Kantei does not run project code, build the app, execute tests or launch
+browsers. Verify proposed fixes locally or in CI. For layout checks on
+a trusted build, run [Togi](../togi/README.md) separately.
 
 To review a new feature in the latest commit, put its intended outcome
 at the start of a file such as `handoff.md`. For example, “The next shift
@@ -106,14 +100,30 @@ export drops active tickets even if no existing behavior changed:
 kantei run --base HEAD^ --head HEAD --pr-context handoff.md --format markdown
 ```
 
+### Check the design without a full review
+
+Use `kantei challenge` before polishing a large change. It asks whether
+a simpler design could solve the same problem, then checks each proposal
+against the real diff, callers, tests and repository rules.
+
+```sh
+kantei challenge --staged
+kantei challenge --base main --head HEAD --format json
+```
+
+This command skips the correctness and advisory critics, so it can
+assess a change that exceeds the shard limit. It runs even if
+`[approach].mode` is `off`. It reports design alternatives, not a
+correctness verdict. Findings return `0`; a failed assessment returns
+`3`. See the [challenge contract](docs/CONTRACT-cli-and-output.md#standalone-architectural-challenge-kantei-challenge)
+for machine-readable results.
+
 ### Follow-up reviews
 
 Reuse one decision log per change, keeping the base fixed. Store the log
-and [single-test CI results](docs/CONTRACT-cli-and-output.md#external-regression-evidence)
-outside the repository so they cannot enter a working-tree review.
-Kantei checks that the named test failed before the fix and passed
-afterward on the expected revisions, without changing the test file.
-It never executes the commands in the results or assumes a fix is correct.
+outside the repository so it cannot enter a working-tree review.
+Kantei records reported blockers and considers prior decisions when
+checking follow-up findings. It does not import test results.
 
 ```bash
 # First review
@@ -121,30 +131,42 @@ state=$(mktemp -d)
 base=$(git rev-parse origin/main)
 kantei run --base "$base" --decision-log "$state/decisions.json"
 
-# After the fix, save the paired CI results in $state/verification.json
-kantei run --base "$base" --decision-log "$state/decisions.json" \
-  --evidence "$state/verification.json" --verify-repro never
+# After committing the fix
+kantei run --base "$base" --decision-log "$state/decisions.json"
 ```
 
-If a fix expands production code by more than 15% of the previous
-round's additions (at least 20 lines) without a repro for each blocker,
-Kantei still reviews it. On `redesign_required`, read the findings and
-stop automatic fixes. Reassess the root cause and simpler alternatives.
-Repeated reports on the same file without repros for three consecutive
-rounds still stop the next review before inference (`circuit_breaker`).
+If a fix grows production code by more than 15% of the prior blocking
+round's additions (at least 20 lines), Kantei still reviews it. On
+`redesign_required`, read the findings and stop automatic fixes.
+Reassess the root cause and simpler alternatives. Repeated reports on
+the same file for three consecutive rounds stop the next review before
+inference (`circuit_breaker`).
 
 ### Exit Codes
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Clean review, successful plan or evidence, or passing host checks |
+| `0` | Clean review or successful challenge, plan, evidence or doctor |
 | `1` | `blocking`, `redesign_required`, `circuit_breaker` or failed doctor |
 | `2` | Configuration or preflight error |
-| `3` | `incomplete` verdict or runtime/infra error (fail-closed) |
+| `3` | Incomplete review, failed assessment or runtime error |
 
 `kantei plan` prints the [coverage plan](docs/CONTRACT-cli-and-output.md#offline-review-plan)
 even when the diff is too large for review and the command exits with
 code `2`. A warning alone leaves the exit code at `0`.
+
+To diagnose an incomplete review without repeating inference, pass
+`--transcript` when starting `run` or `challenge`. Use a new file outside
+the checkout. For example:
+
+```sh
+state=$(mktemp -d)
+kantei run --base HEAD^ --head HEAD --transcript "$state/review.jsonl"
+```
+
+Find the stage named in the error and inspect its `text` in the
+[transcript](docs/CONTRACT-cli-and-output.md#side-effect-guarantees). This includes malformed responses even with `--no-cache`.
+Keep the file private. Findings can quote repository content.
 
 Evidence is advisory. Candidates still return `0`. If analysis fails,
 the command prints the reason and any usable evidence, then exits with
@@ -161,7 +183,24 @@ coverage incomplete.
 ## Configuration (`.kantei.toml`)
 
 Place an optional `.kantei.toml` at the repository root to set inference
-defaults, tune diff sharding, or configure static gates, Kagami and UI checks.
+defaults, tune diff sharding or configure embedded Kagami analysis.
+
+By default, reviewers see up to 16 KiB of engineering rules from
+`AGENTS.md` and `CLAUDE.md` at the pinned head, from the repository
+root down to directories containing changed files. These rules provide
+evidence, not permission to run commands or change the review format.
+Set `[instructions].enabled = false` to omit this context.
+
+`[approach].mode` controls architectural review during `kantei run`:
+
+- `auto` (default) checks for large or concentrated additions, dense
+  control flow, complex new state with few callers and follow-up growth.
+- `always` requests it on every non-empty review.
+- `off` skips it.
+
+Use `--approach` or `--no-approach` to override the setting once.
+If architectural review fails, check `approach_meta.error` and the
+stage diagnostics. This does not change the correctness verdict.
 
 For example, add this section to use Claude for plain `kantei run` commands:
 
@@ -174,11 +213,14 @@ thinking_effort = "high"
 service_tier = "default"
 ```
 
-All fields are optional. Without an override, the Falsifier and Auditor use
-the primary model. Set `falsifier_model` or `auditor_model` to change them.
-Set `fallback_backend` (or `--fallback-backend`) to automatically retry on an
-alternate provider with its default model/effort/tier if the primary backend
-returns a `429` rate/usage-limit error before any shard completes.
+All fields are optional. The falsifier uses the primary model unless you
+set `falsifier_model`.
+Set `fallback_backend` (or `--fallback-backend`) to retry on another
+provider with its default model, effort and tier. In `run`, every shard
+must have hit a rate limit (`429`). A partial answer, cross-boundary
+candidate or other blocking error prevents the switch. In `challenge`,
+only a rate limit during the initial proposal can trigger a retry.
+A retry uses what remains of the original time budget.
 CLI flags override config values. If `--backend` switches providers, Kantei
 uses the new backend's defaults for any model settings not passed on the CLI.
 Without a configured backend, Kantei defaults to OpenAI.
@@ -199,13 +241,17 @@ See the [CLI contract](docs/CONTRACT-cli-and-output.md#repository-inference-defa
 for config lookup rules. Other optional sections include the following.
 
 ```toml
+[instructions]
+enabled = true
+files = ["AGENTS.md", "CLAUDE.md"]
+max_bytes = 16384
+
 [diff]
 exclude_globs = ["**/generated/**"]
 max_shard_bytes = 65536
 max_truncated_prod_files = 4
 
 [kagami]
-scip_files = ["index.scip"]
 min_confidence = "resolved"
 cross_lang_similar = false
 min_similarity = 0.85
@@ -214,63 +260,27 @@ min_similarity = 0.85
 max_critic_steps = 24
 max_xbound_steps = 36
 timeout_secs = 420
-# Defaults to min(300, timeout_secs), or --timeout-secs when explicit.
-static_gates_timeout_secs = 300
-
-[[static_gates.checks]]
-name = "unit-tests"
-command = "cargo test"
-paths = ["src/**"]
-timeout_secs = 120
-blocking = true
-
-[ui]
-command = "bun run dev"
-ready_url = "http://127.0.0.1:5173"
-ready_timeout_secs = 30
-routes = ["/"]
-
-[togi] # needs togi on PATH
-dir = "web" # defaults to the repository root
-command = """bun install --frozen-lockfile && \
-  bunx storybook build -o storybook-static"""
-build = "storybook-static"
-source = "src"
 ```
 
 ## Limits & Side Effects
 
 - **Git snapshots leave the checkout and index unchanged.** With
-  `--staged` or `--working-tree`, `plan`, `evidence`, and `run` create
-  unreferenced Git objects using a temporary index. Git applies its
-  usual clean filters when staging working files.
-- **Isolated repro, UI & static-gate execution:** Local runs use locked
-  worktree paths under `./.worktrees/` when gitignored, otherwise under
-  `$XDG_CACHE_HOME/kantei/worktrees/`. Kantei removes each checkout and
-  its Git registration before unlocking the path. External caches and
-  symlink targets survive; files inside the checkout do not.
-  Local Rust repros keep at most one persistent Cargo target directory
-  per repository (`git-common-dir`) in
-  `$XDG_CACHE_HOME/kantei/repro-targets/` (default
-  `~/.cache/kantei/repro-targets/`); concurrent overflow slots are
-  disposable and deleted on drop. Kantei also prunes target dirs for
-  deleted repos, slots unused for 7 days, and least-recently-used slots
-  above 4 GiB (configurable via `KANTEI_REPRO_CACHE_MAX_BYTES`).
-  In CI (`--sandbox auto` with `CI=true/1`, or `--sandbox container`),
-  repro verification and static gates run in ephemeral `--network none`
-  Docker containers. UI audits and `[togi]` builds always run on the host.
-  Passing static gates are cached per `head_sha` and `PATH` for 30 minutes
-  unless you use `--no-cache`. The `--timeout-secs` review budget starts
-  after Stage 0, sharding and Kagami analysis. Preflight adds to total
-  elapsed time.
-  Blocking critics get the first available inference slots. Falsifiers
-  and repro attempts share the remaining review time.
+  `--staged` or `--working-tree`, `plan`, `evidence`, `challenge` and
+  `run` create unreferenced Git objects using a temporary index. Git
+  applies its usual clean filters when staging working files.
+- **Stage cache:** Completed reviewer results can be reused for identical
+  inputs under `$XDG_CACHE_HOME/kantei/stages` (default
+  `~/.cache/kantei/stages`). Use `--no-cache` to bypass it.
+  `challenge` does not use these checkpoints.
+- **Review budget:** `--timeout-secs` starts after sharding and Kagami
+  analysis. Blocking critics get the first inference slots. Falsifiers
+  use the remaining review time.
 - **Not a style linter or auto-merger:** Formatting, lint rules and merge
   decisions stay outside the LLM review stages.
 
 ## Development Workflow
 
-Run `just check kantei` to verify the runtime bundles, TypeScript and
+Run `just check kantei` to verify the runtime bundle, TypeScript and
 Rust. See the [workspace guide](../CONTRIBUTING.md) for the Bun pin and instructions
 for rebuilding the embedded runtime.
 
@@ -278,10 +288,10 @@ for rebuilding the embedded runtime.
 
 - [SPEC-0001: Product & Architecture](docs/SPEC-0001-product-and-architecture.md)
 - [SPEC-0002: Approach Challenger Pipeline](docs/SPEC-0002-approach-challenger.md)
-- [SPEC-0003: `kantei doctor` & Browser UI/UX Phase](docs/SPEC-0003-doctor-and-browser-ui.md)
+- [SPEC-0003: `kantei doctor`](docs/SPEC-0003-doctor-and-browser-ui.md)
 - [CONTRACT: CLI & Output Schema](docs/CONTRACT-cli-and-output.md)
 - [ADR-0001: Critic/Falsifier Model Routing & Independence](docs/ADR-0001-critic-falsifier-routing.md)
-- [ADR-0002: Repro Sandboxing & Polyglot Test Discovery](docs/ADR-0002-repro-sandboxing-and-execution.md)
+- [ADR-0004: Read-only review](docs/ADR-0004-read-only-review-cutover.md)
 - [ADR-0003: Rust Core + TypeScript Inference Sidecar with Read-Only Code Mode](docs/ADR-0003-runtime-split-and-code-mode.md)
 - [BENCHMARK: Golden Calibration Suite (v0.1)](docs/BENCHMARK-golden-suite.md)
 - [INVESTIGATION: Mekugi Devin Findings Audit](docs/INVESTIGATION-mekugi-devin-findings.md)

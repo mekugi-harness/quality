@@ -11,6 +11,11 @@ import {
 } from './claude_backend.ts';
 import type { ClaudeProviderConfig, StartMessage } from './provider.ts';
 
+const schema = {
+  type: 'object', additionalProperties: false,
+  properties: { ok: { type: 'boolean' } }, required: ['ok'],
+};
+
 test('normalizeClaudeUsage sums uncached, cache_read, and cache_creation into total input_tokens', () => {
   const normalized = normalizeClaudeUsage({
     input_tokens: 1_200,
@@ -83,11 +88,12 @@ test('buildClaudeQueryOptions enforces read-only lockdown, fastMode, and env', (
   const start: StartMessage = {
     config,
     instructions: 'kantei system prompt',
+    response_schema: schema,
     user_input: 'diff payload',
     tools: [{ name: 'read_file' }],
-    allow_tool_calls: true,
     cache_key: 'kantei-abc-s0',
     max_steps: 12,
+    exec_description: 'Read evidence',
     final_prompt: 'Emit final JSON',
   };
   const dummyServer = createSdkMcpServer({
@@ -102,6 +108,7 @@ test('buildClaudeQueryOptions enforces read-only lockdown, fastMode, and env', (
   const abortController = new AbortController();
   const opts = buildClaudeQueryOptions(start, config, dummyServer, abortController);
 
+  expect(opts.outputFormat).toEqual({ type: 'json_schema', schema });
   expect(opts.tools).toEqual([]);
   expect(opts.settingSources).toEqual([]);
   expect(opts.permissionMode).toBe('dontAsk');
@@ -132,12 +139,13 @@ test('buildClaudeQueryOptions omits fastMode, MCP server, and allowedTools for t
   };
   const start: StartMessage = {
     config,
-    instructions: 'auditor system prompt',
+    instructions: 'system prompt',
+    response_schema: schema,
     user_input: 'diff payload',
     tools: [],
-    allow_tool_calls: false,
-    cache_key: 'kantei-abc-auditor',
+    cache_key: 'kantei-abc-s0',
     max_steps: 2,
+    exec_description: 'Read evidence',
     final_prompt: 'Emit final JSON',
   };
   const opts = buildClaudeQueryOptions(start, config, undefined, new AbortController());
@@ -149,43 +157,6 @@ test('buildClaudeQueryOptions omits fastMode, MCP server, and allowedTools for t
   expect(opts.mcpServers).toBeUndefined();
   expect(opts.settings).toBeUndefined();
   expect(opts.persistSession).toBe(false);
-  expect(opts.maxTurns).toBe(2);
-});
-
-test('buildClaudeQueryOptions preserves MCP server, allowedTools, and PreToolUse hook when allow_tool_calls is false with tools', () => {
-  const config: ClaudeProviderConfig = {
-    backend: 'claude',
-    claude_executable: '/usr/local/bin/claude',
-    model: 'opus',
-    service_tier: 'default',
-    thinking_effort: 'high',
-    timeout_ms: 60_000,
-  };
-  const start: StartMessage = {
-    config,
-    instructions: 'kantei system prompt',
-    user_input: 'diff payload',
-    tools: [{ name: 'read_file' }],
-    allow_tool_calls: false,
-    cache_key: 'kantei-abc-s0',
-    max_steps: 2,
-    final_prompt: 'Emit final JSON',
-  };
-  const dummyServer = createSdkMcpServer({
-    name: 'kantei',
-    alwaysLoad: true,
-    tools: [
-      tool('exec', 'exec', { code: z.string() }, async () => ({
-        content: [{ type: 'text', text: 'ok' }],
-      })),
-    ],
-  });
-  const preHook = async () => ({});
-  const opts = buildClaudeQueryOptions(start, config, dummyServer, new AbortController(), preHook);
-
-  expect(opts.allowedTools).toEqual(['mcp__kantei__exec']);
-  expect(opts.mcpServers).toEqual({ kantei: dummyServer });
-  expect(opts.hooks?.PreToolUse?.[0]?.hooks).toEqual([preHook]);
   expect(opts.maxTurns).toBe(2);
 });
 
@@ -222,7 +193,10 @@ rl.on('line', line => {
       duration_api_ms: 4,
       num_turns: 1,
       result: '',
-      structured_output: { ok: true },
+      structured_output: {
+        ok: process.argv.some(arg => arg.startsWith('--json-schema=') &&
+          JSON.parse(arg.slice('--json-schema='.length)).properties.ok.type === 'boolean'),
+      },
       stop_reason: 'end_turn',
       total_cost_usd: 0,
       usage: { input_tokens: 100, cache_read_input_tokens: 400, cache_creation_input_tokens: 0, output_tokens: 25 },
@@ -249,11 +223,12 @@ rl.on('line', line => {
         timeout_ms: 15_000,
       },
       instructions: 'system prompt',
+      response_schema: schema,
       user_input: 'hello',
       tools: [],
-      allow_tool_calls: false,
       cache_key: 'test-key',
       max_steps: 2,
+      exec_description: 'Read evidence',
       final_prompt: 'Emit final JSON',
     };
 
@@ -354,7 +329,7 @@ setInterval(() => {}, 10_000);
     }
     expect(alive).toBe(false);
 
-    // 3. Fake claude CLI with allow_tool_calls=true and max_steps=1 verifying real SDK
+    // 3. Fake claude CLI with max_steps=1 verifying real SDK
     // PreToolUse hook_callback ordering: 2 parallel calls in turn 1 allowed, turn 2 denied.
     const fakeClaudeHooks = path.join(tmpDir, 'fake-claude-hooks');
     await writeFile(
@@ -463,7 +438,6 @@ rl.on('line', line => {
       ...startPayload,
       config: { ...startPayload.config, backend: 'claude', claude_executable: fakeClaudeHooks },
       tools: [{ name: 'read_file' }],
-      allow_tool_calls: true,
       max_steps: 1,
     };
     const hooksProc = Bun.spawn(['bun', '--no-env-file', bundlePath], {
@@ -491,94 +465,6 @@ rl.on('line', line => {
         ['req_tu_2', 'allow'],
         ['req_tu_3', 'deny'],
       ],
-    });
-
-    // 4. Fake claude CLI with allow_tool_calls=false and non-empty tools keeps MCP + PreToolUse
-    // registered for cache parity, denies tool calls, and returns budget_exhausted=false.
-    const fakeClaudeDisabledTools = path.join(tmpDir, 'fake-claude-disabled-tools');
-    await writeFile(
-      fakeClaudeDisabledTools,
-      `#!/usr/bin/env bun
-import { createInterface } from 'node:readline';
-const rl = createInterface({ input: process.stdin });
-let hookCallbackId = '';
-let hasMcpConfig = false;
-rl.on('line', line => {
-  if (!line.trim()) return;
-  const msg = JSON.parse(line);
-  if (msg.type === 'control_request' && msg.request?.subtype === 'initialize') {
-    const preHooks = msg.request?.hooks?.PreToolUse ?? [];
-    hookCallbackId = preHooks[0]?.hookCallbackIds?.[0] ?? '';
-    hasMcpConfig = Boolean(msg.request?.sdkMcpServers?.includes?.('kantei') || hookCallbackId);
-    process.stdout.write(JSON.stringify({
-      type: 'control_response',
-      response: { subtype: 'success', request_id: msg.request_id, response: {} },
-    }) + '\\n');
-  } else if (msg.type === 'user') {
-    process.stdout.write(JSON.stringify({
-      type: 'control_request',
-      request_id: 'req_disabled',
-      request: {
-        subtype: 'hook_callback',
-        callback_id: hookCallbackId,
-        input: { hook_event_name: 'PreToolUse', tool_name: 'mcp__kantei__exec', tool_input: {}, tool_use_id: 'tu_disabled' },
-      },
-    }) + '\\n');
-  } else if (msg.type === 'control_response') {
-    const dec = msg.response?.response?.hookSpecificOutput?.permissionDecision;
-    process.stdout.write(JSON.stringify({
-      type: 'result',
-      subtype: 'success',
-      is_error: false,
-      duration_ms: 5,
-      duration_api_ms: 4,
-      num_turns: 2,
-      result: JSON.stringify({ hasMcpConfig, dec }),
-      stop_reason: 'end_turn',
-      total_cost_usd: 0,
-      usage: { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 5 },
-      modelUsage: {},
-      permission_denials: [],
-      uuid: '00000000-0000-0000-0000-000000000013',
-      session_id: 'disabled-tools-session',
-    }) + '\\n');
-    rl.close();
-    process.exit(0);
-  }
-});
-`,
-    );
-    await chmod(fakeClaudeDisabledTools, 0o755);
-
-    const disabledPayload: StartMessage = {
-      ...startPayload,
-      config: { ...startPayload.config, backend: 'claude', claude_executable: fakeClaudeDisabledTools },
-      tools: [{ name: 'read_file' }],
-      allow_tool_calls: false,
-      max_steps: 2,
-    };
-    const disabledProc = Bun.spawn(['bun', '--no-env-file', bundlePath], {
-      cwd: tmpDir,
-      stdin: 'pipe',
-      stdout: 'pipe',
-      stderr: 'pipe',
-    });
-    disabledProc.stdin.write(JSON.stringify(disabledPayload) + '\n');
-    disabledProc.stdin.flush();
-
-    const disabledStdout = await new Response(disabledProc.stdout).text();
-    const disabledExit = await disabledProc.exited;
-    expect(disabledExit).toBe(0);
-    const disabledEvents = disabledStdout
-      .trim()
-      .split('\n')
-      .filter(Boolean)
-      .map(line => JSON.parse(line));
-    const disabledResult = disabledEvents.find(e => e.type === 'result');
-    expect(disabledResult?.budget_exhausted).toBe(false);
-    expect(JSON.parse(disabledResult.text)).toEqual({
-      hasMcpConfig: true,
-      dec: 'deny',
     });
   } finally {
     await rm(tmpDir, { recursive: true, force: true });

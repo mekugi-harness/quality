@@ -83,16 +83,6 @@ kagami similar --path src/changed.rs     # indexes full repo, focuses pairs
 kagami similar --cross-lang --strict-literals --no-docs --format json
 ```
 
-### Compiler-Exact SCIP Overlay
-
-Pass one or more SCIP index files (`.scip` protobuf or `.scip.json`) with the
-global `--scip` flag to overlay compiler-exact edges (`Confidence::Exact`):
-
-```bash
-kagami --scip index.scip blast-radius kagami/src/main.rs main
-kagami --scip go.scip --scip rust.scip.json dead
-```
-
 ### As a Rust Library
 
 Depend on `kagami` with `default-features = false` to omit the `cli` (`clap`)
@@ -149,7 +139,6 @@ per-parse `parse_timeout_micros`). Run `analyze_blast_radius`, `analyze_dead`
   parser versions, entries unused for 14 days, and least-recently-used
   entries above its size budgets (512 MiB for `checkouts/`, 256 MiB for
   `shared/`).
-- `--scip <path>`: Repeatable SCIP index file (`.scip` or `.scip.json`).
 - `--format <md|json>`: Output format (default: `md`). Markdown locations use
   `file:start-end` for multiline symbols and `file:line` for single-line
   symbols; JSON output includes `span` (`span_a`/`span_b` for `similar`).

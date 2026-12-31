@@ -1,108 +1,71 @@
-# ADR-0001: Critic, Falsifier, and Subtractive Auditor Model Routing & Independence
+# ADR-0001: Critic and falsifier routing and independence
 
-> **Status:** Proposed
-> **Date:** 2026-11-27
-> **Context:** [SPEC-0001](SPEC-0001-product-and-architecture.md), [CLI contract](CONTRACT-cli-and-output.md),
-> [Mekugi Devin findings](INVESTIGATION-mekugi-devin-findings.md) and blind review safeguards.
+> **Status:** Implemented as amended by [ADR-0004](ADR-0004-read-only-review-cutover.md).
+> **Date:** 2026-11-27 (amended 2026-12-31)
 
-## 1. Context & Problem
+## 1. Context
 
-Empirical auditing of 616 Devin inline review threads across 52 `mekugi` PRs showed that single-stage adversarial review suffers from three structural failure modes:
+The [audit of 616 review threads](INVESTIGATION-mekugi-devin-findings.md) found that local control flow
+produced much more noise than cross-file contract or security findings.
+A reviewer asked to check its own work tends to defend the finding.
+Reviewers without context about earlier fixes can also contradict prior
+decisions. More model calls alone do not solve either problem.
 
-1. **Correlated blind spots and rubber-stamping:** When the same model and session both proposes a defect and evaluates whether it is worth blocking on, it rationalizes speculative edge cases rather than disproving them (e.g., `local_control_flow` produced 33.3% noise/bloat and `speculative_assumption` produced 100% noise).
-2. **Multi-push self-contradiction:** Stateless reviewers with zero memory of prior rounds repeatedly flagged the side effects of their own previous-round fixes (observed in `mekugi` PRs `#31`, `#37`, `#54`, `#58`, and `#82`).
-3. **Host runtime differences:** Not every provider CLI is installed
-   on every host. Route stages through provider adapters that use
-   direct APIs or configured CLI wrappers.
+## 2. Decision
 
-This ADR defines how the **Scoped Critic**, **Skeptical Falsifier**, and **Subtractive Auditor** are routed, isolated, budgeted, and calibrated so that precision stays high while defensive bloat stays near zero.
+Use one backend per review. Each stage receives a fresh role and task,
+not another reviewer's conversation. Reuse the common input prefix and
+provider cache where possible. Different providers are not required
+for independence.
 
-## 2. Decision: Cross-Model Routing & Fresh-Context Independence
+The built-in OpenAI default is `gpt-6.3-astra` at medium effort and fast
+tier. The Claude default is `opus` at high effort and default tier.
+The falsifier uses the primary model unless overridden. The challenger
+uses the primary model for both stages. See the [inference settings](CONTRACT-cli-and-output.md#repository-inference-defaults)
+for profile and repository defaults.
 
-### 2.1 Heterogeneous Model Family Separation (Default)
+Do not switch providers merely because credentials exist. An explicit
+fallback can retry a review only if every shard hit a rate limit and
+there are no other blocking errors or retained candidates. A standalone
+challenge can switch on a rate limit during its proposal stage. The
+original deadline applies. Report the actual backend and model settings.
 
-- **Critic and Falsifier MUST use different model families by default** whenever credentials for at least two providers are configured (for example, an OpenAI reasoning model as Critic and an Anthropic Claude model as Falsifier, or the inverse).
-- **Rationale:** Cross-family routing breaks correlated hallucination modes (e.g., identical misreadings of Rust borrow/lifetime boundaries or shell-quoting edge cases) and prevents stylistic self-agreement during falsification.
+## 3. Stage inputs
 
-### 2.2 Same-Family Degraded Mode (Explicit Fallback)
+All reviewers receive [shared rules](../prompts/shared.md), bounded engineering conventions
+from the pinned head and [read-only Code Mode](ADR-0003-runtime-split-and-code-mode.md).
 
-- When only one provider is configured, `kantei` MAY run Critic and Falsifier on the same model family **only if**:
-  1. Every stage executes in a **fresh, zero-history context** (no shared thread, system prompt, or scratchpad).
-  2. The Falsifier receives an inverted adversarial framing (*"assume the candidate finding is a false positive and attempt to disprove it"*).
-  3. Output metadata records `routing.independence = "same_family_degraded"` so offline calibration never pools degraded runs with cross-family runs.
+- [Shard](../prompts/blocking.md) and [cross-boundary](../prompts/cross-boundary.md) critics see source changes, caller evidence and
+  a task excerpt. The intended task helps detect omissions in a new
+  feature. Critics do not receive earlier decisions or peer drafts.
+- [Falsifiers](../prompts/falsifier.md) evaluate one candidate per invocation. They see the full
+  task context and prior correctness decisions, not sibling candidates.
+- The [advisory critic](../prompts/advisory.md) can check existing helpers and boundaries against
+  source, documentation, tests, project rules and deterministic Kagami
+  candidates. It does not adjudicate blockers.
+- The [Approach Challenger](SPEC-0002-approach-challenger.md) separates proposing an alternative without
+  raw diff hunks from defending the current design with the diff.
 
-### 2.3 Subtractive Auditor Independence
+## 4. Proof and budgets
 
-- The **Subtractive Auditor** runs in its own fresh, read-only context after static analysis (`kagami dead --format json` and `kagami similar --format json`).
-- It MAY share the Falsifier's model family (or a cheaper fast-tier model) because its output is strictly non-blocking (`bloat_candidates`) and cannot promote or suppress `blocking_findings`.
+Deduplicate candidates before falsification. Consider at most three
+`local_control_flow` candidates per file. All blocking channels need the
+same proof: a `reachability_trace` corroborated against the pinned head.
+Neither a proposed test nor a project convention suffices on its own.
 
-### 2.4 Read-Only Capability Boundary
-
-Keep judge inputs separate from the critic:
-
-- **Critic and Subtractive Auditor** run with **zero shell, write, web-search, or delegation tools**. They receive only bounded read-only file access (rejecting symlinks, special files, and out-of-root paths) plus precomputed `kagami` JSON payloads.
-- **Falsifier** also has **zero shell execution tools**. It reads source files and emits either a structured rejection or a structured proof proposal (`repro_test` source + target runner hint, or `reachability_trace`). Actual execution of `repro_test` is performed out-of-band by the deterministic harness runner (see `ADR-0002`).
-
-## 3. Context Partitioning & Information Asymmetry
-
-Scoped Critics inspect the `base..head` diff, bounded source reads and
-`kagami` evidence (callers, callees and cross-language bridges). Only
-the blocking critics also get a bounded excerpt of `--pr-context`.
-It tells them what a new feature should accomplish, not whether it works.
-The Falsifier checks each candidate against the full scope and prior
-decisions.
-
-| Stage | Inputs Visible | Explicitly Blinded To | Mandate |
-| --- | --- | --- | --- |
-| **Scoped Critic** | Diff, graph, task | Decisions, peer drafts | Candidates |
-| **Skeptical Falsifier** | `base..head` diff, `kagami blast-radius --format json`, `--pr-context` (intent, non-goals, intentional deprecations, stacked-PR boundaries), `--decision-log`, **one candidate finding at a time** | Critic chain-of-thought, Critic model identity, other candidate findings in the same round | Disprove the candidate first; only if falsification fails, produce a concrete `repro_test` or `reachability_trace`. |
-| **Subtractive Auditor** | `base..head` diff, `kagami dead --format json`, `kagami similar --format json`, `diff_metrics` | Critic candidate findings, Falsifier verdicts | Identify deletable/simplifiable code (`bloat_candidates`) with `estimated_loc_saved`. |
-
-### Key Asymmetry Rules
-
-1. **Per-finding Falsifier isolation:** The Falsifier evaluates **one candidate finding per fresh invocation** (parallelizable up to a concurrency cap). Batching all findings into one prompt causes cross-finding anchoring and rubber-stamping.
-2. **Channel-ordered Critic execution:** The Critic executes high-ROI passes first (`cross_file_contract`, `security`, `concurrency_lifecycle`), followed by strictly proof-taxed `local_control_flow` and `ci_build_or_config`. `doc_and_wording` runs in a separate non-blocking channel so wording nits never share a prompt budget or severity scale with blocking bugs.
-
-## 4. Stage-Specific Proof Tax, Budgets & Runaway Guards
-
-### 4.1 Proof Tax by Channel
-
-These channel rules apply to `--verify-repro auto`. The default
-review requires a source trace instead of executing tests.
-The table reflects the 616-thread `mekugi` signal-to-noise audit:
-
-| Channel | Empirical Signal (`mekugi`) | Required Proof to Enter `blocking_findings` | Per-File Candidate Cap (per Round) |
-| --- | --- | --- | --- |
-| `cross_file_contract` | 69.8% bug / 6.4% noise | `repro_test` preferred; `reachability_trace` allowed for cross-runtime wire/RPC boundaries | Uncapped (bounded by stage budget) |
-| `security` | 69.2% bug / 0.0% FP | `repro_test` required for parser/guard/path bugs; `reachability_trace` allowed for TOCTOU/CI/supply-chain | Uncapped |
-| `concurrency_lifecycle` | 58.6% bug / 19.0% noise | `repro_test` (e.g., `go test -race`, barrier test) preferred; `reachability_trace` allowed for non-deterministic OS/PTY/signal races | 5 |
-| `ci_build_or_config` | 37.8% bug / 13.5% noise | Deterministic config/schema failure or concrete workflow `reachability_trace` | 5 |
-| `local_control_flow` | 31.9% bug / 33.3% noise | **`repro_test` mandatory** (no trace fallback except explicitly justified OS/hardware-only paths) | **3** (prevents PR `#31`/`#80` whack-a-mole spirals) |
-| `doc_and_wording` | 4.4% bug / 34.1% noise | Non-blocking channel only; never promoted to `blocking_findings` | 10 |
-
-### 4.2 Token, Turn, and Runaway Budgets
-
-Bound turns, total tokens and repeated errors. Compare normalized error
-signatures to detect repetition:
-
-| Stage | `max_turns` | `max_total_tokens` (default) | `repeated_error_limit` | Wall-Clock Cap |
-| --- | ---: | ---: | ---: | ---: |
-| Scoped Critic (all blocking channels combined) | 12 | 120,000 | 3 | 120 s |
-| Scoped Critic (`doc_and_wording` channel) | 4 | 30,000 | 2 | 45 s |
-| Skeptical Falsifier (per candidate finding) | 8 | 50,000 | 3 | 60 s |
-| Subtractive Auditor | 6 | 60,000 | 2 | 60 s |
-| **Hard Run-Level Cap** | — | **400,000** | — | **300 s** |
-
-- **Fail-closed on budget exhaustion:** If a blocking stage hits its token, turn, stuck-loop, or wall-clock cap before completing, the run MUST emit `verdict: "incomplete"` (exit code `3`) with partial evidence preserved. Unverified candidates are **never** promoted to `blocking_findings` on timeout or budget exhaustion.
-- **Bounded capacity retries:** On transient capacity or 5xx errors,
-  try up to three fresh invocations with backoff (5s, 15s) without
-  silently substituting models.
+The default 420-second review budget begins after preflight. The critic
+deadline defaults to 65% of that time. Falsifiers can use the remaining
+review time. Evidence turn defaults are 24 per shard, 36 for the
+cross-boundary critic, six for advisory and 14 per falsifier. A turn can
+batch source lookups. See the [CLI contract](CONTRACT-cli-and-output.md) for overrides, coverage
+rules, usage counters and verdicts. A missing required assessment means
+`incomplete`, not a clean review.
 
 ## 5. Round-to-Round Decision-Log Schema (`--decision-log`)
 
 Reuse one `kantei.decision-log.v1` file per change. `rounds` counts
-recorded reviews. The latest review pins enable a follow-up to use
-[external regression evidence](CONTRACT-cli-and-output.md#external-regression-evidence).
+recorded reviews. The latest review pins enable net production growth
+comparisons on follow-up rounds (see [ADR-0004](ADR-0004-read-only-review-cutover.md)).
 For example, after a first review with one trace-backed finding:
 
 ```json
@@ -125,7 +88,6 @@ For example, after a first review with one trace-backed finding:
       "file": "src/items.rs",
       "summary": "Export drops empty items",
       "outcome": "reported",
-      "had_repro": false,
       "prod_loc_added": 100,
       "recorded_at": "2026-11-27T00:00:00Z"
     }
@@ -137,65 +99,32 @@ For example, after a first review with one trace-backed finding:
 
 1. **Correctness outcomes:** `reported` (written by Kantei), `fixed`,
    `accepted_tradeoff`, `intentional_scope`, `dismissed_fp`, `superseded`.
-2. **Anti-ping-pong enforcement:** If a Round $N+1$ candidate finding targets the same `file` + `symbol` (or behavioral invariant) and reverses a prior `fixed`, `accepted_tradeoff`, or `intentional_scope` entry, the Falsifier MUST reject it with `rejection_reason: "contradicts_prior_round"` unless `--pr-context` explicitly cites a requirement change superseding `decision_id`.
-3. **Circuit-breaker accounting:** Count distinct rounds per file without
-   an executable repro. Three rounds marked `fixed` anywhere in the log
-   or a `reported` entry in each of the last three rounds stops the next
-   review before inference. A gap resets the report streak. The
-   [growth guard](CONTRACT-cli-and-output.md#4-finding--proof-invariants)
-   instead pauses automatic fixes after review. Only the specific
-   finding with matching evidence gains a repro.
+2. **Earlier decisions:** The Falsifier checks a candidate against the
+   correctness decisions, including `fixed`, `accepted_tradeoff` and
+   `intentional_scope`. A change that reverses a prior decision needs
+   an explicit new requirement in the PR context. Otherwise reject it
+   with `contradicts_prior_round`. Private annotations on existing
+   entries stay in the file but do not enter inference.
+3. **Repeated reports:** A `reported` blocker on the same file in each
+   of the last three completed rounds stops the next review before
+   inference. A gap resets the streak. Multiple findings on one file
+   count once per round. Other outcomes do not count.
+4. **Growth:** The [growth guard](CONTRACT-cli-and-output.md#4-finding--proof-invariants)
+   compares adjacent rounds and can pause fixes after review. It
+   depends on prior blockers, not test results.
 
-## 6. Recommended v0.1 Default Routing Profile & Offline Calibration Plan
+## 6. Calibration and alternatives
 
-### 6.1 v0.1 Default Profile
+Use repeated trials against [pinned cases](BENCHMARK-golden-suite.md) to measure defect recall,
+false positives, decision reversals and net code growth after fixes.
+The original calibration targets were at least 85% recall for known
+P0/P1 contract, security and concurrency defects, at most 2% blocking
+false positives on clean and stacked changes, and no contradictions
+on follow-up reviews. These are evaluation goals, not measured results.
 
-- **Scoped Critic:** High-precision reasoning model (default: OpenAI `gpt-5.4` / reasoning tier, medium-high effort) — strong on cross-file contract analysis and subtle state/concurrency defects.
-- **Skeptical Falsifier:** Distinct model family (default: Anthropic `claude-sonnet-4-6`, upgradeable to `claude-opus-4-6` for P0 security/concurrency escalations) — strong adversarial code reading and concise repro authoring.
-- **Subtractive Auditor:** Fast, low-cost tier (default: Anthropic `claude-sonnet-4-6` or OpenAI `gpt-5.4-mini`), anchored on deterministic `kagami dead` / `kagami similar` JSON.
-- **Explicit configuration:** All three roles are configurable via CLI flags / config file (`--critic-model`, `--falsifier-model`, `--auditor-model`) and recorded verbatim in run metadata for reproducibility.
-
-### 6.2 Offline A/B Calibration Plan (Golden Suite)
-
-Before locking v0.1 defaults or shipping prompt changes, calibrate
-offline with pinned SHAs, repeated trials, unbiased `pass@k`/`pass^k`
-stability and strict provenance:
-
-- **Golden suite slices (from `mekugi` history):**
-  1. *High-signal contract/security/concurrency PRs:* `#40`, `#42`, `#53`, `#78`.
-  2. *Bloat-prone parser/heuristic spiral PRs (multi-round replays):* `#31`, `#34`, `#37`, `#54`, `#80`.
-  3. *Stacked-PR & intentional-deprecation PRs:* `#43`, `#45`.
-  4. *Clean merged PRs:* zero known defects (false-positive control).
-- **Routing arms compared:**
-  - **Arm A (Baseline):** Same-family Critic + Falsifier (fresh context).
-  - **Arm B (Default candidate):** OpenAI Critic + Claude Falsifier.
-  - **Arm C (Swapped cross-family):** Claude Critic + OpenAI Falsifier.
-- **Promotion thresholds:**
-  - $\ge 85\%$ recall on known P0/P1 `cross_file_contract`, `security`, and `concurrency_lifecycle` bugs.
-  - $\le 2\%$ blocking false-positive rate across clean + stacked-PR slices.
-  - $\ge 90\%$ proof verification rate among promoted `blocking_findings`.
-  - **0** self-contradictions across multi-round replays when `--decision-log` is populated.
-  - Net production LoC overhead from harness-approved fixes strictly below single-model baseline on spiral PRs.
-
-## 7. Rejected Alternatives
-
-1. **Single-prompt Critic + Self-Check:** Rejected because a single context cannot reliably falsify its own framing; it collapses into polite restatement of the original finding.
-2. **3+ Model Debate / Majority-Vote Panel:** Rejected due to 3x–5x token cost, high latency, and well-documented sycophantic convergence toward *"add a defensive check just in case."*
-3. **Withholding all intent from the Critic:** A new feature can return
-   a plausible but incomplete result without breaking existing callers.
-   The Critic needs the intended task to spot that omission. It must
-   still check for regressions outside the author's description. Prior
-   decisions stay out of the Critic to avoid biasing that search.
-4. **Coupling routing to one CLI:** The required command may not be
-   on the host's `PATH`. Cross-family routing requires auditable
-   per-stage provider adapters.
-
-## 8. Concrete Invariants
-
-1. **Fresh-context isolation:** No stage ever shares conversation history with another stage or with the coding agent that authored the diff.
-2. **Per-finding falsification:** Every candidate blocking finding is falsified in its own isolated call, never in a shared batch.
-3. **No shell in LLM stages:** Critic, Falsifier, and Subtractive Auditor have zero shell execution tools; repros execute strictly out-of-band via `ADR-0002`.
-4. **Explicit degradation accounting:** Same-family fallback is always labeled `same_family_degraded` and never silently merged with cross-family metrics.
-5. **Fail-closed budgets:** Token, turn, stuck-loop, or timeout exhaustion yields `verdict: "incomplete"` (exit code `3`), never unverified blocking findings.
-6. **Zero ping-pong:** Any candidate contradicting `--decision-log` without a superseding `--pr-context` requirement change is deterministically rejected as `contradicts_prior_round`.
-
+The original design considered cross-provider pairs and majority votes.
+Those approaches require more credentials or inference calls without
+ensuring that reviewers challenge a shared assumption. The current
+design instead isolates the evidence and role for each judgment.
+A single-prompt self-check would lose that separation. Withholding
+task intent entirely would hide missing behavior.

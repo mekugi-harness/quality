@@ -1,6 +1,8 @@
 use crate::auth::{ResolvedAuth, ServiceTier};
 use crate::git;
 use crate::kagami::{BlastQuery, KagamiIndex};
+use crate::prompts;
+use crate::transcript::Transcript;
 use crate::types::{StageDiagnostic, UsageSummary};
 use anyhow::{Context, Result, bail};
 use kagami::graph::blast::Direction;
@@ -76,11 +78,13 @@ impl UsageLedger {
 #[derive(Debug)]
 pub struct RepoReadContext {
     pub usage: UsageLedger,
+    pub transcript: Transcript,
     pub repo: PathBuf,
     pub base_sha: String,
     pub head_sha: String,
     pub kagami: KagamiIndex,
     pub diffs: git::PinnedDiff,
+    pub review_prefix: String,
     runtime: tokio::sync::OnceCell<TempRuntimeFile>,
     tool_slots: Arc<tokio::sync::Semaphore>,
 }
@@ -92,6 +96,8 @@ impl RepoReadContext {
         head_sha: String,
         kagami: KagamiIndex,
         diffs: git::PinnedDiff,
+        review_prefix: String,
+        transcript: Transcript,
     ) -> Self {
         Self {
             repo,
@@ -99,6 +105,8 @@ impl RepoReadContext {
             head_sha,
             kagami,
             diffs,
+            review_prefix,
+            transcript,
             usage: UsageLedger::default(),
             runtime: tokio::sync::OnceCell::new(),
             // All stages share the same allowance, including Promise.all batches.
@@ -149,11 +157,12 @@ struct StartPayload {
     config: RuntimeProviderConfig,
     instructions: String,
     user_input: String,
+    response_schema: Value,
     tools: Vec<RuntimeToolDef>,
-    allow_tool_calls: bool,
     cache_key: String,
     max_steps: usize,
-    final_prompt: String,
+    exec_description: &'static str,
+    final_prompt: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -362,8 +371,8 @@ pub async fn run_stage(
     cfg: &StageConfig,
     ctx: Arc<RepoReadContext>,
     instructions: String,
-    user_input: String,
-    enable_code_mode: bool,
+    mut user_input: String,
+    response_schema: Value,
     profile: ToolProfile,
     cache_key: String,
 ) -> Result<StageOutput> {
@@ -400,11 +409,19 @@ pub async fn run_stage(
     let mut guard = SidecarGuard::new(child);
 
     // Keep tool schema consistent per profile so (instructions + tools) prefix stays cache-identical across stages
+    // Repository text is user evidence. Never give it the authority of a
+    // system message, even in stages with a dedicated system prompt.
+    user_input.insert_str(0, &ctx.review_prefix);
     let start = StartPayload {
         config: build_runtime_provider_config(cfg),
-        instructions, user_input, tools: tool_defs_for_profile(profile),
-        allow_tool_calls: enable_code_mode, cache_key, max_steps: cfg.max_steps,
-        final_prompt: "Turn budget reached. Emit your final strict JSON output now using only the evidence already gathered.".to_string(),
+        instructions,
+        user_input,
+        response_schema,
+        tools: tool_defs_for_profile(profile),
+        cache_key,
+        max_steps: cfg.max_steps,
+        exec_description: prompts::EXEC_DESCRIPTION,
+        final_prompt: prompts::FINAL_PROMPT,
     };
     let start_line = serde_json::to_string(&start)? + "\n";
     stdin.write_all(start_line.as_bytes()).await?;
@@ -564,6 +581,9 @@ pub async fn run_stage(
             stderr_buf.trim()
         )
     })?;
+    ctx.transcript
+        .response(cfg, &start.cache_key, "provider", &text, budget_exhausted)
+        .await;
     Ok(StageOutput {
         text,
         budget_exhausted,
@@ -858,7 +878,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_dispatch_git_diff_and_kagami_blast_radius() {
-        use crate::kagami::{DEFAULT_KAGAMI_TIMEOUT, KagamiAnalysisOptions, KagamiDiffScope};
+        use crate::kagami::{DEFAULT_KAGAMI_TIMEOUT, KagamiDiffScope};
         use std::process::Command as StdCommand;
 
         let dir =
@@ -965,7 +985,7 @@ mod tests {
             head_sha.clone(),
             base_sha.clone(),
             &scope,
-            KagamiAnalysisOptions::default(),
+            crate::config::KagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
         let ctx = RepoReadContext::new(
@@ -974,6 +994,8 @@ mod tests {
             head_sha,
             kagami,
             git::PinnedDiff::default(),
+            String::new(),
+            Transcript::default(),
         );
 
         // Git would also match src/i.ts if [id] were a pathspec character class.

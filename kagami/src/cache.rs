@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const PARSER_VERSION: u32 = 40;
+pub const PARSER_VERSION: u32 = 41;
 
 const CACHE_MAGIC: &[u8; 8] = b"KAGAMI02";
 const MANIFEST_MAGIC: &[u8; 8] = b"KAGAMIM2";
@@ -371,7 +371,7 @@ impl QuerySnapshot {
         }
     }
 
-    // Public snapshots and SCIP expose individual edges. Merge typed and
+    // Public snapshots expose individual edges. Merge typed and
     // ambiguous reads in source order, keeping the first line and confidence.
     pub(crate) fn expand(mut self) -> GraphSnapshot {
         if self.field_groups.is_empty() {

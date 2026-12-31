@@ -78,28 +78,6 @@ fn traces_real_calls_across_files_and_cache_modes() {
     let text = String::from_utf8(md.stdout).unwrap();
     assert!(text.contains("Live · `main` → `load` → `parse`"), "{text}");
     assert!(text.contains("`main.rs:3` · Resolved"));
-
-    fs::write(
-        root.join("index.scip.json"),
-        r#"{"documents":[{"relative_path":"parser.rs","occurrences":[
-        {"range":[0,7,11],"symbol":"scip rust load()","symbol_roles":1},
-        {"range":[0,16,21],"symbol":"scip rust parse()","symbol_roles":0},
-        {"range":[1,3,8],"symbol":"scip rust parse()","symbol_roles":1}
-    ]}]}"#,
-    )
-    .unwrap();
-    let scip = json(
-        root,
-        &[
-            "--scip",
-            "index.scip.json",
-            "dead",
-            "--explain",
-            "parser.rs",
-            "parse",
-        ],
-    );
-    assert_eq!(scip["steps"][2]["confidence"], "exact");
 }
 
 #[test]

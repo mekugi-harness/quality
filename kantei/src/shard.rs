@@ -1,6 +1,6 @@
 use crate::config::DiffConfig;
 use crate::git::{self, ChangedFile};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
@@ -33,10 +33,14 @@ pub struct ShardPlan {
     pub has_schema_or_protocol_changes: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ShardCandidate {
+    // Review provenance comes from the scheduler, never from the provider.
+    #[serde(skip)]
     pub origin_shard_id: Option<usize>,
+    #[serde(skip)]
     pub sort_shard_id: usize,
+    #[serde(skip)]
     pub idx: usize,
     pub channel: String,
     pub category: String,

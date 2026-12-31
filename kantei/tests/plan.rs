@@ -33,25 +33,16 @@ fn pinned_plan_uses_head_markers_and_config_without_executing_checks() {
     run_git(root, &["commit", "-m", "base"]);
     run_git(root, &["checkout", "-b", "topic"]);
     run_git(root, &["rm", "tools/api/old.rs"]);
-    let config = format!(
-        r#"
+    let config = r#"
 [inference]
 backend = "claude"
 [diff]
 exclude_globs = ["skip/**", "tools/api/package.json", ".kantei.toml"]
-[[static_gates.checks]]
-name = "sentinel"
-command = "{sentinel}"
-[ui]
-command = "{sentinel}"
-ready_url = "http://127.0.0.1:5173"
-routes = ["/"]
-"#
-    );
+"#;
     write_files(
         root,
         &[
-            (".kantei.toml", &config),
+            (".kantei.toml", config),
             ("tools/api/package.json", "{}\n"),
             ("tools/api/page.tsx", "private patch text\n"),
             ("skip/example.rs", "skip\n"),

@@ -1,112 +1,77 @@
-# SPEC-0001: Product & Architecture
+# SPEC-0001: Product and architecture
 
-> **Status:** Planned (draft specification; updated with empirical findings from [INVESTIGATION: Mekugi Devin Findings Audit](INVESTIGATION-mekugi-devin-findings.md)).
+> **Status:** Implemented as amended by [ADR-0004](ADR-0004-read-only-review-cutover.md).
 
-## 1. Intent & Problem Statement
+## 1. Purpose
 
-Adversarial LLM code review frequently degrades codebases over 1–3 rounds by introducing defensive bloat:
+Kantei reviews a change independently of the coding session that produced
+it. A review should identify demonstrable defects without rewarding more
+guards, fallback paths or abstractions for hypothetical failures.
 
-1. **Asymmetric incentives:** A prompted reviewer is rewarded for producing findings and pays no penalty for increased complexity or maintenance burden.
-2. **Unverified hypotheticals:** Without caller context or execution checks, reviewers flag failure modes that are impossible under existing module invariants.
-3. **One-way additive ratchet:** Fix passes add guards, abstractions, and fallback paths, while no stage is incentivized to simplify or delete redundant code.
-4. **Multi-round spirals & self-contradiction:** Empirical audit of 616 Devin findings on `mekugi` showed that over 75% of bloat-risk findings clustered in multi-round parser/heuristic whack-a-mole PRs, compounded by zero memory of prior-round trade-offs and blindness to stacked-PR boundaries.
+The [original audit](INVESTIGATION-mekugi-devin-findings.md) found that repeated reviews could make
+the problem worse. Without caller context, a reviewer could ask for checks
+that the caller already performed. Without prior decisions, a later review
+could ask the author to undo the previous fix. Kantei separates proposing
+a defect from trying to disprove it and lets a change carry a decision log.
 
-`kantei` is a standalone diff/worktree review runner whose goal is high defect precision with near-zero defensive bloat.
+## 2. Responsibilities
 
-## 2. Scope, Non-Goals & Boundary with `kagami`
+- **Kantei** pins Git revisions, compares them, prepares review inputs,
+  runs inference, checks proof and reports results. Its reviewers can
+  read the selected revisions but cannot edit files or run commands.
+- **[Kagami](../../kagami/README.md)** owns offline source analysis. Kantei embeds it in memory
+  without its CLI or disk caches. Trees, language bridges and source
+  spans supply evidence, not a compiler's guarantee of reachability.
+- **Developers, agents and CI** build and test changes, reproduce
+  suspected failures and decide what to fix or merge. They can use
+  **[Togi](../../togi/README.md)** separately to check layout on a trusted build.
 
-### In Scope (Planned)
-- Reviewing git diff ranges (`base..head`) and pull requests with fresh, isolated per-stage contexts.
-- Prioritizing high-ROI defect classes: cross-file/cross-language contracts, security boundaries, and concurrency/lifecycle races.
-- Gating blocking findings on reproducible tests or verified reachability traces.
-- Persisting round-to-round review decisions to prevent multi-push self-contradiction.
-- Detecting and surfacing newly introduced defensive bloat, dead code, duplicate helpers, and unnecessary abstractions.
-- Producing machine-readable JSON reports and human-readable summaries.
-- Offline calibration against a golden dataset containing both buggy commits and clean merged PRs.
+Read-only refers to the reviewed checkout and index. See the
+[side-effect guarantees](CONTRACT-cli-and-output.md#side-effect-guarantees) for temporary Git
+objects, local filters, checkpoints and the optional decision log.
 
-### Non-Goals
-- **Replacing deterministic tooling:** Style, formatting, type errors, and standard lint rules belong in static gates run before LLM stages.
-- **Living inside `kagami`:** The two are separate crates in one workspace.
-  Kantei embeds Kagami with `default-features = false` and indexes pinned
-  Git revisions in memory. Kagami stays deterministic and offline.
-  Orchestration, prompts, provider keys, review state and reproduction
-  worktrees belong to Kantei.
-- **Tight coupling to a single agent loop:** The harness runs standalone via CLI so it stays free of coder session bias and can be evaluated independently.
-- **Unbounded autonomous fix loops:** Multi-round self-fixing spirals cause oscillation and bloat; fix loops are capped and opt-in.
-- **Auto-merging PRs:** The harness emits verdicts and evidence; merge authority remains external.
+## 3. Entry points
 
-## 3. Primary User Journeys
+- `plan` previews shard coverage and exclusions without inference.
+- `evidence` reports changed boundaries, newly dead symbols, structural
+  matches and document diagnostics offline. A match is not necessarily
+  new or removable.
+- `challenge` assesses the design without running a correctness review.
+- `run` returns findings, coverage and a correctness verdict.
+- `doctor` checks the [host prerequisites](SPEC-0003-doctor-and-browser-ui.md) for inference.
 
-1. **Local pre-PR check:** A developer runs the harness against `main..HEAD` in a local repo before opening or updating a PR, receiving only verified blocking findings and concrete simplification targets.
-2. **Coding-agent post-implementation hook:** A coding agent finishes a patch, invokes the harness CLI, consumes the JSON output, fixes only proof-backed blocking findings, and optionally trims flagged bloat.
-3. **CI / PR review gate:** CI runs the harness on a PR diff to post high-signal review findings and fail checks only on verified blocking defects.
-4. **Offline harness calibration:** The harness author runs the pipeline against a frozen benchmark of clean and buggy diffs to measure false-positive rate, reproduction rate, and net LoC bloat before shipping prompt or stage changes.
+The first four accept Git refs, a staged or working-tree snapshot, or
+a unified patch. See the [CLI contract](CONTRACT-cli-and-output.md) for examples of report
+fields and exit codes.
 
-## 4. Pipeline Architecture & Rationale
+## 4. Review pipeline
 
-Each stage runs in a fresh context with a narrow, counter-balanced mandate:
+1. Pin the base and head. Build the diff and collect Kagami evidence.
+   Read bounded repository rules from the head. Each model stage starts
+   fresh with [shared instructions](../prompts/shared.md), the rules as evidence, and its
+   own role. Neither repository text nor task context grants new tools.
+2. Blocking critics inspect production shards and cross-file contracts.
+   They check the intended task as well as regressions. A candidate does
+   not count as a finding.
+3. A separate falsifier challenges each candidate against the source,
+   task context and prior decisions. To block, the finding must survive
+   this review and pass source-trace checks at the pinned head. Rejected
+   candidates appear separately.
+4. Kantei reports newly dead symbols and new structural duplicates
+   directly. A tool-equipped advisory critic reviews documentation,
+   hot paths, tests, simplifications and repository rules. These channels
+   cannot promote themselves to blockers.
+5. The optional [Approach Challenger](SPEC-0002-approach-challenger.md) asks whether a simpler design
+   would satisfy the same constraints. In `run` this is advisory even
+   when forced. It can run alongside the critics.
+6. An optional [decision log](ADR-0001-critic-falsifier-routing.md) tracks consecutive reports on the
+   same file and production growth after a blocking round. A hard stop
+   prevents inference. A growth warning instead requests a design
+   reassessment and preserves new findings.
 
-1. **Deterministic Static Gates**
-   - With `--static-gates`, run configured linters, type checkers,
-     tests and race detectors first.
-   - *Rationale:* Prevents LLM reviewers from wasting budget or inventing workarounds for deterministically catchable issues.
+## 5. Evaluation
 
-2. **Boundary-Aware Context Assembly (via embedded `kagami`)**
-   - Indexes pinned Git refs (`head_sha`, then `base_sha` as needed)
-     in memory. It identifies callers, callees, cross-language bridges
-     (`WireContract`, `ExecTarget`, `EnvKey`), newly unreachable code
-     and new document issues. Similarity compares head functions touched
-     by the diff with other head functions. Pairs can predate the change.
-   - [Offline evidence](CONTRACT-cli-and-output.md#offline-evidence)
-     exposes these signals before any model evaluates them.
-   - Attaches explicit PR scope metadata (PR intent, non-goals, intentional deprecations, stacked-PR boundaries) and any persisted prior-round decision log.
-   - *Rationale:* In the 616-thread `mekugi` audit, `cross_file_contract` achieved a 69.8% valid-bug rate (6.4% noise), while missing stacked-PR context drove a large share of false positives.
-
-3. **Scoped Critic (Read-Only, Split Channels)**
-   - For a new feature, checks whether a user or agent can find it,
-     complete the intended task, tell what happened and recover from an
-     ordinary failure. Without explicit intent, relies on the interface,
-     documentation and real callers. Lost work and forced repetition
-     can be defects; interaction preferences are not.
-   - Runs prioritized passes for **cross-file contracts**, **security boundaries**, and **concurrency/lifecycle** before a strictly proof-taxed local control-flow pass.
-   - `0 findings` is the explicit default outcome.
-   - Routes **doc/changelog/wording** checks and **simplification** ideas into separate non-blocking channels so they never dilute blocking defect verdicts.
-   - Speculative future-proofing, style preferences, and internal defensive checks are out of schema.
-
-4. **Skeptical Falsifier & Proof Gate**
-   - A separate, fresh-context stage attempts to **disprove** each candidate blocking finding against:
-     - Caller invariants and boundary validation (from `kagami` blast radius).
-     - Explicit PR scope / intentional deprecation / stacked-PR boundaries.
-     - Persisted prior-round decisions (rejecting findings that contradict an accepted trade-off or a previous round's fix).
-   - Surviving blocking findings must pass a proof gate:
-     - **Default:** Trace the entry point, call path and failing state
-       with source citations checked against the reviewed revision.
-     - **Executable proof:** With `--verify-repro auto` or `always`,
-       verify targeted failing tests in isolation.
-   - Rejected candidates are recorded under `rejected_findings` for calibration and never sent to a fixer.
-
-5. **Subtractive Auditor (Bloat & Simplification Pass)**
-   - Combines deterministic `kagami dead` / `kagami similar` signals with an LLM deletion audit whose sole mandate is to identify code that can be deleted or simplified without breaking invariants (redundant checks, dead branches, speculative wrappers, duplicated helpers).
-
-6. **Diff-Budget & "Stop Patching" Circuit Breaker**
-   - Tracks production net LoC delta (separately from test LoC) and branch/complexity delta across rounds.
-   - External fixers set their own round limits. Kantei reviews one
-     range per invocation and does not run a fix loop.
-   - **Spiral protection:** Repeated unverified rounds on one file
-     halt review. Unverified expansion instead triggers a root-cause
-     assessment and pauses automatic edits. See the
-     [verdict rules](CONTRACT-cli-and-output.md#4-finding--proof-invariants).
-
-## 5. Calibration & Evaluation Strategy
-
-To ensure changes to the harness reduce bloat rather than merely shifting it:
-- Maintain a golden evaluation suite seeded from real `mekugi` PRs containing:
-  - High-signal contract/security/concurrency PRs (e.g., `#40`, `#42`, `#53`, `#78`).
-  - Bloat-prone parser/heuristic spiral PRs (e.g., `#31`, `#34`, `#37`, `#54`, `#80`).
-  - Stacked-PR / intentional-deprecation PRs (e.g., `#43`, `#45`).
-  - Clean merged PRs with zero real defects.
-- Track four primary metrics:
-  - **Defect recall** on known-buggy diffs.
-  - **False-positive rate** on clean and stacked/deprecation PRs (target: near zero blocking findings).
-  - **Proof verification rate** (share of blocking findings backed by a valid repro or verified trace).
-  - **Production LoC / complexity overhead** introduced when applying harness-approved fixes.
+Use pinned diffs to compare defect recall, false positives, valid and
+invalid source citations, reviewer disagreements and resulting code
+growth. Compare latency and token usage, including cached input and
+Code Mode calls. Treat incomplete reviews separately from clean ones.
