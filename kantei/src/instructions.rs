@@ -2,51 +2,7 @@
 use crate::config::InstructionsConfig;
 use crate::git::{self, ChangedFile};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::Stdio;
-
-// Let Git resolve links within the pinned tree. Dangling links, cycles,
-// out-of-tree targets and missing objects never return a blob header.
-fn read_blob(repo: &Path, head: &str, path: &str, limit: usize) -> Option<(String, String)> {
-    if path.contains('\n') {
-        return None; // cat-file's input is one request per line.
-    }
-    let mut child = git::local_command(repo)
-        .args(["cat-file", "--batch", "--follow-symlinks"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let result = (|| {
-        let mut stdout = BufReader::new(child.stdout.take()?);
-        writeln!(child.stdin.take()?, "{head}:{path}").ok()?;
-        let mut header = String::new();
-        stdout.read_line(&mut header).ok()?;
-        let (oid, len) = header.trim_end().split_once(" blob ")?;
-        let size: usize = len.parse().ok()?;
-        let mut bytes = Vec::new();
-        stdout
-            .take(size.min(limit) as u64)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() < size.min(limit) || bytes.contains(&0) {
-            return None;
-        }
-        let text = match std::str::from_utf8(&bytes) {
-            Ok(s) => s,
-            Err(e) if size > limit && e.error_len().is_none() => {
-                std::str::from_utf8(&bytes[..e.valid_up_to()]).ok()?
-            }
-            Err(_) => return None,
-        };
-        Some((oid.to_owned(), text.to_owned()))
-    })();
-    // Closing the pipe stops cat-file on an oversized blob.
-    let _ = child.wait();
-    result
-}
 
 pub fn load(
     repo: &Path,
@@ -77,7 +33,7 @@ pub fn load(
             if remaining == 0 {
                 continue;
             }
-            let Some((oid, mut text)) = read_blob(repo, head, &path, remaining) else {
+            let Some((oid, mut text)) = git::read_blob_prefix(repo, head, &path, remaining) else {
                 continue;
             };
             if text.trim().is_empty() {

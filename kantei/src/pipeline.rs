@@ -1440,28 +1440,12 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let stage_cache = Arc::new(StageCache::new(
         !opts.no_cache && kagami_preflight.diagnostic.status == "ok",
     ));
-    stage_diagnostics.push(kagami_preflight.diagnostic);
+    stage_diagnostics.push(kagami_preflight.diagnostic.clone());
     if let Some(warn_diag) = diff_warning {
         eprintln!("kantei preflight warning: {}", warn_diag.message);
         stage_diagnostics.push(warn_diag);
     }
-    let kagami_dead = Arc::new(
-        kagami_preflight
-            .dead
-            .map(serde_json::to_value)
-            .transpose()?,
-    );
-    let kagami_doc_diagnostics = kagami_preflight
-        .doc_diagnostics
-        .map(serde_json::to_value)
-        .transpose()?;
-    let kagami_similar = Arc::new(
-        kagami_preflight
-            .similar
-            .map(|s| serde_json::to_value(s.pairs))
-            .transpose()?,
-    );
-    let kagami_boundaries = Arc::new(kagami_preflight.boundaries);
+    let kagami_preflight = Arc::new(kagami_preflight);
     let gate_eval = Arc::new(gate_eval);
 
     let pr_context_text = match &opts.pr_context_path {
@@ -1508,7 +1492,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         ));
     }
 
-    let boundaries = kagami_boundaries.as_ref().as_ref();
+    let boundaries = kagami_preflight.boundaries.as_ref();
     let xbound_needed = shards_total >= 2
         || shard_plan.has_schema_or_protocol_changes
         || boundaries.is_some_and(|b| b.symbols_with_bridges > 0);
@@ -1598,7 +1582,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         )
     };
     let mut advisory_evidence = String::new();
-    if let Some(docs) = kagami_doc_diagnostics {
+    if let Some(docs) = &kagami_preflight.doc_diagnostics {
+        let docs = serde_json::to_string(docs)?;
         advisory_evidence.push_str(&format!("\n\nKagami doc health diagnostics:\n{docs}"));
     }
     if !bloat_candidates.is_empty() {
@@ -1962,9 +1947,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             let prod_added = metrics.prod_lines_added;
             let approach_mode = opts.approach_mode;
             let gate_eval_owned = Arc::clone(&gate_eval);
-            let kbound_owned = Arc::clone(&kagami_boundaries);
-            let kdead_owned = Arc::clone(&kagami_dead);
-            let ksim_owned = Arc::clone(&kagami_similar);
+            let evidence = Arc::clone(&kagami_preflight);
             async move {
                 if gate_eval_owned.decision.triggered {
                     let outcome = approach::run_approach_pipeline(
@@ -1975,9 +1958,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         read_ctx,
                         &pr_ctx,
                         &gate_eval_owned,
-                        kbound_owned.as_ref().as_ref(),
-                        kdead_owned.as_ref().as_ref(),
-                        ksim_owned.as_ref().as_ref(),
+                        &evidence,
                         round_number,
                         prod_added,
                         run_deadline,

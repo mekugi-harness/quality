@@ -2,7 +2,7 @@ use crate::types::DiffMetrics;
 use anyhow::{Context, Result, bail};
 use kagami::lang::is_test_path;
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,6 +30,53 @@ pub fn local_command(repo: &Path) -> Command {
         // Git before 2.45 ignores GIT_NO_LAZY_FETCH. Deny transport too.
         .env("GIT_ALLOW_PROTOCOL", "");
     cmd
+}
+
+// Let Git resolve links within the pinned tree. Dangling links, cycles,
+// out-of-tree targets and missing objects never return a blob header.
+pub fn read_blob_prefix(
+    repo: &Path,
+    head: &str,
+    path: &str,
+    limit: usize,
+) -> Option<(String, String)> {
+    if path.contains('\n') {
+        return None; // cat-file's input is one request per line.
+    }
+    let mut child = local_command(repo)
+        .args(["cat-file", "--batch", "--follow-symlinks"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let result = (|| {
+        let mut stdout = BufReader::new(child.stdout.take()?);
+        writeln!(child.stdin.take()?, "{head}:{path}").ok()?;
+        let mut header = String::new();
+        stdout.read_line(&mut header).ok()?;
+        let (oid, len) = header.trim_end().split_once(" blob ")?;
+        let size: usize = len.parse().ok()?;
+        let mut bytes = Vec::new();
+        stdout
+            .take(size.min(limit) as u64)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() < size.min(limit) || bytes.contains(&0) {
+            return None;
+        }
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(s) => s,
+            Err(e) if size > limit && e.error_len().is_none() => {
+                std::str::from_utf8(&bytes[..e.valid_up_to()]).ok()?
+            }
+            Err(_) => return None,
+        };
+        Some((oid.to_owned(), text.to_owned()))
+    })();
+    // Closing the pipe stops cat-file on an oversized blob.
+    let _ = child.wait();
+    result
 }
 
 fn checked_output(args: &[&str], out: std::process::Output) -> Result<Vec<u8>> {

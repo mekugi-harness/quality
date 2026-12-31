@@ -5,7 +5,7 @@ use crate::config::{
     DEFAULT_APPROACH_STAGE_TIMEOUT_SECS, DEFAULT_APPROACH_TOTAL_TIMEOUT_SECS,
 };
 use crate::git;
-use crate::kagami::ChangedBoundarySummary;
+use crate::kagami::{ChangedBoundarySummary, DeadFindings, KagamiPreflight, SimilarFindings};
 use crate::pipeline::extract_json_object;
 use crate::prompts;
 use crate::runner::{self, RepoReadContext, StageConfig, ToolProfile};
@@ -14,6 +14,7 @@ use crate::types::{
     ApproachProposedAlternative, ApproachSteelmanDefense, DecisionEntry,
 };
 use anyhow::{Context, Result, bail};
+use kagami::model::{Confidence, SymbolKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -101,11 +102,10 @@ fn is_false(b: &bool) -> bool {
 pub struct DeadScaffoldingItem {
     pub file: String,
     pub symbol: String,
-    pub kind: String,
+    pub kind: SymbolKind,
     pub reason: String,
     pub lines: [usize; 2],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub confidence: Option<String>,
+    pub confidence: Confidence,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -119,88 +119,26 @@ pub struct DeadScaffoldingSummary {
 }
 
 impl DeadScaffoldingSummary {
-    pub fn from_kagami_value(val: &Value) -> Option<Self> {
-        let obj = val.as_object()?;
-        let raw_syms = obj.get("symbols").and_then(Value::as_array);
-        let mut items = Vec::new();
-        if let Some(arr) = raw_syms {
-            for entry in arr {
-                let Some(e) = entry.as_object() else {
-                    continue;
-                };
-                let file = e
-                    .get("file")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let symbol = e
-                    .get("symbol")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                if file.is_empty() && symbol.is_empty() {
-                    continue;
-                }
-                let kind = e
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_string();
-                let reason = e
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unreferenced")
-                    .to_string();
-                let start = e
-                    .get("span")
-                    .and_then(|sp| sp.get("start_line"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as usize;
-                let end = e
-                    .get("span")
-                    .and_then(|sp| sp.get("end_line"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(start as u64) as usize;
-                let confidence = e
-                    .get("confidence")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                items.push(DeadScaffoldingItem {
-                    file,
-                    symbol,
-                    kind,
-                    reason,
-                    lines: [start, end],
-                    confidence,
-                });
-            }
-        }
-        let total_dead = obj
-            .get("total_dead")
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .unwrap_or(items.len());
-        let unreferenced = obj
-            .get("unreferenced")
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .unwrap_or(0);
-        let unreachable_clusters = obj
-            .get("unreachable_clusters")
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .unwrap_or(0);
-        if total_dead == 0 && items.is_empty() {
-            return None;
-        }
-        let truncated = items.len() > 15;
-        items.truncate(15);
-        Some(Self {
-            total_dead,
-            unreferenced,
-            unreachable_clusters,
-            items,
-            truncated,
+    fn from_findings(dead: &DeadFindings) -> Option<Self> {
+        let report = &dead.report;
+        (report.total_dead > 0).then(|| Self {
+            total_dead: report.total_dead,
+            unreferenced: report.unreferenced,
+            unreachable_clusters: report.unreachable_clusters,
+            items: report
+                .symbols
+                .iter()
+                .take(15)
+                .map(|s| DeadScaffoldingItem {
+                    file: s.file.clone(),
+                    symbol: s.symbol.clone(),
+                    kind: s.kind,
+                    reason: s.reason.clone(),
+                    lines: [s.span.start_line, s.span.end_line],
+                    confidence: s.confidence,
+                })
+                .collect(),
+            truncated: dead.truncated || report.symbols.len() > 15,
         })
     }
 }
@@ -225,80 +163,24 @@ pub struct SimilarImplementationsSummary {
 }
 
 impl SimilarImplementationsSummary {
-    pub fn from_kagami_value(val: &Value) -> Option<Self> {
-        let arr = val.as_array()?;
-        if arr.is_empty() {
-            return None;
-        }
-        let mut items = Vec::new();
-        for entry in arr {
-            let Some(e) = entry.as_object() else {
-                continue;
-            };
-            let file_a = e
-                .get("file_a")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let symbol_a = e
-                .get("symbol_a")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let file_b = e
-                .get("file_b")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let symbol_b = e
-                .get("symbol_b")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if file_a.is_empty() && file_b.is_empty() {
-                continue;
-            }
-            let a_start = e
-                .get("span_a")
-                .and_then(|sp| sp.get("start_line"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as usize;
-            let a_end = e
-                .get("span_a")
-                .and_then(|sp| sp.get("end_line"))
-                .and_then(Value::as_u64)
-                .unwrap_or(a_start as u64) as usize;
-            let b_start = e
-                .get("span_b")
-                .and_then(|sp| sp.get("start_line"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as usize;
-            let b_end = e
-                .get("span_b")
-                .and_then(|sp| sp.get("end_line"))
-                .and_then(Value::as_u64)
-                .unwrap_or(b_start as u64) as usize;
-            let score = e.get("score").and_then(Value::as_f64).unwrap_or(0.0);
-            items.push(SimilarImplementationItem {
-                file_a,
-                symbol_a,
-                lines_a: [a_start, a_end],
-                file_b,
-                symbol_b,
-                lines_b: [b_start, b_end],
-                score: (score * 1000.0).round() / 1000.0,
-            });
-        }
-        let total_pairs = items.len();
-        if total_pairs == 0 {
-            return None;
-        }
-        let truncated = items.len() > 10;
-        items.truncate(10);
-        Some(Self {
-            total_pairs,
-            items,
-            truncated,
+    fn from_findings(similar: &SimilarFindings) -> Option<Self> {
+        (!similar.pairs.is_empty()).then(|| Self {
+            total_pairs: similar.total_pairs,
+            items: similar
+                .pairs
+                .iter()
+                .take(10)
+                .map(|p| SimilarImplementationItem {
+                    file_a: p.file_a.clone(),
+                    symbol_a: p.symbol_a.clone(),
+                    lines_a: [p.span_a.start_line, p.span_a.end_line],
+                    file_b: p.file_b.clone(),
+                    symbol_b: p.symbol_b.clone(),
+                    lines_b: [p.span_b.start_line, p.span_b.end_line],
+                    score: (p.score * 1000.0).round() / 1000.0,
+                })
+                .collect(),
+            truncated: similar.truncated || similar.pairs.len() > 10,
         })
     }
 }
@@ -526,21 +408,18 @@ fn collect_repo_primitives(repo: &Path, head_sha: &str) -> RepoPrimitives {
     RepoPrimitives { manifests }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_context_packet(
     ctx: &RepoReadContext,
     pr_context_text: &str,
     gate_eval: &GateEvaluation,
-    kagami_boundaries: Option<&ChangedBoundarySummary>,
-    kagami_dead: Option<&Value>,
-    kagami_similar: Option<&Value>,
+    evidence: &KagamiPreflight,
 ) -> ApproachContextPacket {
     let pr_intent = ApproachPrIntent {
         pr_context: bounded_pr_context(pr_context_text),
         commit_subjects: git::commit_subjects(&ctx.repo, &ctx.base_sha, &ctx.head_sha, 30),
     };
     let file_concentration = gate_eval.file_summaries.iter().take(25).cloned().collect();
-    let changed_symbol_boundaries = kagami_boundaries.cloned().map(|mut b| {
+    let changed_symbol_boundaries = evidence.boundaries.clone().map(|mut b| {
         if b.symbols.len() > 20 {
             b.symbols.truncate(20);
             b.truncated = true;
@@ -549,9 +428,14 @@ fn build_context_packet(
     });
     let kagami_boundary_map = KagamiBoundaryMap {
         changed_symbol_boundaries,
-        dead_scaffolding: kagami_dead.and_then(DeadScaffoldingSummary::from_kagami_value),
-        similar_implementations: kagami_similar
-            .and_then(SimilarImplementationsSummary::from_kagami_value),
+        dead_scaffolding: evidence
+            .dead
+            .as_ref()
+            .and_then(DeadScaffoldingSummary::from_findings),
+        similar_implementations: evidence
+            .similar
+            .as_ref()
+            .and_then(SimilarImplementationsSummary::from_findings),
     };
     // Only a triggered stage needs this inventory. Reuse the eligible paths
     // from the gate rather than carrying a second copy of every addition.
@@ -869,9 +753,7 @@ pub async fn run_approach_pipeline(
     read_ctx: Arc<RepoReadContext>,
     pr_context_text: &str,
     gate_eval: &GateEvaluation,
-    kagami_boundaries: Option<&ChangedBoundarySummary>,
-    kagami_dead: Option<&Value>,
-    kagami_similar: Option<&Value>,
+    evidence: &KagamiPreflight,
     round_number: usize,
     prod_lines_added: usize,
     overall_deadline: Instant,
@@ -889,9 +771,7 @@ pub async fn run_approach_pipeline(
         read_ctx,
         pr_context_text,
         gate_eval,
-        kagami_boundaries,
-        kagami_dead,
-        kagami_similar,
+        evidence,
         round_number,
         prod_lines_added,
         approach_deadline,
@@ -951,9 +831,7 @@ async fn run_approach_inner(
     read_ctx: Arc<RepoReadContext>,
     pr_context_text: &str,
     gate_eval: &GateEvaluation,
-    kagami_boundaries: Option<&ChangedBoundarySummary>,
-    kagami_dead: Option<&Value>,
-    kagami_similar: Option<&Value>,
+    evidence: &KagamiPreflight,
     round_number: usize,
     prod_lines_added: usize,
     approach_deadline: Instant,
@@ -966,14 +844,7 @@ async fn run_approach_inner(
     Vec<DecisionEntry>,
     Vec<String>,
 )> {
-    let mut packet = build_context_packet(
-        &read_ctx,
-        pr_context_text,
-        gate_eval,
-        kagami_boundaries,
-        kagami_dead,
-        kagami_similar,
-    );
+    let mut packet = build_context_packet(&read_ctx, pr_context_text, gate_eval, evidence);
     let packet_json = serialize_bounded_packet(&mut packet, MAX_CONTEXT_PACKET_BYTES)?;
     let stage_timeout_ms = budget.stage_timeout_secs.saturating_mul(1_000);
     let minimum = Duration::from_secs(5);
@@ -1289,10 +1160,10 @@ mod tests {
             .map(|i| DeadScaffoldingItem {
                 file: format!("src/dead_{i}.rs"),
                 symbol: format!("unused_helper_{i}"),
-                kind: "function".to_string(),
+                kind: SymbolKind::Function,
                 reason: "unreferenced".to_string(),
                 lines: [1 + i, 12 + i],
-                confidence: Some("resolved".to_string()),
+                confidence: Confidence::Resolved,
             })
             .collect();
         let similar_items: Vec<SimilarImplementationItem> = (0..15)
@@ -1399,53 +1270,6 @@ mod tests {
         assert_eq!(inv.routes.len(), 1);
         assert!(inv.routes[0].contains("#[get("));
         assert_eq!(inv.public_types.len(), 1);
-    }
-
-    #[test]
-    fn test_kagami_boundary_map_typed_parsing_from_raw_kagami_json() {
-        let dead_val = json!({
-            "total_dead": 2,
-            "unreferenced": 2,
-            "unreachable_clusters": 0,
-            "symbols": [
-                {
-                    "symbol": "stale_helper",
-                    "kind": "function",
-                    "lang": "rust",
-                    "file": "src/util.rs",
-                    "span": { "start_line": 12, "end_line": 20 },
-                    "reason": "unreferenced",
-                    "confidence": "resolved"
-                }
-            ]
-        });
-        let sim_val = json!([
-            {
-                "score": 0.91234,
-                "match_kind": "near",
-                "symbol_a": "parse_a",
-                "file_a": "src/a.rs",
-                "lang_a": "rust",
-                "span_a": { "start_line": 5, "end_line": 25 },
-                "symbol_b": "parse_b",
-                "file_b": "src/b.rs",
-                "lang_b": "rust",
-                "span_b": { "start_line": 10, "end_line": 30 },
-                "ir_nodes_a": 24,
-                "ir_nodes_b": 24,
-                "reason": "similar"
-            }
-        ]);
-        let dead = DeadScaffoldingSummary::from_kagami_value(&dead_val).expect("dead summary");
-        assert_eq!(dead.total_dead, 2);
-        assert_eq!(dead.items.len(), 1);
-        assert_eq!(dead.items[0].symbol, "stale_helper");
-        assert_eq!(dead.items[0].lines, [12, 20]);
-
-        let sim = SimilarImplementationsSummary::from_kagami_value(&sim_val).expect("sim summary");
-        assert_eq!(sim.total_pairs, 1);
-        assert_eq!(sim.items[0].symbol_a, "parse_a");
-        assert_eq!(sim.items[0].score, 0.912);
     }
 
     #[test]

@@ -103,6 +103,16 @@ fn take_requests(dir: &std::path::Path) -> Vec<Value> {
         .collect()
 }
 
+fn approach_packet(request: &Value) -> Value {
+    request["user_input"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|obj| obj.get("kagami_boundary_map").is_some())
+        .expect("missing Approach context packet")
+}
+
 #[test]
 fn project_rules_use_the_pinned_tree_and_scoped_shared_prefix() {
     let repo = fixture(280);
@@ -282,6 +292,7 @@ fn bloat_is_attributed_to_the_change_even_when_advisory_fails() {
                 r#"#!/bin/sh
 IFS= read -r request
 case "$request" in
+  *kantei-approach-a-*) printf '%s\n' "$request" > "$HOME/request-$$"; echo '{"type":"result","text":"{\"candidates\":[]}","tool_calls":0}';;
   *ACTIVE\ STAGE:\ ADVISORY*) cat "$HOME/advisory"; exit;;
   *) echo '{"type":"result","text":"{\"candidates\":[]}","tool_calls":0}';;
 esac
@@ -295,7 +306,23 @@ esac
         "{\"type\":\"error\",\"message\":\"interrupted\"}\n",
     )
     .unwrap();
-    let report = review(&repo, &[], 0);
+    let report = review(&repo, &["--approach"], 0);
+    let packet = approach_packet(&take_requests(dir)[0]);
+    let evidence = &packet["kagami_boundary_map"];
+    assert!(
+        evidence["dead_scaffolding"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["symbol"] == "unused" && s["lines"] == json!([5, 5]))
+    );
+    assert!(
+        evidence["similar_implementations"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["symbol_a"] == "new_copy" || p["symbol_b"] == "new_copy")
+    );
     assert_eq!(report["usage"]["interrupted_calls"], 1);
     let rows = report["bloat_candidates"].as_array().unwrap();
     let dead = rows
