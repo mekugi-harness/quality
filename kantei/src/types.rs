@@ -131,6 +131,15 @@ pub struct UsageSummary {
     pub code_mode_calls: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApproachMode {
+    #[default]
+    Auto,
+    Always,
+    Off,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ApproachGateMetrics {
     pub prod_added_loc: usize,
@@ -138,27 +147,16 @@ pub struct ApproachGateMetrics {
     pub prod_net_loc: isize,
     pub max_file_added_loc: usize,
     pub max_branch_density: f64,
-    pub custom_mechanism_hits: usize,
+    pub structural_mechanism_hits: usize,
     pub surface_expansion_files: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ApproachGateDecision {
     pub triggered: bool,
-    pub override_mode: String, // "auto" | "force_on" | "force_off"
+    pub override_mode: ApproachMode,
     pub reasons: Vec<String>,
     pub metrics: ApproachGateMetrics,
-}
-
-impl Default for ApproachGateDecision {
-    fn default() -> Self {
-        Self {
-            triggered: false,
-            override_mode: "auto".to_string(),
-            reasons: Vec::new(),
-            metrics: ApproachGateMetrics::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

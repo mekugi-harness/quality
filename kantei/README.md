@@ -160,6 +160,16 @@ root down to directories containing changed files. These rules provide
 evidence, not permission to run commands or change the review format.
 Set `[instructions].enabled = false` to omit this context.
 
+`[approach].mode` controls architectural review during `kantei run`:
+
+- `auto` (default) checks for large or concentrated additions, dense
+  control flow, complex new state with few callers and follow-up growth.
+- `always` requests it on every non-empty review.
+- `off` skips it.
+
+Use `--approach` or `--no-approach` to override the setting once.
+If architectural review fails, check `approach_meta.error` and the
+stage diagnostics. This does not change the correctness verdict.
 
 For example, add this section to use Claude for plain `kantei run` commands:
 

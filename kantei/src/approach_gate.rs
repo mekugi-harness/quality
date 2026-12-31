@@ -1,24 +1,8 @@
 use crate::git::{self, ChangedFile};
-use crate::types::{ApproachGateDecision, ApproachGateMetrics};
+use crate::kagami::FileStructure;
+use crate::types::{ApproachGateDecision, ApproachGateMetrics, ApproachMode};
 use serde::Serialize;
-use std::collections::HashSet;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApproachMode {
-    Auto,
-    ForceOn,
-    ForceOff,
-}
-
-impl ApproachMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::ForceOn => "force_on",
-            Self::ForceOff => "force_off",
-        }
-    }
-}
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FileGateSummary {
@@ -35,32 +19,32 @@ pub struct FileGateSummary {
 pub struct GateEvaluation {
     pub decision: ApproachGateDecision,
     pub file_summaries: Vec<FileGateSummary>,
+    pub manifest_changes: Vec<String>,
     pub growth_focus: Option<String>,
 }
 
-// The same production files must feed both gate signals and the bounded
-// surface inventory. Apply the shard exclusions before approach-only rules.
-fn production_changes<'a>(
-    files: &'a [ChangedFile],
-    generated: &HashSet<String>,
-) -> Vec<&'a ChangedFile> {
-    files
-        .iter()
-        .filter(|file| {
-            if file.is_test || file.status == "R100" || generated.contains(&file.path) {
-                return false;
-            }
-            let p = file.path.to_ascii_lowercase();
-            let name = p.rsplit('/').next().unwrap_or(&p);
-            name != "license"
-                && ![".md", ".mdx", ".rst", ".txt", ".snap", ".pb.rs"]
-                    .iter()
-                    .any(|ext| p.ends_with(ext))
-                && !p
-                    .split('/')
-                    .any(|part| matches!(part, "vendor" | "node_modules"))
-        })
-        .collect()
+pub fn is_manifest(path: &str) -> bool {
+    matches!(
+        path.rsplit('/').next(),
+        Some("Cargo.toml" | "package.json" | "go.mod" | "pyproject.toml")
+    )
+}
+
+pub fn is_vendored(path: &str) -> bool {
+    path.split('/')
+        .any(|part| matches!(part, "vendor" | "node_modules" | ".venv"))
+}
+
+// Ignore pure reindentation and line wrapping without normalizing away
+// the token boundaries of a real change.
+fn formatting_only(diff: &str) -> bool {
+    let body = diff.lines().skip_while(|line| !line.starts_with("@@ "));
+    let tokens = |side| {
+        body.clone()
+            .filter_map(move |line| line.strip_prefix(side))
+            .flat_map(str::split_whitespace)
+    };
+    tokens('+').eq(tokens('-'))
 }
 
 pub fn evaluate_gate_for_diff(
@@ -68,31 +52,62 @@ pub fn evaluate_gate_for_diff(
     files: &[ChangedFile],
     diffs: &git::PinnedDiff,
     generated: &HashSet<String>,
+    structure: &HashMap<String, FileStructure>,
     growth_focus: Option<String>,
 ) -> GateEvaluation {
-    if mode == ApproachMode::ForceOff {
+    if mode == ApproachMode::Off {
         return GateEvaluation {
             decision: ApproachGateDecision {
                 triggered: false,
-                override_mode: mode.as_str().to_string(),
+                override_mode: mode,
                 reasons: Vec::new(),
                 metrics: ApproachGateMetrics::default(),
             },
             file_summaries: Vec::new(),
+            manifest_changes: Vec::new(),
             growth_focus,
         };
     }
 
-    let prod_files = production_changes(files, generated);
+    let mut manifest_changes = Vec::new();
+    let mut prod_files = Vec::new();
+    for f in files {
+        if f.is_test || f.status == "R100" || generated.contains(&f.path) || is_vendored(&f.path) {
+            continue;
+        }
+        // Include dependency changes in a triggered packet, not in growth.
+        if is_manifest(&f.path) {
+            manifest_changes.push(f.path.clone());
+            continue;
+        }
+        let name = f
+            .path
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if name == "license"
+            || [
+                ".md", ".mdx", ".rst", ".txt", ".snap", ".pb.rs", ".json", ".toml", ".yaml",
+                ".yml", ".ini", ".cfg",
+            ]
+            .iter()
+            .any(|ext| name.ends_with(ext))
+            || (f.added > 0 && diffs.get(&f.path).is_some_and(formatting_only))
+        {
+            continue;
+        }
+        prod_files.push(f);
+    }
     let prod_added_loc: usize = prod_files.iter().map(|f| f.added).sum();
     let prod_deleted_loc: usize = prod_files.iter().map(|f| f.deleted).sum();
     let prod_net_loc: isize = prod_added_loc as isize - prod_deleted_loc as isize;
     let max_file_added_loc: usize = prod_files.iter().map(|f| f.added).max().unwrap_or(0);
 
-    let mut reasons_set: HashSet<&'static str> = HashSet::new();
+    let mut reasons_set = BTreeSet::new();
     let mut max_branch_density: f64 = 0.0;
-    let mut custom_mechanism_hits: usize = 0;
-    let mut surface_expansion_candidates: Vec<String> = Vec::new();
+    let mut structural_mechanism_hits: usize = 0;
+    let mut surface = HashMap::new();
     let mut file_summaries: Vec<FileGateSummary> = Vec::new();
 
     if prod_added_loc >= 500 {
@@ -100,7 +115,7 @@ pub fn evaluate_gate_for_diff(
     }
 
     for f in &prod_files {
-        let lines: Vec<_> = diffs.added_lines(&f.path).collect();
+        let facts = structure.get(&f.path);
         let mut file_signals: Vec<String> = Vec::new();
 
         // Signal 1: Single-file net-new subsystem concentration
@@ -111,7 +126,10 @@ pub fn evaluate_gate_for_diff(
         }
 
         // Signal 2: High branch density OR stateful enum (>=6 variants) + match/switch loop
-        let branch_tokens: usize = lines.iter().map(|l| git::count_branches(l)).sum();
+        let branch_tokens = facts.map_or_else(
+            || diffs.added_lines(&f.path).map(git::count_branches).sum(),
+            |s| s.branches,
+        );
         let density = if f.added > 0 {
             branch_tokens as f64 / f.added as f64
         } else {
@@ -120,23 +138,24 @@ pub fn evaluate_gate_for_diff(
         if density > max_branch_density {
             max_branch_density = density;
         }
-        let has_state_machine_enum = detect_state_machine_enum(&lines);
+        let has_state_machine_enum = facts.is_some_and(|s| s.large_enum && s.dispatch);
+        let new_state_types = facts.map(|s| s.state_types.clone()).unwrap_or_default();
         if (f.added >= 150 && density >= 0.14) || has_state_machine_enum {
             reasons_set.insert("branch_density");
             file_signals.push("branch_density".to_string());
         }
 
-        // Signal 3: Hand-rolled parser/lexer, low-level OS/FD traversal, or custom infra
-        if f.added >= 60 && detect_custom_mechanism_pattern(&lines) {
-            custom_mechanism_hits += 1;
-            reasons_set.insert("custom_mechanism_pattern");
-            file_signals.push("custom_mechanism_pattern".to_string());
+        // Medium-sized mechanisms need structural evidence, not domain names.
+        if f.added >= 80 && facts.is_some_and(|s| structural_mechanism(s, density)) {
+            structural_mechanism_hits += 1;
+            reasons_set.insert("structural_mechanism");
+            file_signals.push("structural_mechanism".to_string());
         }
 
-        // Collect stateful struct/enum definitions (each with >= 3 fields/variants)
-        let new_state_types = extract_stateful_types(&lines);
-        if f.status == "A" && new_state_types.len() >= 3 {
-            surface_expansion_candidates.push(f.path.clone());
+        if f.status == "A"
+            && let Some(facts) = facts.filter(|s| s.state_heavy())
+        {
+            surface.insert(f.path.as_str(), facts);
         }
 
         file_summaries.push(FileGateSummary {
@@ -150,27 +169,21 @@ pub fn evaluate_gate_for_diff(
         });
     }
 
-    // Signal 4: >= 3 new stateful struct/enum definitions in a new file while changing <= 2 external caller files
-    let external_changed_prod_files = prod_files
-        .len()
-        .saturating_sub(surface_expansion_candidates.len());
-    let surface_expansion_files =
-        if !surface_expansion_candidates.is_empty() && external_changed_prod_files <= 2 {
-            reasons_set.insert("surface_expansion");
-            for summary in &mut file_summaries {
-                if surface_expansion_candidates.contains(&summary.path) {
-                    summary
-                        .triggered_signals
-                        .push("surface_expansion".to_string());
-                }
+    let surface_expansion_files = if narrow_surface(&prod_files, &surface) {
+        reasons_set.insert("surface_expansion");
+        for summary in &mut file_summaries {
+            if surface.contains_key(summary.path.as_str()) {
+                summary
+                    .triggered_signals
+                    .push("surface_expansion".to_string());
             }
-            surface_expansion_candidates.len()
-        } else {
-            0
-        };
+        }
+        surface.len()
+    } else {
+        0
+    };
 
     let mut reasons: Vec<String> = reasons_set.into_iter().map(str::to_string).collect();
-    reasons.sort();
 
     let metrics = ApproachGateMetrics {
         prod_added_loc,
@@ -178,7 +191,7 @@ pub fn evaluate_gate_for_diff(
         prod_net_loc,
         max_file_added_loc,
         max_branch_density: (max_branch_density * 1000.0).round() / 1000.0,
-        custom_mechanism_hits,
+        structural_mechanism_hits,
         surface_expansion_files,
     };
 
@@ -187,17 +200,17 @@ pub fn evaluate_gate_for_diff(
     }
 
     let triggered = match mode {
-        ApproachMode::ForceOff => false,
-        ApproachMode::ForceOn => {
+        ApproachMode::Off => false,
+        ApproachMode::Always => {
             if reasons.is_empty() {
-                reasons.push("forced_by_flag".to_string());
+                reasons.push("forced".to_string());
             }
             true
         }
         // The entire patch may shrink while the latest fix expands.
         ApproachMode::Auto if growth_focus.is_some() => true,
         ApproachMode::Auto => {
-            if prod_added_loc == 0 || (prod_net_loc < 0 && custom_mechanism_hits == 0) {
+            if prod_added_loc == 0 || (prod_net_loc < 0 && structural_mechanism_hits == 0) {
                 reasons.clear();
                 false
             } else {
@@ -211,272 +224,55 @@ pub fn evaluate_gate_for_diff(
     GateEvaluation {
         decision: ApproachGateDecision {
             triggered,
-            override_mode: mode.as_str().to_string(),
+            override_mode: mode,
             reasons,
             metrics,
         },
         file_summaries,
+        manifest_changes,
         growth_focus,
     }
 }
 
-fn detect_state_machine_enum(lines: &[&str]) -> bool {
-    const STATE_KEYWORDS: [&str; 6] = ["State", "Mode", "Token", "Lexer", "Parser", "Phase"];
-    let mut has_big_state_enum = false;
-    let mut has_match_or_switch = false;
-
-    let mut i = 0;
-    while i < lines.len() {
-        let trimmed = lines[i].trim();
-        if trimmed.contains("match ") || trimmed.contains("switch ") || trimmed.contains("switch(")
-        {
-            has_match_or_switch = true;
-        }
-        if let Some(name) = parse_type_decl_name(trimmed, "enum ") {
-            let (members, next_i) = count_brace_block_members(lines, i);
-            if members >= 6 && STATE_KEYWORDS.iter().any(|kw| name.contains(kw)) {
-                has_big_state_enum = true;
-            }
-            i = next_i;
-            continue;
-        }
-        i += 1;
+fn narrow_surface(files: &[&ChangedFile], surface: &HashMap<&str, &FileStructure>) -> bool {
+    if surface.is_empty() {
+        return false;
     }
-    has_big_state_enum && has_match_or_switch
-}
-
-fn detect_custom_mechanism_pattern(lines: &[&str]) -> bool {
-    // Each category fires when >= 2 distinct indicator groups match within that category.
-    let parser_groups: &[&[&str]] = &[
-        &[".as_bytes()"],
-        &[".chars()"],
-        &["peek(", "peek_byte", "peek_char"],
-        &["advance(", "next_byte", "next_char"],
-        &["heredoc", "delimiter"],
-        &[
-            "in_quote",
-            "in_single_quote",
-            "in_double_quote",
-            "skip_quoted",
-            "skip_double_quoted",
-            "escaped",
-        ],
-        &["lexer", "tokenize", "next_token", "scanner"],
-    ];
-    let os_fd_groups: &[&[&str]] = &[
-        &["openat"],
-        &["O_PATH"],
-        &["O_SEARCH"],
-        &["O_NOFOLLOW"],
-        &["readlink"],
-        &["lstat"],
-        &["libc::"],
-        &[
-            "Component::ParentDir",
-            "symlink_metadata",
-            "follow_symlinks",
-        ],
-    ];
-    let cache_groups: &[&[&str]] = &[
-        &["evict", "lru"],
-        &["ttl", "expires_at", "max_entries"],
-        &["eviction", "evict_oldest"],
-    ];
-    let retry_groups: &[&[&str]] = &[
-        &["backoff"],
-        &["max_retries", "retry_after", "retry_count", "retrystate"],
-    ];
-    let framing_groups: &[&[&str]] = &[
-        &["encode_frame", "decode_frame", "wire_frame"],
-        &["frame_header", "frame_len", "magic_bytes"],
-    ];
-
-    let mut categories = [
-        (parser_groups, false, None),
-        (cache_groups, false, None),
-        (retry_groups, false, None),
-        (framing_groups, false, None),
-        (os_fd_groups, true, None),
-    ];
-    for line in lines {
-        let text = line.trim();
-        if text.is_empty() || text.starts_with(['#', '*']) || text.starts_with("//") {
-            continue;
-        }
-        let lower = text.to_ascii_lowercase();
-        for (groups, case_sensitive, first) in &mut categories {
-            let haystack = if *case_sensitive { text } else { &lower };
-            for (j, alternatives) in groups.iter().enumerate() {
-                if *first != Some(j) && alternatives.iter().any(|pat| haystack.contains(pat)) {
-                    if first.is_some() {
-                        return true;
-                    }
-                    *first = Some(j);
-                }
-            }
-        }
+    // Even without graph coverage, the remaining files are an upper bound.
+    if files.len() - surface.len() <= 2 {
+        return true;
     }
-    false
-}
-
-fn extract_stateful_types(lines: &[&str]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < lines.len() {
-        let trimmed = lines[i].trim();
-        let decl = parse_type_decl_name(trimmed, "struct ")
-            .or_else(|| parse_type_decl_name(trimmed, "enum "));
-        if let Some(name) = decl {
-            let (members, next_i) = count_brace_block_members(lines, i);
-            if members >= 3 {
-                out.push(name);
-            }
-            i = next_i;
-            continue;
-        }
-        i += 1;
-    }
-    out
-}
-
-fn parse_type_decl_name(trimmed: &str, keyword: &str) -> Option<String> {
-    if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with('*') {
-        return None;
-    }
-    let idx = trimmed.find(keyword)?;
-    // Ensure keyword is at start or preceded by whitespace (avoid matching identifiers like my_struct)
-    if idx > 0 && !trimmed.as_bytes()[idx - 1].is_ascii_whitespace() {
-        return None;
-    }
-    let after = trimmed[idx + keyword.len()..].trim_start();
-    let name: String = after
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+    let external: HashSet<_> = files
+        .iter()
+        .map(|f| f.path.as_str())
+        .filter(|path| !surface.contains_key(path))
         .collect();
-    if name.is_empty() { None } else { Some(name) }
-}
-
-/// Counts top-level fields/variants inside a { ... } block starting at start_idx.
-/// Returns (member_count, next_index_after_block).
-fn count_brace_block_members(lines: &[&str], start_idx: usize) -> (usize, usize) {
-    let mut brace_depth: i32 = 0;
-    let mut paren_depth: i32 = 0;
-    let mut bracket_depth: i32 = 0;
-    let mut angle_depth: i32 = 0;
-    let mut seen_open = false;
-    let mut members: usize = 0;
-    let mut has_token_in_member = false;
-
-    for (offset, line) in lines[start_idx..].iter().enumerate() {
-        let trimmed = line.trim();
-        let is_comment_or_attr = trimmed.is_empty()
-            || trimmed.starts_with("//")
-            || trimmed.starts_with("/*")
-            || trimmed.starts_with('*')
-            || trimmed.starts_with("#[");
-        if is_comment_or_attr && seen_open {
-            continue;
-        }
-
-        // Strip trailing line comment for member scanning
-        let code = trimmed.split("//").next().unwrap_or(trimmed);
-        for ch in code.chars() {
-            match ch {
-                '{' => {
-                    brace_depth += 1;
-                    seen_open = true;
-                }
-                '}' => {
-                    if brace_depth == 1
-                        && paren_depth == 0
-                        && bracket_depth == 0
-                        && angle_depth == 0
-                        && has_token_in_member
-                    {
-                        members += 1;
-                        has_token_in_member = false;
-                    }
-                    brace_depth -= 1;
-                }
-                '(' if seen_open => {
-                    if brace_depth == 1
-                        && paren_depth == 0
-                        && bracket_depth == 0
-                        && angle_depth == 0
-                    {
-                        has_token_in_member = true;
-                    }
-                    paren_depth += 1;
-                }
-                ')' if seen_open => {
-                    paren_depth = (paren_depth - 1).max(0);
-                }
-                '[' if seen_open => {
-                    if brace_depth == 1
-                        && paren_depth == 0
-                        && bracket_depth == 0
-                        && angle_depth == 0
-                    {
-                        has_token_in_member = true;
-                    }
-                    bracket_depth += 1;
-                }
-                ']' if seen_open => {
-                    bracket_depth = (bracket_depth - 1).max(0);
-                }
-                '<' if seen_open => {
-                    if brace_depth == 1
-                        && paren_depth == 0
-                        && bracket_depth == 0
-                        && angle_depth == 0
-                    {
-                        has_token_in_member = true;
-                    }
-                    angle_depth += 1;
-                }
-                '>' if seen_open => {
-                    angle_depth = (angle_depth - 1).max(0);
-                }
-                ',' | ';'
-                    if seen_open
-                        && brace_depth == 1
-                        && paren_depth == 0
-                        && bracket_depth == 0
-                        && angle_depth == 0 =>
-                {
-                    if has_token_in_member {
-                        members += 1;
-                        has_token_in_member = false;
-                    }
-                }
-                c if seen_open
-                    && brace_depth == 1
-                    && paren_depth == 0
-                    && bracket_depth == 0
-                    && angle_depth == 0
-                    && !c.is_whitespace() =>
-                {
-                    has_token_in_member = true;
-                }
-                _ => {}
+    let mut callers = HashSet::new();
+    for facts in surface.values() {
+        let Some(paths) = &facts.changed_callers else {
+            return false;
+        };
+        for path in paths {
+            if external.contains(path.as_str()) && callers.insert(path) && callers.len() > 2 {
+                return false;
             }
         }
-
-        if seen_open && brace_depth <= 0 {
-            return (members, start_idx + offset + 1);
-        }
-        // Single-line tuple/unit struct/enum without braces
-        if !seen_open && trimmed.ends_with(';') {
-            return (0, start_idx + offset + 1);
-        }
     }
-    (members, lines.len())
+    true
+}
+
+fn structural_mechanism(s: &FileStructure, density: f64) -> bool {
+    let has_state = !s.state_types.is_empty();
+    (density >= 0.14 || s.nested_branches >= 3)
+        && (!s.low_level.is_empty()
+            || (s.loops && (s.dispatch || s.jump || has_state))
+            || (has_state && s.dispatch))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use crate::kagami::parse_changed_file_lines;
 
     fn evaluate_gate(
         mode: ApproachMode,
@@ -498,14 +294,17 @@ mod tests {
                 patch.push_str(&format!("+{line}\n"));
             }
         }
-        evaluate_gate_for_diff(
-            mode,
-            files,
-            &git::PinnedDiff::parse(patch),
-            &generated,
-            None,
-        )
-        .decision
+        let diff = git::PinnedDiff::parse(patch);
+        let structure = added
+            .iter()
+            .filter_map(|(path, lines)| {
+                let changed = parse_changed_file_lines(diff.get(path)?);
+                let facts =
+                    FileStructure::inspect(path, &lines.join("\n"), &changed, Default::default())?;
+                Some((path.clone(), facts))
+            })
+            .collect();
+        evaluate_gate_for_diff(mode, files, &diff, &generated, &structure, None).decision
     }
 
     fn prod_file(path: &str, status: &str, added: usize, deleted: usize) -> ChangedFile {
@@ -598,31 +397,71 @@ mod tests {
     }
 
     #[test]
-    fn test_signal_3_custom_mechanism_patterns() {
-        // Parser/lexer indicators on >= 60 LOC
-        let mut added = HashMap::new();
-        added.insert(
-            "src/rewriter.rs".to_string(),
-            vec![
-                "let bytes = input.as_bytes();".to_string(),
-                "let mut in_single_quote = false;".to_string(),
-            ],
-        );
-        let files = vec![prod_file("src/rewriter.rs", "M", 65, 10)];
-        let d = evaluate_gate(ApproachMode::Auto, &files, &added);
-        assert!(d.triggered);
-        assert!(d.reasons.contains(&"custom_mechanism_pattern".to_string()));
+    fn medium_mechanisms_need_dense_control_flow_and_structure() {
+        let path = "src/engine.rs";
+        let evaluate = |signature: &str, n: usize, branch: &str| {
+            let mut lines = vec![signature.to_owned()];
+            lines.extend(vec![branch.to_owned(); 12]);
+            lines.resize(n, "work();".to_owned());
+            let files = [prod_file(path, "M", n, 120)];
+            evaluate_gate(
+                ApproachMode::Auto,
+                &files,
+                &HashMap::from([(path.to_owned(), lines)]),
+            )
+        };
+        // The structural signal also applies to a net reduction.
+        let dense = "if next { emit(); }";
+        for signature in [
+            "while alive { match input { _ => {} } }",
+            "unsafe { foreign(); }",
+        ] {
+            let gate = evaluate(signature, 80, dense);
+            assert_eq!(gate.reasons, ["structural_mechanism"]);
+            assert!(gate.triggered);
+            assert!(!evaluate(signature, 79, dense).triggered);
+            assert!(!evaluate(signature, 80, "emit();").triggered);
+        }
+        assert!(!evaluate("let mut escaped = input.as_bytes();", 80, dense).triggered);
+    }
 
-        // Low-level syscall indicators even when net LoC < 0
-        let mut syscall_added = HashMap::new();
-        syscall_added.insert(
-            "src/http_resources.rs".to_string(),
-            vec!["unsafe { libc::openat(fd, path, libc::O_PATH | libc::O_NOFOLLOW) }".to_string()],
+    #[test]
+    fn unsupported_syntax_keeps_density_without_inventing_structure() {
+        let path = "src/example.py";
+        let decide = |n| {
+            let files = [prod_file(path, "A", n, 0)];
+            let lines = vec!["if ready: print('unsafe')".to_owned(); n];
+            evaluate_gate(
+                ApproachMode::Auto,
+                &files,
+                &HashMap::from([(path.to_owned(), lines)]),
+            )
+        };
+        assert!(!decide(100).triggered);
+        assert_eq!(decide(150).reasons, ["branch_density"]);
+    }
+
+    #[test]
+    fn configuration_and_rewrapped_code_do_not_count_toward_growth() {
+        let files = [
+            prod_file("Cargo.toml", "M", 600, 0),
+            prod_file("config.yaml", "A", 600, 0),
+            prod_file("src/wrap.rs", "M", 600, 300),
+        ];
+        let diff = git::PinnedDiff::parse(format!(
+            "diff --git a/src/wrap.rs b/src/wrap.rs\n@@ -1,300 +1,600 @@\n{}",
+            "-let item = value;\n+let item =\n+   value;\n".repeat(300),
+        ));
+        let gate = evaluate_gate_for_diff(
+            ApproachMode::Auto,
+            &files,
+            &diff,
+            &HashSet::new(),
+            &HashMap::new(),
+            None,
         );
-        let net_neg = vec![prod_file("src/http_resources.rs", "M", 70, 200)];
-        let d2 = evaluate_gate(ApproachMode::Auto, &net_neg, &syscall_added);
-        assert!(d2.triggered);
-        assert!(d2.reasons.contains(&"custom_mechanism_pattern".to_string()));
+        assert!(!gate.decision.triggered);
+        assert_eq!(gate.decision.metrics.prod_added_loc, 0);
     }
 
     #[test]
@@ -662,15 +501,15 @@ mod tests {
     #[test]
     fn test_override_modes() {
         let small = vec![prod_file("src/lib.rs", "M", 5, 1)];
-        let on = evaluate_gate(ApproachMode::ForceOn, &small, &HashMap::new());
+        let on = evaluate_gate(ApproachMode::Always, &small, &HashMap::new());
         assert!(on.triggered);
-        assert_eq!(on.override_mode, "force_on");
-        assert!(on.reasons.contains(&"forced_by_flag".to_string()));
+        assert_eq!(on.override_mode, ApproachMode::Always);
+        assert_eq!(on.reasons, ["forced"]);
 
         let big = vec![prod_file("src/big.rs", "A", 1000, 0)];
-        let off = evaluate_gate(ApproachMode::ForceOff, &big, &HashMap::new());
+        let off = evaluate_gate(ApproachMode::Off, &big, &HashMap::new());
         assert!(!off.triggered);
-        assert_eq!(off.override_mode, "force_off");
+        assert_eq!(off.override_mode, ApproachMode::Off);
     }
 
     #[test]
@@ -706,7 +545,7 @@ diff --git \"a/src/dir\\tquoted.rs\" \"b/src/dir\\tquoted.rs\"\n\
             vec![
                 "enum A { One, Two, Three }".to_string(),
                 "enum B { Alpha, Beta, Gamma }".to_string(),
-                "struct C { x: u8, y: u8, z: u8 }".to_string(),
+                "enum C { X = 1, Y = 2, Z = 3 }".to_string(),
             ],
         );
         let files = vec![

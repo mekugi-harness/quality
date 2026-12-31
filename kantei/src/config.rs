@@ -1,6 +1,7 @@
 use crate::auth::ServiceTier;
 use crate::backend::Backend;
 use crate::git;
+use crate::types::ApproachMode;
 use anyhow::{Context, Result, bail};
 use kagami::model::Confidence;
 use serde::Deserialize;
@@ -90,8 +91,15 @@ impl Default for InstructionsConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ApproachConfig {
+    #[serde(default)]
+    mode: ApproachMode,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KanteiConfig {
+    pub approach_mode: ApproachMode,
     pub inference: InferenceConfig,
     pub instructions: InstructionsConfig,
     pub diff: DiffConfig,
@@ -101,6 +109,8 @@ pub struct KanteiConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 struct RawKanteiToml {
+    #[serde(default)]
+    approach: ApproachConfig,
     #[serde(default)]
     inference: InferenceConfig,
     #[serde(default)]
@@ -230,6 +240,7 @@ pub fn parse_kantei_config(raw: &str) -> Result<KanteiConfig> {
     };
 
     Ok(KanteiConfig {
+        approach_mode: parsed.approach.mode,
         inference: parsed.inference,
         instructions: parsed.instructions,
         diff,

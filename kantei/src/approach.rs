@@ -1,23 +1,26 @@
-use crate::approach_gate::{FileGateSummary, GateEvaluation};
+use crate::approach_gate::{self, FileGateSummary, GateEvaluation};
 use crate::auth::{ResolvedAuth, ServiceTier};
 use crate::config::{
     BudgetsConfig, DEFAULT_APPROACH_STAGE_A_STEPS, DEFAULT_APPROACH_STAGE_B_STEPS,
     DEFAULT_APPROACH_STAGE_TIMEOUT_SECS, DEFAULT_APPROACH_TOTAL_TIMEOUT_SECS,
 };
 use crate::git;
-use crate::kagami::{ChangedBoundarySummary, DeadFindings, KagamiPreflight, SimilarFindings};
+use crate::kagami::{
+    ChangedBoundarySummary, DeadFindings, FileStructure, KagamiPreflight, SimilarFindings,
+};
 use crate::pipeline::extract_json_object;
 use crate::prompts;
 use crate::runner::{self, RepoReadContext, StageConfig, ToolProfile};
 use crate::types::{
-    ApproachCurrentCost, ApproachEstimatedReduction, ApproachFinding, ApproachMeta,
-    ApproachProposedAlternative, ApproachSteelmanDefense, DecisionEntry,
+    ApproachCurrentCost, ApproachEstimatedReduction, ApproachFinding, ApproachGateDecision,
+    ApproachMeta, ApproachMode, ApproachProposedAlternative, ApproachSteelmanDefense,
+    DecisionEntry, RoutingInfo, StageDiagnostic,
 };
 use anyhow::{Context, Result, bail};
 use kagami::model::{Confidence, SymbolKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -237,11 +240,20 @@ struct StageBResponse {
     refined_reduction: Option<ApproachEstimatedReduction>,
 }
 
+#[derive(Default)]
 pub struct ApproachOutcome {
     pub findings: Vec<ApproachFinding>,
     pub meta: ApproachMeta,
     pub dropped_log_entries: Vec<DecisionEntry>,
-    pub had_error: bool,
+}
+
+impl ApproachOutcome {
+    pub fn diagnostic(&self) -> Option<StageDiagnostic> {
+        self.meta.gate.triggered.then(|| match &self.meta.error {
+            Some(error) => StageDiagnostic::new("approach", "error", error),
+            None => StageDiagnostic::new("approach", "ok", ""),
+        })
+    }
 }
 
 /// Rust-core invariant from SPEC-0002 Section 5:
@@ -319,6 +331,7 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
 fn build_new_surface_inventory<'a>(
     paths: impl Iterator<Item = &'a str>,
     diffs: &git::PinnedDiff,
+    structure: &HashMap<String, FileStructure>,
 ) -> NewSurfaceInventory {
     let mut public_types = Vec::new();
     let mut unsafe_and_syscalls = Vec::new();
@@ -329,54 +342,32 @@ fn build_new_surface_inventory<'a>(
     files.sort();
 
     for path in files {
-        let is_manifest = path.ends_with("Cargo.toml")
-            || path.ends_with("package.json")
-            || path.ends_with("go.mod");
-        for raw in diffs.added_lines(path) {
-            let t = raw.trim();
-            if t.is_empty() || t.starts_with("//") || (t.starts_with('#') && !t.starts_with("#[")) {
-                continue;
+        let lines = diffs.added_lines(path).map(str::trim);
+        if approach_gate::is_manifest(path) {
+            let remaining = 30 - manifest_deltas.len();
+            manifest_deltas.extend(
+                lines
+                    .filter(|s| !s.is_empty() && !s.starts_with('#') && !s.starts_with("//"))
+                    .take(remaining)
+                    .map(|s| format!("{path}: {}", truncate_utf8(s, 120))),
+            );
+            continue;
+        }
+        let Some(facts) = structure.get(path) else {
+            continue;
+        };
+        for (i, line) in lines.enumerate() {
+            let excerpt = || format!("{path}: {}", truncate_utf8(line, 120));
+            if public_types.len() < FileStructure::MAX_PUBLIC && facts.public_types.contains(&i) {
+                public_types.push(excerpt());
             }
-            if is_manifest {
-                if manifest_deltas.len() < 30 {
-                    manifest_deltas.push(format!("{path}: {}", truncate_utf8(t, 120)));
-                }
-                continue;
-            }
-            if public_types.len() < 40
-                && (t.starts_with("pub struct ")
-                    || t.starts_with("pub enum ")
-                    || t.starts_with("pub trait ")
-                    || t.starts_with("pub(crate) struct ")
-                    || t.starts_with("pub(crate) enum ")
-                    || t.starts_with("export interface ")
-                    || t.starts_with("export class "))
+            if unsafe_and_syscalls.len() < FileStructure::MAX_LOW_LEVEL
+                && facts.low_level.contains(&i)
             {
-                public_types.push(format!("{path}: {}", truncate_utf8(t, 120)));
+                unsafe_and_syscalls.push(excerpt());
             }
-            if unsafe_and_syscalls.len() < 30
-                && (t.contains("unsafe ")
-                    || t.contains("unsafe{")
-                    || t.contains("libc::")
-                    || t.contains("openat")
-                    || t.contains("O_PATH")
-                    || t.contains("O_SEARCH")
-                    || t.contains("O_NOFOLLOW")
-                    || t.contains("seccomp")
-                    || t.contains("ioctl"))
-            {
-                unsafe_and_syscalls.push(format!("{path}: {}", truncate_utf8(t, 120)));
-            }
-            if routes.len() < 25
-                && (t.contains(".route(")
-                    || t.contains("#[get(")
-                    || t.contains("#[post(")
-                    || t.contains("#[put(")
-                    || t.contains("#[delete(")
-                    || t.contains("/api/")
-                    || t.contains("Router::new"))
-            {
-                routes.push(format!("{path}: {}", truncate_utf8(t, 120)));
+            if routes.len() < FileStructure::MAX_ROUTES && facts.routes.contains(&i) {
+                routes.push(excerpt());
             }
         }
     }
@@ -389,22 +380,74 @@ fn build_new_surface_inventory<'a>(
     }
 }
 
-fn collect_repo_primitives(repo: &Path, head_sha: &str) -> RepoPrimitives {
-    let candidates = [
-        "Cargo.toml",
-        "codex-rs/Cargo.toml",
-        "package.json",
-        "go.mod",
-    ];
-    let mut manifests = Vec::new();
-    for path in candidates {
-        if let Ok(content) =
-            git::git_stdout(repo, &["cat-file", "blob", &format!("{head_sha}:{path}")])
-        {
-            let compact = truncate_utf8(&git::numbered_lines(&content, 1, 140), 1600);
-            manifests.push(format!("=== {path} ===\n{compact}"));
+fn collect_repo_primitives(
+    ctx: &RepoReadContext,
+    gate: &GateEvaluation,
+    exclude_globs: &[String],
+) -> RepoPrimitives {
+    // Reuse the pinned tree listing, even for manifests Kagami doesn't
+    // parse. A failed graph must not make us read the working directory.
+    let fallback;
+    let paths = match ctx.kagami.head_paths() {
+        Some(paths) => paths,
+        None => {
+            let raw = git::git_bytes(
+                &ctx.repo,
+                &[
+                    "ls-tree",
+                    "-rz",
+                    "--full-tree",
+                    "--name-only",
+                    &ctx.head_sha,
+                ],
+            )
+            .unwrap_or_default();
+            fallback = raw
+                .split(|&b| b == 0)
+                .filter_map(|p| std::str::from_utf8(p).ok())
+                .filter(|path| approach_gate::is_manifest(path))
+                .map(str::to_owned)
+                .collect();
+            &fallback
         }
-    }
+    };
+    let touched_dirs: HashSet<_> = gate
+        .file_summaries
+        .iter()
+        .map(|f| &f.path)
+        .chain(&gate.manifest_changes)
+        .flat_map(|path| path.match_indices('/').map(move |(i, _)| &path[..i]))
+        .collect();
+    let mut candidates: Vec<_> = paths
+        .iter()
+        .filter(|p| {
+            approach_gate::is_manifest(p)
+                && !approach_gate::is_vendored(p)
+                && !kagami::lang::is_test_path(p)
+                && !git::is_generated_or_artifact(p, exclude_globs)
+        })
+        .collect();
+    // Prefer the workspace and members that own the changed files over
+    // unrelated packages. Limit both Git probes and bytes per manifest.
+    candidates.sort_unstable_by_key(|path| {
+        let (priority, depth) = match path.rsplit_once('/') {
+            None => (0, 0),
+            Some((dir, _)) if touched_dirs.contains(dir) => {
+                (1, usize::MAX - dir.matches('/').count())
+            }
+            Some((dir, _)) => (2, dir.matches('/').count()),
+        };
+        (priority, depth, *path)
+    });
+    let manifests = candidates
+        .into_iter()
+        .take(8)
+        .filter_map(|path| {
+            let (_, content) = git::read_blob_prefix(&ctx.repo, &ctx.head_sha, path, 1600)?;
+            let compact = truncate_utf8(&git::numbered_lines(&content, 1, 140), 1600);
+            Some(format!("=== {path} ===\n{compact}"))
+        })
+        .collect();
     RepoPrimitives { manifests }
 }
 
@@ -413,6 +456,7 @@ fn build_context_packet(
     pr_context_text: &str,
     gate_eval: &GateEvaluation,
     evidence: &KagamiPreflight,
+    exclude_globs: &[String],
 ) -> ApproachContextPacket {
     let pr_intent = ApproachPrIntent {
         pr_context: bounded_pr_context(pr_context_text),
@@ -443,10 +487,12 @@ fn build_context_packet(
         gate_eval
             .file_summaries
             .iter()
-            .map(|file| file.path.as_str()),
+            .map(|file| file.path.as_str())
+            .chain(gate_eval.manifest_changes.iter().map(String::as_str)),
         &ctx.diffs,
+        &evidence.structure,
     );
-    let repo_primitives = collect_repo_primitives(&ctx.repo, &ctx.head_sha);
+    let repo_primitives = collect_repo_primitives(ctx, gate_eval, exclude_globs);
 
     ApproachContextPacket {
         pr_intent,
@@ -744,287 +790,270 @@ fn stage_b_schema() -> Value {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn run_approach_pipeline(
-    auth: &ResolvedAuth,
-    model: &str,
-    service_tier: ServiceTier,
-    thinking_effort: &str,
-    read_ctx: Arc<RepoReadContext>,
-    pr_context_text: &str,
-    gate_eval: &GateEvaluation,
-    evidence: &KagamiPreflight,
-    round_number: usize,
-    prod_lines_added: usize,
-    overall_deadline: Instant,
+pub struct ApproachPlan {
+    pub gate: ApproachGateDecision,
+    pub growth_focus: Option<String>,
+    packet: Result<String>,
     budget: ApproachBudget,
-    llm_sem: Arc<tokio::sync::Semaphore>,
-) -> ApproachOutcome {
-    let approach_deadline =
-        overall_deadline.min(Instant::now() + Duration::from_secs(budget.total_cap_secs));
-
-    let run_res = run_approach_inner(
-        auth,
-        model,
-        service_tier,
-        thinking_effort,
-        read_ctx,
-        pr_context_text,
-        gate_eval,
-        evidence,
-        round_number,
-        prod_lines_added,
-        approach_deadline,
-        budget,
-        llm_sem,
-    )
-    .await;
-
-    match run_res {
-        Ok((findings, candidates_proposed, candidates_dropped, dropped_log_entries, errors)) => {
-            let candidates_upheld = findings.len();
-            let had_err = !errors.is_empty();
-            ApproachOutcome {
-                findings,
-                meta: ApproachMeta {
-                    status: if had_err {
-                        "skipped_error".to_string()
-                    } else {
-                        "ran".to_string()
-                    },
-                    gate: gate_eval.decision.clone(),
-                    candidates_proposed,
-                    candidates_upheld,
-                    candidates_dropped,
-                    error: if had_err {
-                        Some(errors.join("; "))
-                    } else {
-                        None
-                    },
-                },
-                dropped_log_entries,
-                had_error: had_err,
-            }
-        }
-        Err(err) => ApproachOutcome {
-            findings: Vec::new(),
-            meta: ApproachMeta {
-                status: "skipped_error".to_string(),
-                gate: gate_eval.decision.clone(),
-                candidates_proposed: 0,
-                candidates_upheld: 0,
-                candidates_dropped: 0,
-                error: Some(format!("{err:#}")),
-            },
-            dropped_log_entries: Vec::new(),
-            had_error: true,
-        },
-    }
+    pub read_ctx: Arc<RepoReadContext>,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_approach_inner(
-    auth: &ResolvedAuth,
-    model: &str,
-    service_tier: ServiceTier,
-    thinking_effort: &str,
-    read_ctx: Arc<RepoReadContext>,
-    pr_context_text: &str,
-    gate_eval: &GateEvaluation,
-    evidence: &KagamiPreflight,
-    round_number: usize,
-    prod_lines_added: usize,
-    approach_deadline: Instant,
-    budget: ApproachBudget,
-    llm_sem: Arc<tokio::sync::Semaphore>,
-) -> Result<(
-    Vec<ApproachFinding>,
-    usize,
-    usize,
-    Vec<DecisionEntry>,
-    Vec<String>,
-)> {
-    let mut packet = build_context_packet(&read_ctx, pr_context_text, gate_eval, evidence);
-    let packet_json = serialize_bounded_packet(&mut packet, MAX_CONTEXT_PACKET_BYTES)?;
-    let stage_timeout_ms = budget.stage_timeout_secs.saturating_mul(1_000);
-    let minimum = Duration::from_secs(5);
-    let schema_a_str = serde_json::to_string(&stage_a_schema())?;
-    let focus = gate_eval.growth_focus.as_deref().unwrap_or_default();
-    let stage_a_input = format!(
-        "Gate Reasons: {:?}{focus}\n\nZoom-Out Context Packet (JSON, raw unified diffs intentionally omitted):\n{packet_json}\n\nSchema:\n{schema_a_str}",
-        gate_eval.decision.reasons
-    );
-    let stage_a_out = {
-        let (_permit, remaining) = runner::acquire_stage_slot(&llm_sem, approach_deadline, minimum)
-            .await?
-            .context("Approach Stage A skipped: insufficient time remaining")?;
-        let stage_a_cfg = StageConfig {
+impl ApproachPlan {
+    // Build the packet once on the preflight worker, not on the executor
+    // or for changes that won't use inference.
+    pub fn prepare(
+        read_ctx: Arc<RepoReadContext>,
+        pr_context: &str,
+        gate: GateEvaluation,
+        evidence: &KagamiPreflight,
+        exclude_globs: &[String],
+        budget: ApproachBudget,
+    ) -> Self {
+        let packet = if gate.decision.triggered {
+            let mut packet =
+                build_context_packet(&read_ctx, pr_context, &gate, evidence, exclude_globs);
+            serialize_bounded_packet(&mut packet, MAX_CONTEXT_PACKET_BYTES)
+        } else {
+            Ok(String::new())
+        };
+        Self {
+            gate: gate.decision,
+            growth_focus: gate.growth_focus,
+            packet,
+            budget,
+            read_ctx,
+        }
+    }
+
+    pub fn failed(&self, error: String) -> ApproachOutcome {
+        ApproachOutcome {
+            meta: ApproachMeta {
+                status: "skipped_error".into(),
+                error: Some(error),
+                gate: self.gate.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    pub async fn run(
+        self: Arc<Self>,
+        auth: ResolvedAuth,
+        routing: RoutingInfo,
+        service_tier: ServiceTier,
+        overall_deadline: Instant,
+        llm_sem: Arc<tokio::sync::Semaphore>,
+        log_round: Option<(usize, usize)>,
+    ) -> Result<ApproachOutcome> {
+        if !self.gate.triggered {
+            return Ok(ApproachOutcome {
+                meta: ApproachMeta {
+                    status: if self.gate.override_mode == ApproachMode::Off {
+                        "disabled"
+                    } else {
+                        "gated_out"
+                    }
+                    .into(),
+                    gate: self.gate.clone(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+        let packet_json = self
+            .packet
+            .as_ref()
+            .map_err(|err| anyhow::anyhow!("{err:#}"))?;
+        let budget = self.budget;
+        let read_ctx = &self.read_ctx;
+        let approach_deadline =
+            overall_deadline.min(Instant::now() + Duration::from_secs(budget.total_cap_secs));
+        let stage_timeout_ms = budget.stage_timeout_secs.saturating_mul(1_000);
+        let stage_config = |max_steps, remaining: u64| StageConfig {
             stage: "approach".into(),
             auth: auth.clone(),
-            model: model.to_string(),
+            model: routing.critic_model.clone(),
             service_tier,
-            thinking_effort: thinking_effort.to_string(),
-            max_steps: budget.stage_a_max_steps,
+            thinking_effort: routing.critic_effort.clone(),
+            max_steps,
             timeout_ms: remaining.min(stage_timeout_ms),
             prefix_ready: None,
             initial_turn_state: None,
         };
-        runner::run_stage(
-            &stage_a_cfg,
-            Arc::clone(&read_ctx),
-            format!(
-                "{}\n{}",
-                prompts::SHARED_SYSTEM_INSTRUCTIONS,
-                prompts::APPROACH_CHALLENGER
-            ),
-            stage_a_input,
-            ToolProfile::ApproachStageA,
-            format!("kantei-approach-a-{}", read_ctx.head_sha),
-        )
-        .await
-        .context("Approach Challenger Stage A failed")?
-    };
-    let mut errors: Vec<String> = Vec::new();
-    if stage_a_out.budget_exhausted {
-        errors.push(format!(
-            "Stage A exhausted step budget ({} steps)",
-            budget.stage_a_max_steps
-        ));
-    }
-
-    let mut stage_a_parsed: StageAResponse =
-        serde_json::from_str(extract_json_object(&stage_a_out.text))
-            .with_context(|| format!("parse Approach Stage A JSON: {}", stage_a_out.text))?;
-    stage_a_parsed.candidates.truncate(2);
-    let candidates_proposed = stage_a_parsed.candidates.len();
-    if candidates_proposed == 0 {
-        return Ok((Vec::new(), 0, 0, Vec::new(), errors));
-    }
-
-    // Stage B: Parallel per-candidate Steelman / Falsifier with FULL read-only Code Mode (including git_diff)
-    let schema_b_str = serde_json::to_string(&stage_b_schema())?;
-    let mut handles = tokio::task::JoinSet::new();
-    for (idx, cand) in stage_a_parsed.candidates.into_iter().enumerate() {
-        let Some((permit, remaining)) =
-            runner::acquire_stage_slot(&llm_sem, approach_deadline, minimum).await?
-        else {
-            errors.push(format!(
-                "Stage B candidate #{idx} skipped: insufficient time remaining"
-            ));
-            break;
-        };
-        let cfg_b = StageConfig {
-            stage: "approach".into(),
-            auth: auth.clone(),
-            model: model.to_string(),
-            service_tier,
-            thinking_effort: thinking_effort.to_string(),
-            max_steps: budget.stage_b_max_steps,
-            timeout_ms: remaining.min(stage_timeout_ms),
-            prefix_ready: None,
-            initial_turn_state: None,
-        };
-        let rctx = Arc::clone(&read_ctx);
-        let pjson = packet_json.clone();
-        let sb_schema = schema_b_str.clone();
-        let cand_json = serde_json::to_string_pretty(&cand)?;
-        let head_sha = read_ctx.head_sha.clone();
-        handles.spawn(async move {
-            let _permit = permit;
-            let input_b = format!(
-                "Zoom-Out Context Packet:\n{pjson}\n\nStage A Candidate #{idx} to Steelman / Falsify:\n{cand_json}\n\nSchema:\n{sb_schema}"
-            );
-            let out = runner::run_stage(
-                &cfg_b,
-                rctx,
-                format!("{}\n{}", prompts::SHARED_SYSTEM_INSTRUCTIONS, prompts::APPROACH_STEELMAN),
-                input_b,
-                ToolProfile::FullReadOnly,
-                format!("kantei-approach-b-{head_sha}-{idx}"),
+        let minimum = Duration::from_secs(5);
+        let schema_a_str = serde_json::to_string(&stage_a_schema())?;
+        let focus = self.growth_focus.as_deref().unwrap_or_default();
+        let stage_a_input = format!(
+            "Gate Reasons: {:?}{focus}\n\nZoom-Out Context Packet (JSON, raw unified diffs intentionally omitted):\n{packet_json}\n\nSchema:\n{schema_a_str}",
+            self.gate.reasons
+        );
+        let stage_a_out = {
+            let (_permit, remaining) =
+                runner::acquire_stage_slot(&llm_sem, approach_deadline, minimum)
+                    .await?
+                    .context("Approach Stage A skipped: insufficient time remaining")?;
+            let stage_a_cfg = stage_config(budget.stage_a_max_steps, remaining);
+            runner::run_stage(
+                &stage_a_cfg,
+                Arc::clone(read_ctx),
+                format!(
+                    "{}\n{}",
+                    prompts::SHARED_SYSTEM_INSTRUCTIONS,
+                    prompts::APPROACH_CHALLENGER
+                ),
+                stage_a_input,
+                ToolProfile::ApproachStageA,
+                format!("kantei-approach-a-{}", read_ctx.head_sha),
             )
-            .await;
-            (idx, cand, out)
-        });
-    }
-
-    let mut findings = Vec::new();
-    let mut dropped_log_entries = Vec::new();
-    let mut candidates_dropped = 0;
-    let now_rfc3339 = OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .unwrap_or_default();
-
-    // Dropping the group on deadline also cancels its outstanding sidecars.
-    let mut results = Vec::new();
-    while let Some(result) = handles.join_next().await {
-        match result {
-            Ok(triple) => results.push(triple),
-            Err(e) => {
-                errors.push(format!("Stage B task panicked/cancelled: {e}"));
-                candidates_dropped += 1;
-            }
-        }
-    }
-    results.sort_by_key(|(idx, _, _)| *idx);
-    for (idx, cand, res) in results {
-        let out = match res {
-            Ok(o) => o,
-            Err(e) => {
-                errors.push(format!("Stage B candidate #{idx} failed: {e:#}"));
-                candidates_dropped += 1;
-                continue;
-            }
+            .await
+            .context("Approach Challenger Stage A failed")?
         };
-        if out.budget_exhausted {
+        let mut errors: Vec<String> = Vec::new();
+        if stage_a_out.budget_exhausted {
             errors.push(format!(
-                "Stage B candidate #{idx} exhausted step budget ({} steps)",
-                budget.stage_b_max_steps
+                "Stage A exhausted step budget ({} steps)",
+                budget.stage_a_max_steps
             ));
         }
-        let parsed: StageBResponse = match serde_json::from_str(extract_json_object(&out.text)) {
-            Ok(p) => p,
-            Err(e) => {
-                errors.push(format!("Stage B candidate #{idx} JSON parse error: {e}"));
-                candidates_dropped += 1;
-                continue;
-            }
-        };
-        let first_file = cand
-            .current_approach_cost
-            .files
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "<architecture>".to_string());
-        let summary_for_log = cand.problem_statement.clone();
-        let finding_id = format!("A-{:03}", findings.len() + 1);
-        match promote_stage_b_candidate(finding_id, cand, parsed) {
-            Ok(f) => findings.push(f),
-            Err(drop_reason) => {
-                candidates_dropped += 1;
-                dropped_log_entries.push(DecisionEntry {
-                    round: round_number,
-                    finding_id: None,
-                    external_repro: None,
-                    file: first_file,
-                    summary: format!(
-                        "Approach candidate dropped: {summary_for_log} ({drop_reason})"
+
+        let mut stage_a_parsed: StageAResponse =
+            serde_json::from_str(extract_json_object(&stage_a_out.text))
+                .context("parse Approach Stage A JSON")?;
+        stage_a_parsed.candidates.truncate(2);
+        let candidates_proposed = stage_a_parsed.candidates.len();
+
+        // Stage B: Parallel per-candidate Steelman / Falsifier with FULL read-only Code Mode (including git_diff)
+        let schema_b_str = serde_json::to_string(&stage_b_schema())?;
+        let mut handles = tokio::task::JoinSet::new();
+        for (idx, cand) in stage_a_parsed.candidates.into_iter().enumerate() {
+            let Some((permit, remaining)) =
+                runner::acquire_stage_slot(&llm_sem, approach_deadline, minimum).await?
+            else {
+                errors.push(format!(
+                    "Stage B candidate #{idx} skipped: insufficient time remaining"
+                ));
+                break;
+            };
+            let cfg_b = stage_config(budget.stage_b_max_steps, remaining);
+            let rctx = Arc::clone(read_ctx);
+            let cand_json = serde_json::to_string_pretty(&cand)?;
+            let input = format!(
+                "Zoom-Out Context Packet:\n{packet_json}\n\nStage A Candidate #{idx} to Steelman / Falsify:\n{cand_json}\n\nSchema:\n{schema_b_str}"
+            );
+            let key = format!("kantei-approach-b-{}-{idx}", read_ctx.head_sha);
+            handles.spawn(async move {
+                let _permit = permit;
+                let out = runner::run_stage(
+                    &cfg_b,
+                    rctx,
+                    format!(
+                        "{}\n{}",
+                        prompts::SHARED_SYSTEM_INSTRUCTIONS,
+                        prompts::APPROACH_STEELMAN
                     ),
-                    outcome: "approach_dropped".to_string(),
-                    had_repro: false,
-                    prod_loc_added: prod_lines_added,
-                    recorded_at: now_rfc3339.clone(),
-                });
+                    input,
+                    ToolProfile::FullReadOnly,
+                    key,
+                )
+                .await;
+                (idx, cand, out)
+            });
+        }
+
+        let mut findings = Vec::new();
+        let mut dropped_log_entries = Vec::new();
+        let mut candidates_dropped = candidates_proposed - handles.len();
+        let now_rfc3339 = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .unwrap_or_default();
+
+        // Dropping the group on deadline also cancels its outstanding sidecars.
+        let mut results = Vec::new();
+        while let Some(result) = handles.join_next().await {
+            match result {
+                Ok(triple) => results.push(triple),
+                Err(e) => {
+                    errors.push(format!("Stage B task panicked/cancelled: {e}"));
+                    candidates_dropped += 1;
+                }
             }
         }
-    }
+        results.sort_by_key(|(idx, _, _)| *idx);
+        for (idx, cand, res) in results {
+            let out = match res {
+                Ok(o) => o,
+                Err(e) => {
+                    errors.push(format!("Stage B candidate #{idx} failed: {e:#}"));
+                    candidates_dropped += 1;
+                    continue;
+                }
+            };
+            if out.budget_exhausted {
+                errors.push(format!(
+                    "Stage B candidate #{idx} exhausted step budget ({} steps)",
+                    budget.stage_b_max_steps
+                ));
+            }
+            let parsed: StageBResponse = match serde_json::from_str(extract_json_object(&out.text))
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    errors.push(format!("Stage B candidate #{idx} JSON parse error: {e}"));
+                    candidates_dropped += 1;
+                    continue;
+                }
+            };
+            let first_file = cand
+                .current_approach_cost
+                .files
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "<architecture>".to_string());
+            let summary_for_log = cand.problem_statement.clone();
+            let finding_id = format!("A-{:03}", findings.len() + 1);
+            match promote_stage_b_candidate(finding_id, cand, parsed) {
+                Ok(f) => findings.push(f),
+                Err(drop_reason) => {
+                    candidates_dropped += 1;
+                    let Some((round_number, prod_lines_added)) = log_round else {
+                        continue;
+                    };
+                    dropped_log_entries.push(DecisionEntry {
+                        round: round_number,
+                        finding_id: None,
+                        external_repro: None,
+                        file: first_file,
+                        summary: format!(
+                            "Approach candidate dropped: {summary_for_log} ({drop_reason})"
+                        ),
+                        outcome: "approach_dropped".to_string(),
+                        had_repro: false,
+                        prod_loc_added: prod_lines_added,
+                        recorded_at: now_rfc3339.clone(),
+                    });
+                }
+            }
+        }
 
-    Ok((
-        findings,
-        candidates_proposed,
-        candidates_dropped,
-        dropped_log_entries,
-        errors,
-    ))
+        Ok(ApproachOutcome {
+            meta: ApproachMeta {
+                status: if errors.is_empty() {
+                    "ran"
+                } else {
+                    "skipped_error"
+                }
+                .into(),
+                gate: self.gate.clone(),
+                candidates_proposed,
+                candidates_upheld: findings.len(),
+                candidates_dropped,
+                error: (!errors.is_empty()).then(|| errors.join("; ")),
+            },
+            findings,
+            dropped_log_entries,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1124,7 +1153,7 @@ mod tests {
         assert!(!promoted.blocking);
         assert_eq!(promoted.id, "A-001");
 
-        // Unknown decision strings must fail deserialization (fail-closed under --approach)
+        // Unknown decisions are errors, not an UPHOLD or a DROP.
         let bad_json = r#"{"decision":"uphold","drop_reason":"","steelman_defense_considered":{"strongest_defense":"a","why_alternative_still_wins":"b"},"refined_reduction":null}"#;
         assert!(serde_json::from_str::<StageBResponse>(bad_json).is_err());
     }
@@ -1253,23 +1282,6 @@ mod tests {
         assert!(!s.items.is_empty());
         assert_eq!(s.total_pairs, 15);
         assert!(s.truncated);
-    }
-
-    #[test]
-    fn test_surface_inventory_captures_attribute_routes() {
-        let diffs = git::PinnedDiff::parse(
-            concat!(
-                "diff --git a/src/http.rs b/src/http.rs\n",
-                "@@ -0,0 +1,2 @@\n",
-                "+#[get(\"/api/items\")]\n",
-                "+pub struct ItemResponse { id: u64 }\n",
-            )
-            .into(),
-        );
-        let inv = build_new_surface_inventory(["src/http.rs"].into_iter(), &diffs);
-        assert_eq!(inv.routes.len(), 1);
-        assert!(inv.routes[0].contains("#[get("));
-        assert_eq!(inv.public_types.len(), 1);
     }
 
     #[test]

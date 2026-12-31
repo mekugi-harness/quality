@@ -1,4 +1,6 @@
 mod bloat;
+mod structure;
+pub use structure::FileStructure;
 
 use crate::config::KagamiConfig as KanteiKagamiConfig;
 use crate::git::{self, ChangedFile};
@@ -334,6 +336,7 @@ pub struct KagamiDiffScope {
     pub all_changed_paths: HashSet<String>,
     pub head_to_base: HashMap<String, String>,
     pub changed_lines_by_file: HashMap<String, ChangedFileLines>,
+    pub(crate) inspect_structure: bool,
     // Only 'run' needs caller excerpts. Respect the diff exclusions even
     // for unchanged callers that can still provide graph connectivity.
     pub(crate) review_excludes: Option<Vec<String>>,
@@ -564,6 +567,8 @@ pub struct RemovedInterfaceFindings {
 #[derive(Debug, Clone, Serialize)]
 pub struct KagamiPreflight {
     pub diagnostic: StageDiagnostic,
+    #[serde(skip)]
+    pub structure: HashMap<String, FileStructure>,
     pub dead: Option<DeadFindings>,
     pub unchanged_dead: UnchangedDeadOutcome,
     pub similar: Option<SimilarFindings>,
@@ -577,6 +582,7 @@ impl KagamiPreflight {
     pub fn empty(diagnostic: StageDiagnostic, reason: &'static str) -> Self {
         Self {
             diagnostic,
+            structure: HashMap::new(),
             dead: None,
             unchanged_dead: UnchangedDeadOutcome::Skipped { reason },
             similar: None,
@@ -593,6 +599,7 @@ type DeadModScopes = HashMap<(String, String, SymbolKind, usize, usize), String>
 
 #[derive(Default)]
 struct HeadPasses {
+    structure: HashMap<String, FileStructure>,
     boundaries: Option<ChangedBoundarySummary>,
     bound_ms: u128,
     similar: Option<SimilarFindings>,
@@ -1358,6 +1365,28 @@ fn build_indexed_ref(
         };
         drop(blob_map);
         let graph = CodeGraph::build_from_sources(&sources, &build_opts)?;
+        // Query only focused head blobs while they are still in memory.
+        // An unavailable syntax tree leaves volume and density as fallbacks.
+        if let Some((scope, passes)) = &mut head
+            && scope.inspect_structure
+        {
+            let control = ParseControl {
+                cancel: Some(cancel.flag()),
+                parse_timeout_micros,
+            };
+            for (path, bytes) in &sources {
+                if control.is_cancelled() {
+                    break;
+                }
+                if let Some(lines) = scope.changed_lines_by_file.get(path)
+                    && !lines.added_lines.is_empty()
+                    && let Ok(src) = std::str::from_utf8(bytes)
+                    && let Some(facts) = FileStructure::inspect(path, src, lines, control)
+                {
+                    passes.structure.insert(path.clone(), facts);
+                }
+            }
+        }
         if head
             .as_ref()
             .is_none_or(|(scope, _)| scope.review_excludes.is_none())
@@ -1369,8 +1398,13 @@ fn build_indexed_ref(
         if let Some((scope, passes)) = &mut head {
             let budget = post_index_pass_budget(timeout, t0.elapsed());
             let start = Instant::now();
-            passes.boundaries =
-                KagamiIndex::changed_symbol_boundaries(&graph, scope, &sources, budget);
+            passes.boundaries = KagamiIndex::changed_symbol_boundaries(
+                &graph,
+                scope,
+                &sources,
+                &mut passes.structure,
+                budget,
+            );
             bound_time = start.elapsed();
             passes.bound_ms = bound_time.as_millis();
         }
@@ -1677,6 +1711,7 @@ impl KagamiIndex {
         let build_ms = indexed.build_ms;
 
         let HeadPasses {
+            structure,
             boundaries,
             bound_ms,
             similar,
@@ -1795,6 +1830,7 @@ impl KagamiIndex {
         (
             index,
             KagamiPreflight {
+                structure,
                 dead,
                 unchanged_dead,
                 doc_diagnostics,
@@ -2787,6 +2823,7 @@ impl KagamiIndex {
         graph: &CodeGraph,
         scope: &KagamiDiffScope,
         sources: &[(String, Arc<[u8]>)],
+        structure: &mut HashMap<String, FileStructure>,
         timeout: Duration,
     ) -> Option<ChangedBoundarySummary> {
         if timeout.is_zero()
@@ -3062,6 +3099,21 @@ impl KagamiIndex {
             });
             bridges.truncate(MAX_BOUNDARY_BRIDGES_PER_SYMBOL);
 
+            // The packet samples both symbols and callers. Keep the gate's
+            // changed callers for new state-heavy files before either limit.
+            if !analyzed_truncated
+                && !scope.head_to_base.contains_key(&sym.file)
+                && let Some(facts) = structure.get_mut(&sym.file)
+                && facts.state_heavy()
+            {
+                let callers = facts.changed_callers.get_or_insert_default();
+                for &path in &ext_caller_files {
+                    if prod_paths.contains(path) && !callers.contains(path) {
+                        callers.insert(path.clone());
+                    }
+                }
+            }
+
             boundaries.push(ChangedSymbolBoundary {
                 file: sym.file.clone(),
                 symbol: sym.qualified_name.clone(),
@@ -3085,6 +3137,11 @@ impl KagamiIndex {
             });
         }
 
+        if analyzed_truncated {
+            for facts in structure.values_mut() {
+                facts.changed_callers = None;
+            }
+        }
         if boundaries.is_empty() {
             return None;
         }
@@ -5732,7 +5789,14 @@ struct PreexistingDeadType {
         let graph =
             CodeGraph::build_from_sources(&[("src/api.rs", api)], &Default::default()).unwrap();
         assert!(
-            KagamiIndex::changed_symbol_boundaries(&graph, &scope, &[], Duration::ZERO).is_none()
+            KagamiIndex::changed_symbol_boundaries(
+                &graph,
+                &scope,
+                &[],
+                &mut HashMap::new(),
+                Duration::ZERO
+            )
+            .is_none()
         );
         assert!(entry.direct_callers >= 1, "entry={entry:?}");
         assert!(

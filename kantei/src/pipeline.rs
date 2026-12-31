@@ -1,8 +1,8 @@
 pub mod evidence;
 pub mod plan;
 
-use crate::approach;
-use crate::approach_gate::{self, ApproachMode};
+use crate::approach::{self, ApproachBudget, ApproachOutcome, ApproachPlan};
+use crate::approach_gate;
 use crate::auth::{self, ServiceTier};
 use crate::backend::{Backend, resolve_run_settings};
 use crate::config::{self, InferenceConfig};
@@ -16,9 +16,9 @@ use crate::runner::{self, RepoReadContext, StageConfig};
 use crate::shard::{self, ShardCandidate};
 use crate::stage_cache::{StageCache, StageCacheKeyInput, compute_cache_key};
 use crate::types::{
-    ApproachGateDecision, ApproachMeta, BloatCandidate, BlockingFinding, CoverageSummary,
-    DocWordingFinding, FindingProof, PerfFinding, RejectedFinding, ReviewReport, RoutingInfo,
-    StageDiagnostic, TargetInfo, TestQualityFinding, UsageSummary, Verdict,
+    ApproachGateDecision, ApproachMeta, ApproachMode, BloatCandidate, BlockingFinding,
+    CoverageSummary, DocWordingFinding, FindingProof, PerfFinding, RejectedFinding, ReviewReport,
+    RoutingInfo, StageDiagnostic, TargetInfo, TestQualityFinding, UsageSummary, Verdict,
 };
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -50,7 +50,7 @@ pub struct RunOptions {
     pub diff: plan::DiffOptions,
     pub pr_context_path: Option<PathBuf>,
     pub decision_log_path: Option<PathBuf>,
-    pub approach_mode: ApproachMode,
+    pub approach_mode: Option<ApproachMode>,
     pub inference: InferenceConfig,
     pub base_url: Option<String>,
     pub claude_bin: Option<String>,
@@ -1182,6 +1182,107 @@ async fn finish_by<T>(
     result
 }
 
+struct ReviewSnapshot {
+    repo: PathBuf,
+    target: TargetInfo,
+    config: config::KanteiConfig,
+    files: Vec<git::ChangedFile>,
+    diffs: git::PinnedDiff,
+    pr_context_path: Option<PathBuf>,
+}
+
+struct PreparedReview {
+    approach: Arc<ApproachPlan>,
+    evidence: KagamiPreflight,
+    files: Vec<git::ChangedFile>,
+    generated: HashSet<String>,
+    pr_context: String,
+    bloat_candidates: Vec<BloatCandidate>,
+    prod_paths: Vec<String>,
+}
+
+impl ReviewSnapshot {
+    fn prepare(
+        self,
+        generated: HashSet<String>,
+        mode: ApproachMode,
+        growth_focus: Option<String>,
+        budget: ApproachBudget,
+    ) -> Result<PreparedReview> {
+        let Self {
+            repo,
+            target,
+            config,
+            files,
+            diffs,
+            pr_context_path,
+        } = self;
+        let pr_context = match pr_context_path {
+            Some(p) => std::fs::read_to_string(&p)
+                .with_context(|| format!("read pr_context {}", p.display()))?,
+            None => String::new(),
+        };
+        let mut scope = KagamiDiffScope::from_changed_files(&files, &generated, &diffs);
+        scope.inspect_structure = mode != ApproachMode::Off;
+        scope.review_excludes = Some(config.diff.exclude_globs.clone());
+        let (index, mut evidence) = analyze_diff(&repo, &target, &scope, config.kagami);
+        let gate = approach_gate::evaluate_gate_for_diff(
+            mode,
+            &files,
+            &diffs,
+            &generated,
+            &evidence.structure,
+            growth_focus,
+        );
+        let review_prefix = crate::instructions::load(
+            &repo,
+            &target.head_sha,
+            index.head_paths(),
+            &files,
+            &config.instructions,
+        );
+        let bloat_candidates = index.bloat_candidates(&scope, &mut evidence);
+        let read_ctx = Arc::new(RepoReadContext::new(
+            repo,
+            target.base_sha,
+            target.head_sha,
+            index,
+            diffs,
+            review_prefix,
+        ));
+        let approach = Arc::new(ApproachPlan::prepare(
+            read_ctx,
+            &pr_context,
+            gate,
+            &evidence,
+            &config.diff.exclude_globs,
+            budget,
+        ));
+        Ok(PreparedReview {
+            approach,
+            evidence,
+            files,
+            generated,
+            pr_context,
+            bloat_candidates,
+            prod_paths: scope.code_prod_paths,
+        })
+    }
+}
+
+async fn finish_approach(
+    deadline: tokio::time::Instant,
+    task: tokio::task::JoinHandle<Result<ApproachOutcome>>,
+    plan: &ApproachPlan,
+) -> ApproachOutcome {
+    match finish_by(deadline, task).await {
+        Ok(Ok(Ok(outcome))) => outcome,
+        Ok(Ok(Err(err))) => plan.failed(format!("{err:#}")),
+        Ok(Err(err)) => plan.failed(format!("approach task join error: {err}")),
+        Err(_) => plan.failed("approach stage did not finish before deadline".into()),
+    }
+}
+
 pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let (target, mut kantei_cfg) = opts.diff.resolve()?;
     let base_sha = target.base_sha.clone();
@@ -1278,14 +1379,15 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         metrics.circuit_breaker_triggered = true;
         metrics.circuit_breaker_files = cb_files;
     }
+    let approach_mode = opts.approach_mode.unwrap_or(kantei_cfg.approach_mode);
     let default_approach_meta = ApproachMeta {
-        status: if opts.approach_mode == ApproachMode::ForceOff {
+        status: if approach_mode == ApproachMode::Off {
             "disabled".to_string()
         } else {
             "gated_out".to_string()
         },
         gate: ApproachGateDecision {
-            override_mode: opts.approach_mode.as_str().to_string(),
+            override_mode: approach_mode,
             ..Default::default()
         },
         ..Default::default()
@@ -1388,72 +1490,39 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         opts.diff.allow_oversized_diff,
     )?;
 
-    let prep_repo = repo.clone();
-    let prep_target = target.clone();
-    let prep_files = files.clone();
-    let prep_approach_mode = opts.approach_mode;
-    let prep_kagami_cfg = kantei_cfg.kagami;
-    let generated: HashSet<String> = shard_plan.generated_files.iter().cloned().collect();
-    let analyze = move || {
-        let mut scope = KagamiDiffScope::from_changed_files(&prep_files, &generated, &diffs);
-        scope.review_excludes = Some(kantei_cfg.diff.exclude_globs);
-        let (index, mut evidence) = analyze_diff(&prep_repo, &prep_target, &scope, prep_kagami_cfg);
-        let gate = approach_gate::evaluate_gate_for_diff(
-            prep_approach_mode,
-            &prep_files,
-            &diffs,
-            &generated,
-            growth_focus,
-        );
-        let review_prefix = crate::instructions::load(
-            &prep_repo,
-            &prep_target.head_sha,
-            index.head_paths(),
-            &prep_files,
-            &kantei_cfg.instructions,
-        );
-        let bloat = index.bloat_candidates(&scope, &mut evidence);
-        (
-            index,
-            evidence,
-            gate,
-            diffs,
-            generated,
-            review_prefix,
-            bloat,
-            scope.code_prod_paths,
-        )
-    };
-
-    let (
-        kagami,
-        kagami_preflight,
-        gate_eval,
+    let snapshot = ReviewSnapshot {
+        repo,
+        target: target.clone(),
+        config: kantei_cfg,
+        files,
         diffs,
-        generated_set,
-        review_prefix,
+        pr_context_path: opts.pr_context_path,
+    };
+    let generated = shard_plan.generated_files.iter().cloned().collect();
+    let PreparedReview {
+        approach,
+        evidence: kagami_preflight,
+        files,
+        generated: generated_set,
+        pr_context: pr_context_text,
         mut bloat_candidates,
         prod_paths,
-    ) = tokio::task::spawn_blocking(analyze).await?;
+    } = tokio::task::spawn_blocking(move || {
+        snapshot.prepare(generated, approach_mode, growth_focus, approach_budget)
+    })
+    .await??;
+    let read_ctx = Arc::clone(&approach.read_ctx);
+    let diffs = &read_ctx.diffs;
     let mut had_stage_error = false;
     let mut stage_diagnostics = Vec::new();
     let stage_cache = Arc::new(StageCache::new(
         !opts.no_cache && kagami_preflight.diagnostic.status == "ok",
     ));
-    stage_diagnostics.push(kagami_preflight.diagnostic.clone());
+    stage_diagnostics.push(kagami_preflight.diagnostic);
     if let Some(warn_diag) = diff_warning {
         eprintln!("kantei preflight warning: {}", warn_diag.message);
         stage_diagnostics.push(warn_diag);
     }
-    let kagami_preflight = Arc::new(kagami_preflight);
-    let gate_eval = Arc::new(gate_eval);
-
-    let pr_context_text = match &opts.pr_context_path {
-        Some(p) => std::fs::read_to_string(p)
-            .with_context(|| format!("read pr_context {}", p.display()))?,
-        None => String::new(),
-    };
-
     if !shard_plan.overflow_prod_files.is_empty() {
         had_stage_error = true;
         stage_diagnostics.push(StageDiagnostic::new(
@@ -1535,7 +1604,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             &file_manifest,
             &shard_map_summary,
             boundaries,
-            &build_diff_preview(&prod, &diffs, 32 * 1024),
+            &build_diff_preview(&prod, diffs, 32 * 1024),
         )
     } else {
         String::new()
@@ -1544,31 +1613,22 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     tests.sort_by(|a, b| a.path.cmp(&b.path));
     let advisory_diff_preview = if shards_total == 1 {
         // Production hunks already appear in the shared prefix.
-        build_diff_preview(&tests, &diffs, PREVIEW_BYTES)
+        build_diff_preview(&tests, diffs, PREVIEW_BYTES)
     } else {
         // Reserve a quarter for tests, returning spare space in either
         // direction. Keep test code out of blocking prompts.
-        let prod_preview = build_diff_preview(&prod, &diffs, PREVIEW_BYTES);
+        let prod_preview = build_diff_preview(&prod, diffs, PREVIEW_BYTES);
         let test_budget = (PREVIEW_BYTES - prod_preview.len()).max(PREVIEW_BYTES / 4);
-        let test_preview = build_diff_preview(&tests, &diffs, test_budget);
+        let test_preview = build_diff_preview(&tests, diffs, test_budget);
         let prod_budget = PREVIEW_BYTES - test_preview.len();
         let mut preview = if prod_preview.len() <= prod_budget {
             prod_preview
         } else {
-            build_diff_preview(&prod, &diffs, prod_budget)
+            build_diff_preview(&prod, diffs, prod_budget)
         };
         preview.push_str(&test_preview);
         preview
     };
-    let read_ctx = Arc::new(RepoReadContext::new(
-        repo.clone(),
-        base_sha.clone(),
-        head_sha.clone(),
-        kagami.clone(),
-        diffs,
-        review_prefix,
-    ));
-
     let blocking_schema_str = serde_json::to_string(&prompts::blocking_critic_schema())?;
     let intent = approach::bounded_pr_context(&pr_context_text);
     let intent_section = if intent.is_empty() {
@@ -1592,7 +1652,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             serde_json::to_string(&bloat_candidates)?
         ));
     }
-    if let Some(focus) = &gate_eval.growth_focus {
+    if let Some(focus) = &approach.growth_focus {
         advisory_evidence.push_str(focus);
     }
     let prod_paths = Arc::new(prod_paths.into_iter().collect::<HashSet<_>>());
@@ -1936,74 +1996,18 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 )))
             }
         };
-        let approach_fut = {
-            let llm_sem = Arc::clone(&llm_sem);
-            let read_ctx = Arc::clone(&read_ctx);
-            let auth = auth.clone();
-            let model = model.clone();
-            let effort = routing.critic_effort.clone();
-            let pr_ctx = pr_context_text.clone();
-            let round_number = dlog.rounds + 1;
-            let prod_added = metrics.prod_lines_added;
-            let approach_mode = opts.approach_mode;
-            let gate_eval_owned = Arc::clone(&gate_eval);
-            let evidence = Arc::clone(&kagami_preflight);
-            async move {
-                if gate_eval_owned.decision.triggered {
-                    let outcome = approach::run_approach_pipeline(
-                        &auth,
-                        &model,
-                        service_tier,
-                        &effort,
-                        read_ctx,
-                        &pr_ctx,
-                        &gate_eval_owned,
-                        &evidence,
-                        round_number,
-                        prod_added,
-                        run_deadline,
-                        approach_budget,
-                        llm_sem,
-                    )
-                    .await;
-                    let diag = if outcome.had_error {
-                        let msg = outcome
-                            .meta
-                            .error
-                            .clone()
-                            .unwrap_or_else(|| "approach challenger error".to_string());
-                        Some(StageDiagnostic::new("approach", "error", msg))
-                    } else {
-                        Some(StageDiagnostic::new("approach", "ok", ""))
-                    };
-                    (
-                        outcome.findings,
-                        outcome.meta,
-                        outcome.dropped_log_entries,
-                        outcome.had_error && approach_mode == ApproachMode::ForceOn,
-                        diag,
-                    )
-                } else {
-                    (
-                        Vec::new(),
-                        ApproachMeta {
-                            status: if approach_mode == ApproachMode::ForceOff {
-                                "disabled".to_string()
-                            } else {
-                                "gated_out".to_string()
-                            },
-                            gate: gate_eval_owned.decision.clone(),
-                            ..Default::default()
-                        },
-                        Vec::new(),
-                        false,
-                        None,
-                    )
-                }
-            }
-        };
-
-        let approach_handle = tokio::spawn(approach_fut);
+        let approach_handle = tokio::spawn(
+            Arc::clone(&approach).run(
+                auth.clone(),
+                routing.clone(),
+                service_tier,
+                run_deadline,
+                Arc::clone(&llm_sem),
+                opts.decision_log_path
+                    .as_ref()
+                    .map(|_| (dlog.rounds + 1, metrics.prod_lines_added)),
+            ),
+        );
 
         let adv_handle = tokio::spawn(advisory_fut);
         let (s1a, s1b) = tokio::join!(stage1a_fut, stage1b_fut);
@@ -2429,57 +2433,20 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     // Both optional tasks share one deadline. Collect completed work
     // even when the other task consumes the remaining time.
     let opt_deadline = tokio::time::Instant::from_std(run_deadline);
-    let ((adv, adv_diag), app_res) = tokio::join!(
+    let ((adv, adv_diag), approach_outcome) = tokio::join!(
         finish_advisory(opt_deadline, adv_handle),
-        finish_by(opt_deadline, approach_handle),
+        finish_approach(opt_deadline, approach_handle, &approach),
     );
-    let (approach_findings, approach_meta, approach_dropped_entries, approach_fatal, approach_diag) =
-        match app_res {
-            Ok(Ok(v)) => v,
-            Ok(Err(e)) => (
-                Vec::new(),
-                ApproachMeta {
-                    status: "skipped_error".to_string(),
-                    error: Some(format!("task join error: {e}")),
-                    ..Default::default()
-                },
-                Vec::new(),
-                opts.approach_mode == ApproachMode::ForceOn,
-                Some(StageDiagnostic::new(
-                    "approach",
-                    "error",
-                    format!("task join error: {e}"),
-                )),
-            ),
-            Err(_) => (
-                Vec::new(),
-                ApproachMeta {
-                    status: "skipped_error".to_string(),
-                    error: Some("approach stage did not finish before deadline".to_string()),
-                    ..Default::default()
-                },
-                Vec::new(),
-                opts.approach_mode == ApproachMode::ForceOn,
-                Some(StageDiagnostic::new(
-                    "approach",
-                    "skipped",
-                    "approach stage did not finish before deadline",
-                )),
-            ),
-        };
 
     // With no production shards, only the advisory critic reviews test
     // hunks. A successful preflight cannot substitute for it.
-    // A growth review needs at least one completed assessment, even
-    // when the Approach Challenger was explicitly disabled.
-    let missing_assessment = redesign_required
-        && adv_diag.status != "ok"
-        && !approach_diag.as_ref().is_some_and(|d| d.status == "ok");
-    if approach_fatal || missing_assessment || (shards_total == 0 && adv_diag.status != "ok") {
+    // Approach is never a prerequisite for a completed review, even
+    // when explicitly requested or when a fix grew between rounds.
+    if shards_total == 0 && adv_diag.status != "ok" {
         had_stage_error = true;
     }
     stage_diagnostics.push(adv_diag);
-    if let Some(d) = approach_diag {
+    if let Some(d) = approach_outcome.diagnostic() {
         stage_diagnostics.push(d);
     }
     let total_usage = read_ctx.usage.summarize(&mut stage_diagnostics);
@@ -2522,8 +2489,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         test_quality_findings: adv.test_quality_findings,
         bloat_candidates,
         rejected_findings,
-        approach_findings,
-        approach_meta,
+        approach_findings: approach_outcome.findings,
+        approach_meta: approach_outcome.meta,
         coverage,
         usage: total_usage,
     };
@@ -2531,7 +2498,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         opts.decision_log_path.as_deref(),
         &mut dlog,
         &report,
-        approach_dropped_entries,
+        approach_outcome.dropped_log_entries,
     )?;
     Ok(report)
 }

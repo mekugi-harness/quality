@@ -15,14 +15,13 @@ mod shard;
 mod stage_cache;
 mod types;
 
-use crate::approach_gate::ApproachMode;
 use crate::auth::ServiceTier;
 use crate::backend::Backend;
 use crate::config::InferenceConfig;
 use crate::pipeline::evidence::Evidence;
 use crate::pipeline::plan::{DiffOptions, ReviewPlan, TargetOptions};
 use crate::pipeline::{PreflightError, RunOptions};
-use crate::types::{ReviewReport, Verdict};
+use crate::types::{ApproachMode, ReviewReport, Verdict};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -91,10 +90,10 @@ struct RunArgs {
     /// Output format for the review report
     #[arg(long, value_enum, default_value = "json")]
     format: OutputFormat,
-    /// Force the Approach Challenger architectural review stage on
+    /// Always run the advisory architectural review (overrides [approach].mode)
     #[arg(long, conflicts_with = "no_approach")]
     approach: bool,
-    /// Disable the Approach Challenger architectural review stage
+    /// Disable architectural review (overrides [approach].mode)
     #[arg(long, conflicts_with = "approach")]
     no_approach: bool,
     /// Inference backend (overrides .kantei.toml [inference]; built-in default: openai)
@@ -233,11 +232,11 @@ async fn main() -> ExitCode {
                 no_cache,
             } = *args;
             let approach_mode = if approach {
-                ApproachMode::ForceOn
+                Some(ApproachMode::Always)
             } else if no_approach {
-                ApproachMode::ForceOff
+                Some(ApproachMode::Off)
             } else {
-                ApproachMode::Auto
+                None
             };
             let opts = RunOptions {
                 diff,

@@ -4,6 +4,7 @@ pub mod justfile;
 pub mod markdown;
 mod php_swift;
 pub mod rust;
+pub mod structure;
 pub mod svelte;
 pub mod ts_js;
 
@@ -183,6 +184,27 @@ pub(crate) fn parse_failure_to_anyhow(
         .into(),
         ParseFailure::Failed => anyhow::anyhow!("failed to parse {} file {}", lang_label, rel_path),
     }
+}
+
+fn syntax_tree(rel_path: &str, src: &str, control: ParseControl<'_>) -> Option<Tree> {
+    let grammar = match crate::walker::detect_language(std::path::Path::new(rel_path))? {
+        Language::Go => tree_sitter_go::LANGUAGE,
+        Language::Rust => tree_sitter_rust::LANGUAGE,
+        Language::TypeScript if ts_js::path_is_tsx(rel_path) => {
+            tree_sitter_typescript::LANGUAGE_TSX
+        }
+        Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+        Language::JavaScript => tree_sitter_javascript::LANGUAGE,
+        Language::Bash => tree_sitter_bash::LANGUAGE,
+        Language::Php => tree_sitter_php::LANGUAGE_PHP,
+        Language::Swift => tree_sitter_swift::LANGUAGE,
+        Language::Just | Language::Svelte | Language::JsonSchema | Language::Markdown => {
+            return None;
+        }
+    };
+    let mut parser = Parser::new();
+    parser.set_language(&grammar.into()).ok()?;
+    parse_with_control(&mut parser, src, control).ok()
 }
 
 pub fn extract_file(

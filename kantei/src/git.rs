@@ -765,16 +765,23 @@ pub fn count_branches(line: &str) -> usize {
 
 pub fn commit_subjects(repo: &Path, base_sha: &str, head_sha: &str, limit: usize) -> Vec<String> {
     let range = format!("{base_sha}..{head_sha}");
-    git_stdout(repo, &["log", "--format=%s", &range])
-        .map(|out| {
-            out.lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .take(limit)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+    git_stdout(
+        repo,
+        &[
+            "log",
+            &format!("--max-count={limit}"),
+            "--format=%s",
+            &range,
+        ],
+    )
+    .map(|out| {
+        out.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 pub async fn read_file_at_ref(

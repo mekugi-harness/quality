@@ -51,6 +51,10 @@ fn fixture(lines: usize) -> TempRepo {
             r#"#!/bin/sh
 IFS= read -r request
 printf '%s\n' "$request" > "$HOME/request-$$"
+case "$request" in
+  *kantei-approach-a-*) if test -f "$HOME/stage-a"; then cat "$HOME/stage-a"; exit; fi;;
+  *kantei-approach-b-*) cat "$HOME/stage-b"; exit;;
+esac
 printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[],\"doc_and_wording_findings\":[],\"perf_findings\":[],\"test_quality_findings\":[]}","tool_calls":0}'
 "#,
         )],
@@ -59,7 +63,7 @@ printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":
     repo
 }
 
-fn invoke(repo: &TempRepo, args: &[&str]) -> std::process::Output {
+fn inference(repo: &TempRepo, command: &str, args: &[&str]) -> std::process::Output {
     let dir = repo.path();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_kantei"));
     cmd.current_dir(dir)
@@ -74,14 +78,25 @@ fn invoke(repo: &TempRepo, args: &[&str]) -> std::process::Output {
         .env("OPENAI_API_KEY", "test")
         .env("ANTHROPIC_AUTH_TOKEN", "ambient-token")
         .env("ANTHROPIC_API_KEY", "ambient-key")
-        .args(["run", "--head", "HEAD", "--base-url", "http://127.0.0.1:1"]);
+        .args([
+            command,
+            "--head",
+            "HEAD",
+            "--base-url",
+            "http://127.0.0.1:1",
+        ]);
     if !args.contains(&"--base") {
         cmd.args(["--base", "HEAD^"]);
     }
-    if !args.contains(&"--approach") && !args.contains(&"--decision-log") {
-        cmd.arg("--no-approach");
-    }
     cmd.args(args).output().unwrap()
+}
+
+fn invoke(repo: &TempRepo, args: &[&str]) -> std::process::Output {
+    let mut flags = args.to_vec();
+    if !args.contains(&"--approach") && !args.contains(&"--decision-log") {
+        flags.push("--no-approach");
+    }
+    inference(repo, "run", &flags)
 }
 
 fn review(repo: &TempRepo, args: &[&str], exit: i32) -> Value {
@@ -111,6 +126,316 @@ fn approach_packet(request: &Value) -> Value {
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .find(|obj| obj.get("kagami_boundary_map").is_some())
         .expect("missing Approach context packet")
+}
+
+fn proposer_packet(dir: &std::path::Path) -> Value {
+    let requests = take_requests(dir);
+    let request = requests
+        .iter()
+        .find(|r| {
+            r["instructions"]
+                .as_str()
+                .unwrap()
+                .contains(include_str!("../prompts/approach-challenger.md"))
+        })
+        .expect("no proposal request");
+    approach_packet(request)
+}
+
+fn inferred_json(repo: &TempRepo, command: &str, args: &[&str], exit: i32) -> Value {
+    let flags = [args, &["--format", "json"]].concat();
+    let out = inference(repo, command, &flags);
+    assert_eq!(out.status.code(), Some(exit), "{out:?}");
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn approach_mode_is_pinned_and_flags_override_the_structural_default() {
+    let repo = fixture(5);
+    let dir = repo.path();
+    let set_mode = |mode: &str| {
+        fs::write(
+            dir.join(".kantei.toml"),
+            format!("[approach]\nmode='{mode}'\n"),
+        )
+        .unwrap();
+        run_git(dir, &["add", ".kantei.toml"]);
+    };
+    let run = |extra: &[&str]| {
+        let args = [&["--staged", "--base", "HEAD^"][..], extra].concat();
+        inferred_json(&repo, "run", &args, 0)
+    };
+    let skipped = run(&[]);
+    assert_eq!(skipped["approach_meta"]["status"], "gated_out");
+    assert!(
+        take_requests(dir)
+            .iter()
+            .all(|r| !r["cache_key"].as_str().unwrap().contains("approach-a"))
+    );
+
+    set_mode("always");
+    fs::write(dir.join(".kantei.toml"), "[approach]\nmode = 'off'\n").unwrap();
+    assert_eq!(run(&[])["approach_meta"]["status"], "ran");
+    assert_eq!(
+        run(&["--no-approach"])["approach_meta"]["status"],
+        "disabled"
+    );
+    set_mode("off");
+    assert_eq!(run(&[])["approach_meta"]["status"], "disabled");
+    assert_eq!(run(&["--approach"])["approach_meta"]["status"], "ran");
+
+    take_requests(dir);
+    set_mode("sometimes");
+    let out = inference(&repo, "run", &["--staged"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("sometimes"));
+    assert!(take_requests(dir).is_empty());
+}
+
+#[test]
+fn structural_gate_reads_workspace_and_member_manifests_from_the_pinned_head() {
+    let repo = fixture(5);
+    let dir = repo.path();
+    let mut code = String::from("fn step() { loop { match read() { _ => {} }\n");
+    code.push_str(&"if paused() { break; }\n".repeat(12));
+    code.push_str(&"consume();\n".repeat(66));
+    code.push_str("}}\n");
+    write_files(
+        dir,
+        &[
+            (".kantei.toml", "[diff]\nexclude_globs=['excluded/**']\n"),
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = ['components/engine']\n",
+            ),
+            (
+                "components/engine/Cargo.toml",
+                "[package]\nname='pinned_engine'\n",
+            ),
+            ("components/engine/src/core.rs", &code),
+            ("services/api/go.mod", "module api\n"),
+            ("frontend/package.json", r#"{"name":"frontend"}"#),
+            ("python/pyproject.toml", "[project]\nname='reader'\n"),
+            ("vendor/foreign/Cargo.toml", "[package]\nname='vendored'\n"),
+            ("excluded/package.json", r#"{"name":"excluded"}"#),
+        ],
+    );
+    run_git(
+        dir,
+        &[
+            "add",
+            ".kantei.toml",
+            "Cargo.toml",
+            "components",
+            "services",
+            "frontend",
+            "python",
+            "vendor",
+            "excluded",
+        ],
+    );
+    run_git(dir, &["commit", "-m", "introduce engine"]);
+    fs::write(
+        dir.join("components/engine/Cargo.toml"),
+        "[package]\nname='dirty'\n",
+    )
+    .unwrap();
+    let report = inferred_json(&repo, "run", &[], 0);
+    let gate = &report["approach_meta"]["gate"];
+    assert_eq!(gate["metrics"]["prod_added_loc"], 80, "{gate}");
+    assert_eq!(gate["reasons"], json!(["structural_mechanism"]));
+    let packet = proposer_packet(dir);
+    let manifests = packet["repo_primitives"]["manifests"].as_array().unwrap();
+    assert_eq!(manifests.len(), 5, "{manifests:?}");
+    let text = packet["repo_primitives"].to_string();
+    for name in [
+        "[workspace]",
+        "pinned_engine",
+        "api/go.mod",
+        "frontend/package.json",
+        "python/pyproject.toml",
+    ] {
+        assert!(text.contains(name), "{text}");
+    }
+    assert!(!text.contains("dirty"));
+    let deltas = packet["new_surface_inventory"]["manifest_deltas"].to_string();
+    assert!(deltas.contains("reader") && !deltas.contains("excluded"));
+}
+
+#[test]
+fn gate_and_inventory_only_use_changed_syntax_in_the_pinned_file() {
+    let repo = fixture(3);
+    let dir = repo.path();
+    let path = "logic.rs";
+    let source = |body: &str| {
+        let padding = "sample\n".repeat(6);
+        format!(
+            "pub struct Old;\nfn old() {{ unsafe {{ old_call(); }} }}\n\
+             const EXAMPLE: &str = r#\"\n{padding}{body}\n{padding}\"#;\n"
+        )
+    };
+    fs::write(dir.join(path), source("placeholder")).unwrap();
+    run_git(dir, &["add", path]);
+    run_git(dir, &["commit", "-m", "existing code and examples"]);
+
+    // The surrounding string delimiters lie outside both hunks.
+    let mut changed = source(
+        "pub struct Fake { a: u8, b: u8, c: u8 }\n\
+         unsafe { libc::open(); }\n#[get(\"/api/fake\")]",
+    );
+    changed.push_str("fn step() {\n");
+    changed.push_str(&"    if active() { emit(); }\n".repeat(16));
+    changed.push_str(&"    work();\n".repeat(65));
+    changed.push_str("    let keywords = [\"unsafe\", \"syscall\", \"extern\"];\n}\n");
+    changed.push_str("// unsafe { not_a_call(); }\n");
+    changed.push_str("#[cfg(test)]\nmod checks { fn helper() { unsafe { fixture(); } } }\n");
+    fs::write(dir.join(path), &changed).unwrap();
+    run_git(dir, &["add", path]);
+    let gate = inferred_json(&repo, "run", &["--staged", "--base", "HEAD"], 0);
+    assert_eq!(gate["approach_meta"]["gate"]["reasons"], json!([]));
+
+    changed.push_str(
+        "#[get(\"/api/real\")]\npub struct Real { data: Result<(u8, u8), String> }\n\
+         fn real() { unsafe { libc::close(0); } }\n",
+    );
+    fs::write(dir.join(path), changed).unwrap();
+    run_git(dir, &["add", path]);
+    fs::write(dir.join(path), "fn dirty() { unsafe { dirty(); } }\n").unwrap();
+    take_requests(dir);
+    let result = inferred_json(&repo, "run", &["--staged", "--base", "HEAD"], 0);
+    assert_eq!(
+        result["approach_meta"]["gate"]["reasons"],
+        json!(["structural_mechanism"])
+    );
+    let packet = proposer_packet(dir);
+    let inv = &packet["new_surface_inventory"];
+    for (group, expected) in [
+        ("public_types", "pub struct Real"),
+        ("unsafe_and_syscalls", "libc::close"),
+        ("routes", "/api/real"),
+    ] {
+        let items = inv[group].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{inv}");
+        assert!(items[0].as_str().unwrap().contains(expected), "{inv}");
+    }
+    assert_eq!(
+        packet["file_concentration"][0]["new_state_types"],
+        json!([])
+    );
+}
+
+#[test]
+fn surface_gate_counts_typescript_data_properties_not_methods() {
+    let repo = fixture(5);
+    let dir = repo.path();
+    let gate = |third: &str| {
+        let source = format!(
+            "export interface Point {{ x: number; y: number; z?: number }}\n\
+             export class Row {{ id = 0; name = ''; private enabled = true }}\n\
+             {third}\n"
+        );
+        write_files(dir, &[("src/models.ts", &source)]);
+        run_git(dir, &["add", "src"]);
+        inferred_json(&repo, "run", &["--staged", "--base", "HEAD"], 0)["approach_meta"]["gate"]
+            .clone()
+    };
+    let methods = gate("class Worker { x = 0; y = 0; run() {} /* z = 0 */ }");
+    assert_eq!(methods["triggered"], false, "{methods}");
+    for third in [
+        "interface Item { id: number; key: string; active: boolean }",
+        "type Frame = { start: number; end: number; size: number };",
+    ] {
+        let state = gate(third);
+        assert_eq!(state["reasons"], json!(["surface_expansion"]), "{state}");
+    }
+}
+
+#[test]
+fn surface_gate_counts_changed_callers_not_unrelated_files() {
+    let repo = fixture(5);
+    let dir = repo.path();
+    // Unchanged callers sort ahead of b.rs and c.rs in a bounded example list.
+    let mut modules = String::new();
+    fs::create_dir(dir.join("src")).unwrap();
+    for i in 0..8 {
+        modules.push_str(&format!("mod archived{i};\n"));
+        fs::write(
+            dir.join(format!("src/archived{i}.rs")),
+            "pub fn run() { crate::engine::next_job(); }\n",
+        )
+        .unwrap();
+    }
+    fs::write(
+        dir.join("src/main.rs"),
+        format!("{modules}mod engine {{ pub fn next_job() {{}} }}\nfn main() {{}}\n"),
+    )
+    .unwrap();
+    run_git(dir, &["add", "src"]);
+    run_git(dir, &["commit", "-m", "existing callers"]);
+    let main = format!(
+        "{modules}mod engine;\nmod a;\nmod b;\nmod c;\nfn main() {{ a::a(); b::b(); c::c(); }}\n"
+    );
+    write_files(
+        dir,
+        &[
+            ("src/main.rs", &main),
+            (
+                "src/engine.rs",
+                concat!(
+                    "struct Group { x: u8, y: u8, z: u8 }\n",
+                    "struct Batch { a: u8, b: u8, c: u8 }\n",
+                    "enum Phase { Idle, Busy, Done }\n",
+                    "pub fn next_job() {}\n"
+                ),
+            ),
+            ("src/a.rs", "pub fn a() { crate::engine::next_job(); }\n"),
+            ("src/b.rs", "pub fn b() { crate::engine::next_job(); }\n"),
+            ("src/c.rs", "pub fn c() {}\n"),
+        ],
+    );
+    let gate = || {
+        run_git(dir, &["add", "src"]);
+        inferred_json(&repo, "run", &["--staged", "--base", "HEAD"], 0)["approach_meta"]["gate"]
+            .clone()
+    };
+    let narrow = gate();
+    assert_eq!(narrow["reasons"], json!(["surface_expansion"]), "{narrow}");
+    fs::write(
+        dir.join("src/c.rs"),
+        "pub fn c() { crate::engine::next_job(); }\n",
+    )
+    .unwrap();
+    let broad = gate();
+    assert_eq!(broad["triggered"], false, "{broad}");
+    fs::write(dir.join("src/c.rs"), "pub fn c() {}\n").unwrap();
+    // Only an actual analysis cutoff makes the caller count unknown.
+    for (size, expected) in [(35, true), (205, false)] {
+        let helpers = (0..size)
+            .map(|i| format!("pub fn helper_{i}() {{}}\n"))
+            .collect::<String>();
+        fs::write(dir.join("src/extra.rs"), helpers).unwrap();
+        let busy = gate();
+        assert_eq!(busy["triggered"], expected, "{size}: {busy}");
+    }
+}
+
+#[test]
+fn forced_approach_failures_are_diagnostics_not_incomplete_reviews() {
+    let repo = fixture(6);
+    for event in [
+        json!({"type":"result","text":"not JSON","tool_calls":0}),
+        json!({"type":"result","text":"{\"candidates\":[]}","tool_calls":0,"budget_exhausted":true}),
+        json!({"type":"error","message":"provider timeout"}),
+    ] {
+        fs::write(repo.path().join("stage-a"), format!("{event}\n")).unwrap();
+        let report = review(&repo, &["--approach"], 0);
+        assert_eq!(report["verdict"], "clean");
+        assert_eq!(report["approach_meta"]["status"], "skipped_error");
+        let diag = report["coverage"]["stage_diagnostics"].as_array().unwrap();
+        assert!(diag.iter().any(|d| d["stage"] == "approach"
+            && d["status"] == "error"
+            && d["message"] == report["approach_meta"]["error"]));
+    }
 }
 
 #[test]
@@ -718,18 +1043,7 @@ fn approach_inventory_cannot_be_filled_by_tests_or_excluded_types() {
     );
     run_git(dir, &["commit", "-m", "add API and its mirrors"]);
     let review = review(&repo, &["--approach"], 0);
-    let input = fs::read_dir(dir)
-        .unwrap()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("request-"))
-        .find_map(|e| {
-            let req: Value = serde_json::from_slice(&fs::read(e.path()).unwrap()).unwrap();
-            req["cache_key"]
-                .as_str()?
-                .starts_with("kantei-approach-a-")
-                .then(|| req["user_input"].as_str().unwrap().to_owned())
-        })
-        .unwrap();
+    let input = proposer_packet(dir)["new_surface_inventory"]["public_types"].to_string();
     assert!(input.contains("export class PublicAPI"));
     assert!(!input.contains("export class Mirror"));
     assert!(!input.contains("export class Generated"));

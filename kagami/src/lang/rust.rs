@@ -461,7 +461,7 @@ fn attr_is_runnable_test(attr: &str) -> bool {
     false
 }
 
-fn attr_is_test(attr: &str) -> bool {
+pub(super) fn attr_is_test(attr: &str) -> bool {
     if attr_is_direct_runnable_test(attr) {
         return true;
     }

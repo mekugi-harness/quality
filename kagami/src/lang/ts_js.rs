@@ -554,7 +554,7 @@ pub fn extract(
     )
 }
 
-fn path_is_tsx(rel_path: &str) -> bool {
+pub(super) fn path_is_tsx(rel_path: &str) -> bool {
     Path::new(rel_path)
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("tsx"))
