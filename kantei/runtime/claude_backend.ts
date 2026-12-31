@@ -144,11 +144,13 @@ export function buildClaudeQueryOptions(
     allowedTools: includeMcpTools ? ['mcp__kantei__exec'] : [],
     ...(includeMcpTools && mcpServer ? { mcpServers: { kantei: mcpServer } } : {}),
     ...(includeMcpTools && preToolUseHook
-      ? { hooks: { PreToolUse: [{ hooks: [preToolUseHook] }] } }
+      // StructuredOutput ends the turn. Only evidence lookups consume the budget.
+      ? { hooks: { PreToolUse: [{ matcher: 'mcp__kantei__exec', hooks: [preToolUseHook] }] } }
       : {}),
     persistSession: false,
     cwd: os.tmpdir(),
     systemPrompt: start.instructions,
+    outputFormat: { type: 'json_schema', schema: start.response_schema },
     model: config.model,
     effort: (config.thinking_effort || 'high') as EffortLevel,
     pathToClaudeCodeExecutable: config.claude_executable,

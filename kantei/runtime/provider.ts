@@ -36,6 +36,7 @@ export interface StartMessage {
   config: ProviderConfig;
   instructions: string;
   user_input: string;
+  response_schema: Record<string, unknown>;
   tools: ToolDef[];
   cache_key: string;
   max_steps: number;

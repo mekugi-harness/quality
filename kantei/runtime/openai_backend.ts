@@ -68,6 +68,11 @@ export async function runOpenAIBackend(
           ? { effort: config.thinking_effort as any, summary: 'auto' }
           : undefined,
         providerData: {
+          // Constrain generation but keep the original text for Rust's
+          // validation and diagnostics, even on nonconforming endpoints.
+          text: { format: {
+            type: 'json_schema', name: 'kantei', strict: true, schema: start.response_schema,
+          } },
           ...(start.cache_key ? { prompt_cache_key: start.cache_key } : {}),
           ...(config.service_tier ? { service_tier: config.service_tier } : {}),
         },

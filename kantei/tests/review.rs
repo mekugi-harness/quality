@@ -551,6 +551,8 @@ cat "$HOME/stage-$stage"
     let b = &requests[1];
     assert_eq!(a["max_steps"], 4);
     assert_eq!(b["max_steps"], 6);
+    assert_eq!(a["response_schema"]["required"], json!(["candidates"]));
+    assert!(b["response_schema"]["properties"]["refined_reduction"].is_object());
     assert!(
         a["instructions"]
             .as_str()
@@ -1146,6 +1148,14 @@ fn single_shard_reuses_the_catalog_and_read_tools() {
             .rsplit_once('\n')
             .unwrap();
         let role = selector.split_whitespace().last().unwrap();
+        let schema = &req["response_schema"];
+        assert!(input.contains(&schema.to_string()));
+        let field = if role == "BLOCKING" {
+            "candidates"
+        } else {
+            "bloat_candidates"
+        };
+        assert!(schema["properties"][field].is_object());
         assert!(input.contains(include_str!("../prompts/advisory.md")));
         assert!(input.contains(include_str!("../prompts/blocking.md")));
         let tools: Vec<_> = req["tools"]
@@ -1341,6 +1351,14 @@ fn shard_and_cross_boundary_critics_get_intent_and_turn_limits() {
             } else {
                 continue;
             };
+            let item = &req["response_schema"]["properties"]["candidates"]["items"];
+            assert!(
+                item["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("severity"))
+            );
+            assert_eq!(item["properties"]["severity"]["enum"], json!(["P0", "P1"]));
             // Only the owning shard and cross-boundary pass need this caller.
             let owns = role.contains("diff --git a/one.rs ");
             assert_eq!(role.contains("driver.rs:2"), owns);
@@ -1808,11 +1826,11 @@ fn falsifier_gets_its_role_and_rules_without_critic_roles() {
     run_git(dir, &["commit", "-m", "set project rules"]);
     decide(&repo, trace_proof(), &["--base", "HEAD^^"], 1);
     let prompts = take_requests(dir);
-    let input = prompts
+    let request = prompts
         .iter()
-        .filter_map(|r| r["user_input"].as_str())
-        .find(|input| input.contains("\"proof_type\""))
+        .find(|r| r["response_schema"]["properties"]["proof_type"].is_object())
         .unwrap();
+    let input = request["user_input"].as_str().unwrap();
     assert!(input.contains(include_str!("../prompts/falsifier.md")));
     assert!(input.contains("Use the shared entry point."));
     assert!(!input.contains(include_str!("../prompts/blocking.md")));

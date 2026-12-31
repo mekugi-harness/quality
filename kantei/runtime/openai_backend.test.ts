@@ -7,6 +7,12 @@ const config: OpenAIProviderConfig = {
   model: 'fixture', service_tier: 'default', thinking_effort: 'medium', timeout_ms: 3000,
 };
 
+const schema = {
+  type: 'object', additionalProperties: false,
+  properties: { decision: { type: 'string' }, rejection_reason: { type: 'string' } },
+  required: ['decision', 'rejection_reason'],
+};
+
 test('a streaming critic shares its routing hint before the first turn finishes', async () => {
   const stream = new TransformStream<Uint8Array>();
   const writer = stream.writable.getWriter();
@@ -19,7 +25,7 @@ test('a streaming critic shares its routing hint before the first turn finishes'
   const ready = Promise.withResolvers<void>();
   try {
     const run = runOpenAIBackend({
-      config, instructions: 'Review', user_input: 'input', tools: [],
+      config, response_schema: schema, instructions: 'Review', user_input: 'input', tools: [],
       exec_description: 'Read evidence', cache_key: 'fixture', max_steps: 1, final_prompt: '',
     }, config, {
       emit: event => { events.push(event); ready.resolve(); },
@@ -68,7 +74,7 @@ for (const extraLookup of [false, true]) {
     const lookups: unknown[] = [];
     try {
       const result = await runOpenAIBackend({
-        config, instructions: 'Review', user_input: 'Candidate #0', tools: [{ name: 'read_file' }],
+        config, response_schema: schema, instructions: 'Review', user_input: 'Candidate #0', tools: [{ name: 'read_file' }],
         exec_description: 'Read evidence', cache_key: 'fixture', max_steps: 1, final_prompt: 'Return final JSON now',
       }, config, {
         emit: () => {},
@@ -79,6 +85,10 @@ for (const extraLookup of [false, true]) {
       expect(result).toMatchObject({
         text: decision, tool_calls: 1, steps: answerTurn, budget_exhausted: extraLookup,
       });
+      for (const call of fetch.mock.calls) {
+        const body = await new Request(...call).json();
+        expect(body.text?.format).toMatchObject({ type: 'json_schema', schema, strict: true });
+      }
       const answerRequest = await new Request(...fetch.mock.calls[1]).text();
       expect(answerRequest).toContain('guarded caller');
       expect(answerRequest).toContain('Return final JSON now');

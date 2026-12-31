@@ -926,6 +926,7 @@ impl ApproachPlan {
                     prompts::APPROACH_CHALLENGER
                 ),
                 stage_a_input,
+                stage_a_schema(),
                 ToolProfile::ApproachStageA,
                 format!("kantei-approach-a-{}", read_ctx.head_sha),
             )
@@ -984,6 +985,7 @@ impl ApproachPlan {
                         prompts::APPROACH_STEELMAN
                     ),
                     input,
+                    stage_b_schema(),
                     ToolProfile::FullReadOnly,
                     key,
                 )

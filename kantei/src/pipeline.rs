@@ -996,6 +996,7 @@ async fn run_critic(
         ctx,
         prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
         input,
+        prompts::blocking_critic_schema(),
         runner::ToolProfile::FullReadOnly,
         provider_key,
     )
@@ -1060,6 +1061,7 @@ impl AdvisoryStage {
             self.read_ctx,
             prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
             plan.user_input,
+            prompts::advisory_critic_schema(),
             runner::ToolProfile::FullReadOnly,
             plan.cache_key,
         )
@@ -2146,6 +2148,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     Arc::clone(&rctx),
                     prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
                     f_input,
+                    prompts::falsifier_schema(),
                     runner::ToolProfile::FullReadOnly,
                     cache_key,
                 )

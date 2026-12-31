@@ -11,6 +11,11 @@ import {
 } from './claude_backend.ts';
 import type { ClaudeProviderConfig, StartMessage } from './provider.ts';
 
+const schema = {
+  type: 'object', additionalProperties: false,
+  properties: { ok: { type: 'boolean' } }, required: ['ok'],
+};
+
 test('normalizeClaudeUsage sums uncached, cache_read, and cache_creation into total input_tokens', () => {
   const normalized = normalizeClaudeUsage({
     input_tokens: 1_200,
@@ -83,6 +88,7 @@ test('buildClaudeQueryOptions enforces read-only lockdown, fastMode, and env', (
   const start: StartMessage = {
     config,
     instructions: 'kantei system prompt',
+    response_schema: schema,
     user_input: 'diff payload',
     tools: [{ name: 'read_file' }],
     cache_key: 'kantei-abc-s0',
@@ -102,6 +108,7 @@ test('buildClaudeQueryOptions enforces read-only lockdown, fastMode, and env', (
   const abortController = new AbortController();
   const opts = buildClaudeQueryOptions(start, config, dummyServer, abortController);
 
+  expect(opts.outputFormat).toEqual({ type: 'json_schema', schema });
   expect(opts.tools).toEqual([]);
   expect(opts.settingSources).toEqual([]);
   expect(opts.permissionMode).toBe('dontAsk');
@@ -133,6 +140,7 @@ test('buildClaudeQueryOptions omits fastMode, MCP server, and allowedTools for t
   const start: StartMessage = {
     config,
     instructions: 'system prompt',
+    response_schema: schema,
     user_input: 'diff payload',
     tools: [],
     cache_key: 'kantei-abc-s0',
@@ -185,7 +193,10 @@ rl.on('line', line => {
       duration_api_ms: 4,
       num_turns: 1,
       result: '',
-      structured_output: { ok: true },
+      structured_output: {
+        ok: process.argv.some(arg => arg.startsWith('--json-schema=') &&
+          JSON.parse(arg.slice('--json-schema='.length)).properties.ok.type === 'boolean'),
+      },
       stop_reason: 'end_turn',
       total_cost_usd: 0,
       usage: { input_tokens: 100, cache_read_input_tokens: 400, cache_creation_input_tokens: 0, output_tokens: 25 },
@@ -212,6 +223,7 @@ rl.on('line', line => {
         timeout_ms: 15_000,
       },
       instructions: 'system prompt',
+      response_schema: schema,
       user_input: 'hello',
       tools: [],
       cache_key: 'test-key',

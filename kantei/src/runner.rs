@@ -153,6 +153,7 @@ struct StartPayload {
     config: RuntimeProviderConfig,
     instructions: String,
     user_input: String,
+    response_schema: Value,
     tools: Vec<RuntimeToolDef>,
     cache_key: String,
     max_steps: usize,
@@ -367,6 +368,7 @@ pub async fn run_stage(
     ctx: Arc<RepoReadContext>,
     instructions: String,
     mut user_input: String,
+    response_schema: Value,
     profile: ToolProfile,
     cache_key: String,
 ) -> Result<StageOutput> {
@@ -410,6 +412,7 @@ pub async fn run_stage(
         config: build_runtime_provider_config(cfg),
         instructions,
         user_input,
+        response_schema,
         tools: tool_defs_for_profile(profile),
         cache_key,
         max_steps: cfg.max_steps,
