@@ -569,13 +569,19 @@ fn append_distinct_evidence(dst: &mut String, extra: &str) {
     }
 }
 
-pub fn deduplicate_candidates(mut candidates: Vec<ShardCandidate>) -> Vec<ShardCandidate> {
+pub fn deduplicate_candidates(
+    mut candidates: Vec<ShardCandidate>,
+    mut eligible: impl FnMut(&ShardCandidate) -> bool,
+) -> Vec<ShardCandidate> {
     // Deterministic input order before clustering
     candidates.sort_by_key(|c| (c.sort_shard_id, c.idx));
     let mut merged: Vec<ShardCandidate> = Vec::new();
 
     for mut cand in candidates {
         cand.file = normalize_repo_path(&cand.file);
+        if !eligible(&cand) {
+            continue;
+        }
         let dup_idx = merged.iter().position(|existing| {
             if existing.file != cand.file || !lines_overlap_or_near(existing.lines, cand.lines, 5) {
                 return false;
@@ -738,7 +744,7 @@ mod tests {
                 initial_evidence: "other evidence".to_string(),
             },
         ];
-        let deduped = deduplicate_candidates(cands);
+        let deduped = deduplicate_candidates(cands, |_| true);
         assert_eq!(deduped.len(), 2);
         let winner = deduped.iter().find(|c| c.lines[0] == 45).unwrap();
         assert_eq!(winner.severity, "P0");
@@ -776,7 +782,7 @@ mod tests {
                 initial_evidence: "shutdown race trace".to_string(),
             },
         ];
-        let deduped = deduplicate_candidates(cands);
+        let deduped = deduplicate_candidates(cands, |_| true);
         assert_eq!(deduped.len(), 2);
     }
 

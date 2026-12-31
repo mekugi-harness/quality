@@ -48,7 +48,8 @@ from the pinned head and [read-only Code Mode](ADR-0003-runtime-split-and-code-m
 
 ## 4. Proof and budgets
 
-Deduplicate candidates before falsification. Consider at most three
+Validate file and line ranges at the pinned head before deduplication.
+Deduplicate before falsification. Consider at most three
 `local_control_flow` candidates per file. All blocking channels need the
 same proof: a `reachability_trace` corroborated against the pinned head.
 Neither a proposed test nor a project convention suffices on its own.

@@ -310,13 +310,28 @@ impl ChangedBoundarySummary {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A provider-supplied location, distinct from the explanation. Never
+/// reconstruct a citation by scanning prose or illustrative examples.
+#[derive(Debug, Deserialize)]
 pub struct TraceHopCitation {
-    pub raw: String,
     pub file: String,
-    pub line: Option<usize>,
-    pub end_line: Option<usize>,
-    pub symbol: Option<String>,
+    pub lines: [usize; 2],
+    pub symbol: String,
+    pub step: String,
+}
+
+impl fmt::Display for TraceHopCitation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [lo, hi] = self.lines;
+        write!(f, "{}:{lo}", self.file)?;
+        if lo != hi {
+            write!(f, "-{hi}")?;
+        }
+        if !self.symbol.is_empty() {
+            write!(f, " ({})", self.symbol)?;
+        }
+        write!(f, " {}", self.step)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -625,6 +640,7 @@ struct IndexedRef {
     graph: GraphSnapshot,
     trace_outgoing: OnceLock<Vec<Vec<u32>>>,
     trace_files: HashMap<String, TraceFile>,
+    fallback_lines: Mutex<HashMap<String, usize>>,
     mod_scopes: HashMap<String, String>,
     dead_mod_scopes: DeadModScopes,
     known_paths: HashSet<String>,
@@ -1454,6 +1470,7 @@ fn build_indexed_ref(
             graph: snapshot,
             trace_outgoing: OnceLock::new(),
             trace_files,
+            fallback_lines: Mutex::default(),
             mod_scopes,
             dead_mod_scopes,
             known_paths,
@@ -3222,35 +3239,45 @@ impl KagamiIndex {
         self.inner.head.as_ref().err().map(String::as_str)
     }
 
+    /// Apply the same pinned-file boundary to critic locations and proof hops.
+    pub fn check_head_span(&self, file: &str, [lo, hi]: [usize; 2]) -> Result<(), String> {
+        let head = self.resolve_ref(false)?;
+        if !head.known_paths.contains(file) {
+            return Err(format!("nonexistent file '{file}' at head"));
+        }
+        let total = head
+            .trace_files
+            .get(file)
+            .map(|ext| ext.total_lines)
+            // Extractors use a minimum span of one even for empty files.
+            .filter(|&n| n > 1)
+            .or_else(|| {
+                if let Some(&count) = head.fallback_lines.lock().ok()?.get(file) {
+                    return Some(count);
+                }
+                let count = git_blob_line_count(&self.inner.repo, &self.inner.head_sha, file)?;
+                head.fallback_lines
+                    .lock()
+                    .ok()?
+                    .insert(file.to_owned(), count);
+                Some(count)
+            })
+            .ok_or_else(|| format!("cannot check lines in '{file}' at head"))?;
+        if lo == 0 || lo > hi || hi > total {
+            return Err(format!(
+                "invalid or out-of-range line {file}:{lo}-{hi} (file has {total} lines at head)"
+            ));
+        }
+        Ok(())
+    }
+
     pub fn corroborate_reachability_trace(
         &self,
-        evidence: &str,
+        hops: &[TraceHopCitation],
         primary_file: &str,
         [first, last]: [usize; 2],
     ) -> Result<ReachabilityCorroboration, String> {
         let head_idx = self.resolve_ref(false)?;
-        if !head_idx.known_paths.contains(primary_file) {
-            return Err(format!(
-                "reported file '{primary_file}' does not exist at head"
-            ));
-        }
-        let line_count = |path: &str| {
-            head_idx
-                .trace_files
-                .get(path)
-                .map(|ext| ext.total_lines)
-                // Extractors use a minimum span of one even for empty files.
-                .filter(|&n| n > 1)
-                .or_else(|| git_blob_line_count(&self.inner.repo, &self.inner.head_sha, path))
-                .ok_or_else(|| format!("cannot check lines in '{path}' at head"))
-        };
-        let primary_count = line_count(primary_file)?;
-        if first == 0 || first > last || last > primary_count {
-            return Err(format!(
-                "invalid reported range {primary_file}:{first}-{last} (file has {primary_count} lines at head)"
-            ));
-        }
-        let hops = extract_trace_hops(evidence, &head_idx.known_paths);
         if hops.is_empty() {
             return Err("reachability_trace has no source citations".to_owned());
         }
@@ -3273,196 +3300,193 @@ impl KagamiIndex {
 
         let mut symbols_corroborated = 0usize;
         let mut resolved_hop_ids: Vec<Vec<u32>> = Vec::with_capacity(hops.len());
+        let mut unresolved = std::collections::BTreeMap::new();
 
-        for hop in &hops {
-            let resolved_file_owned = resolve_hop_file_path(
-                &hop.file,
-                &self.inner.focus_paths,
-                &head_idx.known_paths,
-                &head_idx.trace_files,
-                &syms_by_file,
-            );
-            let Some(resolved_file) = resolved_file_owned.as_deref() else {
-                return Err(format!(
-                    "reachability_trace cites nonexistent file '{}' at head (hop: {})",
-                    hop.file, hop.raw
-                ));
-            };
-            let primary = resolved_file == primary_file;
-            let file_ext = head_idx.trace_files.get(resolved_file);
-            if let Some(ln) = hop.line {
-                let end = hop.end_line.unwrap_or(ln);
-                let total = if primary {
-                    primary_count
-                } else {
-                    line_count(resolved_file)?
-                };
-                if ln == 0 || ln > end || end > total {
+        for hop in hops {
+            let file = hop.file.as_str();
+            self.check_head_span(file, hop.lines)?;
+            let primary = file == primary_file;
+            let [lo, hi] = hop.lines;
+            primary_cited |= primary && lo <= last && hi >= first;
+            let query = hop.symbol.trim();
+            let lang = detect_language(Path::new(file));
+            if query.is_empty() {
+                if lang == Some(Language::Just) {
+                    unresolved
+                        .entry((file, lang))
+                        .or_insert_with(Vec::new)
+                        .push((
+                            query,
+                            Span {
+                                start_line: lo,
+                                end_line: hi,
+                            },
+                        ));
+                } else if !matches!(lang, None | Some(Language::Markdown | Language::JsonSchema)) {
                     return Err(format!(
-                        "reachability_trace cites invalid or out-of-range line {resolved_file}:{ln}-{end} (file has {total} lines; hop: {})",
-                        hop.raw
+                        "reachability_trace lacks a code symbol at {file}:{lo}-{hi}"
                     ));
                 }
-                primary_cited |= primary && ln <= last && end >= first;
+                resolved_hop_ids.push(Vec::new());
+                continue;
             }
 
-            let file_syms = syms_by_file
-                .get(resolved_file)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+            let file_syms = syms_by_file.get(file).map(Vec::as_slice).unwrap_or(&[]);
             let mut hop_ids = Vec::new();
-            if let Some(ref sym_query) = hop.symbol {
-                // An ignored source has no graph, but we can still check the
-                // named identifier in the pinned blob.
-                if !is_markdown_path(resolved_file)
-                    && (file_ext.is_some() || detect_language(Path::new(resolved_file)).is_some())
+            for &id in file_syms {
+                let sym = &graph.symbols[id as usize];
+                if sym.span.start_line <= hi
+                    && sym.span.end_line >= lo
+                    && symbol_matches_query(sym, query)
                 {
-                    let cited_range = hop.line.map(|ln| (ln, hop.end_line.unwrap_or(ln)));
-                    for &id in file_syms {
-                        let s = &graph.symbols[id as usize];
-                        if !symbol_matches_query(s, sym_query) {
-                            continue;
-                        }
-                        if let Some((lo, hi)) = cited_range {
-                            let span_lo = s.span.start_line.saturating_sub(2);
-                            let span_hi = s.span.end_line.saturating_add(2);
-                            if lo <= span_hi && hi >= span_lo {
-                                hop_ids.push(id);
-                            }
-                        } else {
-                            hop_ids.push(id);
-                        }
-                    }
-                    let mut matched = !hop_ids.is_empty();
-                    let mut query_candidates: Vec<&str> = vec![sym_query.as_str()];
-                    for u in file_ext.into_iter().flat_map(|ext| &ext.rust_uses) {
-                        if u.local_name == *sym_query {
-                            query_candidates.push(u.target_path.as_str());
-                            if let Some(tail) = u.target_path.rsplit("::").next() {
-                                query_candidates.push(tail);
-                            }
-                        }
-                    }
-                    let mut bound_call = query_candidates.len() > 1;
-                    if !matched && let Some(edge_indices) = edges_by_file.get(resolved_file) {
-                        for &eidx in edge_indices {
-                            let edge = &graph.edges[eidx];
-                            let to_sym = &graph.symbols[edge.to as usize];
-                            if !query_candidates
-                                .iter()
-                                .any(|q| symbol_matches_query(to_sym, q))
-                            {
-                                continue;
-                            }
-                            bound_call |=
-                                matches!(to_sym.kind, SymbolKind::Function | SymbolKind::Method);
-                            let line_matches = match cited_range {
-                                None => true,
-                                Some((lo, hi)) => {
-                                    let line = edge.line as usize;
-                                    if line > 0 {
-                                        line >= lo.saturating_sub(2) && line <= hi.saturating_add(2)
-                                    } else {
-                                        let from = &graph.symbols[edge.from as usize];
-                                        from.file == resolved_file
-                                            && from.span.start_line <= hi
-                                            && from.span.end_line >= lo
-                                    }
-                                }
-                            };
-                            if line_matches {
-                                hop_ids.push(edge.to);
-                                matched = true;
-                            }
-                        }
-                    }
-                    if !matched {
-                        // Locals and fields without a resolved type need not have
-                        // graph nodes. Check the actual syntax at head, never a
-                        // substring, a comment or a different scope in the file.
-                        let (lo, mut hi) = cited_range.unwrap_or((1, usize::MAX));
-                        if hop.line.is_some() && hop.end_line.is_none() && !bound_call {
-                            // A single line may name the start of the enclosing
-                            // definition. Explicit ranges and known call sites
-                            // stay bound to their cited lines.
-                            hi = file_syms
-                                .iter()
-                                .map(|&id| &graph.symbols[id as usize])
-                                .filter(|s| {
-                                    s.span.start_line == lo && !is_non_code_boundary_kind(s.kind)
-                                })
-                                .map(|s| s.span.end_line)
-                                .min()
-                                .unwrap_or(lo);
-                        }
-                        let local = git::read_blob_prefix(
-                            &self.inner.repo,
-                            &self.inner.head_sha,
-                            resolved_file,
-                            MAX_BLOB_BYTES,
-                        )
-                        .and_then(|(_, src)| {
-                            kagami::lang::identifier_line(
-                                resolved_file,
-                                &src,
-                                sym_query,
-                                &Span {
-                                    start_line: lo,
-                                    end_line: hi,
-                                },
-                                ParseControl {
-                                    cancel: None,
-                                    parse_timeout_micros: Some(MAX_PARSE_TIMEOUT_MICROS),
-                                },
-                            )
-                        });
-                        matched = local.is_some();
-                        primary_cited |=
-                            primary && local.is_some_and(|line| (first..=last).contains(&line));
-                    }
-                    if !matched {
-                        let reason = match cited_range {
-                            Some((lo, hi)) => format!(
-                                "reachability_trace cites symbol '{sym_query}' without a matching definition, reference or identifier in {resolved_file}:{lo}-{hi} (hop: {})",
-                                hop.raw
-                            ),
-                            None => format!(
-                                "reachability_trace cites symbol '{}' not found in '{}' at head (hop: {})",
-                                sym_query, resolved_file, hop.raw
-                            ),
-                        };
-                        return Err(reason);
-                    }
-                    symbols_corroborated += 1;
-                }
-            } else if let Some(ln) = hop.line {
-                for &id in file_syms {
-                    let s = &graph.symbols[id as usize];
-                    if !is_non_code_boundary_kind(s.kind)
-                        && s.span.start_line <= ln
-                        && s.span.end_line >= ln
-                    {
-                        hop_ids.push(id);
-                    }
-                }
-                if !hop_ids.is_empty() {
-                    symbols_corroborated += 1;
+                    hop_ids.push(id);
+                    // A single line naming the start of a definition may
+                    // stand for its body, not for a nearby call.
+                    primary_cited |= primary
+                        && lo == hi
+                        && lo == sym.span.start_line
+                        && sym.span.start_line <= last
+                        && sym.span.end_line >= first;
                 }
             }
-            // A named definition, with no line or its exact starting line,
-            // can stand for its body. Never widen a range or a nearby call.
-            if primary && hop.symbol.is_some() && hop.end_line.is_none() {
-                primary_cited |= hop_ids.iter().any(|&id| {
-                    let symbol = &graph.symbols[id as usize];
-                    symbol.file == primary_file
-                        && hop.line.is_none_or(|line| line == symbol.span.start_line)
-                        && symbol.span.start_line <= last
-                        && symbol.span.end_line >= first
-                });
+
+            let mut bound_call = false;
+            if hop_ids.is_empty() {
+                let mut names = vec![query];
+                for u in head_idx
+                    .trace_files
+                    .get(file)
+                    .into_iter()
+                    .flat_map(|ext| &ext.rust_uses)
+                {
+                    if u.local_name == query {
+                        names.push(u.target_path.as_str());
+                        if let Some(tail) = u.target_path.rsplit("::").next() {
+                            names.push(tail);
+                        }
+                    }
+                }
+                bound_call = names.len() > 1;
+                for &eidx in edges_by_file.get(file).into_iter().flatten() {
+                    let edge = &graph.edges[eidx];
+                    let to = &graph.symbols[edge.to as usize];
+                    if !names.iter().any(|q| symbol_matches_query(to, q)) {
+                        continue;
+                    }
+                    bound_call |= matches!(to.kind, SymbolKind::Function | SymbolKind::Method);
+                    let line = edge.line as usize;
+                    if line != 0 {
+                        if (lo..=hi).contains(&line) {
+                            hop_ids.push(edge.to);
+                        }
+                    } else {
+                        let from = &graph.symbols[edge.from as usize];
+                        if from.file == file
+                            && from.span.start_line <= hi
+                            && from.span.end_line >= lo
+                        {
+                            hop_ids.push(edge.to);
+                        }
+                    }
+                }
             }
+
+            if hop_ids.is_empty() {
+                // Locals and untyped fields may lack graph nodes. Check
+                // the exact identifier in the pinned source, including
+                // files excluded from the graph.
+                let end_line = if lo == hi && !bound_call {
+                    file_syms
+                        .iter()
+                        .map(|&id| &graph.symbols[id as usize])
+                        .filter(|s| s.span.start_line == lo && !is_non_code_boundary_kind(s.kind))
+                        .map(|s| s.span.end_line)
+                        .min()
+                        .unwrap_or(hi)
+                } else {
+                    hi
+                };
+                unresolved
+                    .entry((file, lang))
+                    .or_insert_with(Vec::new)
+                    .push((
+                        query,
+                        Span {
+                            start_line: lo,
+                            end_line,
+                        },
+                    ));
+            }
+            symbols_corroborated += 1;
             hop_ids.sort();
             hop_ids.dedup();
             resolved_hop_ids.push(hop_ids);
+        }
+
+        // A trace often cites several variables in a single function.
+        // Keep at most one pinned blob and syntax tree live at a time.
+        for ((file, lang), queries) in unresolved {
+            let (_, src) =
+                git::read_blob_prefix(&self.inner.repo, &self.inner.head_sha, file, MAX_BLOB_BYTES)
+                    .ok_or_else(|| format!("cannot read cited file '{file}' at head"))?;
+            let missing = |query: &str, span: Span| {
+                format!(
+                    "reachability_trace cites symbol '{query}' without a matching definition, reference or identifier in {file}:{}-{}",
+                    span.start_line, span.end_line
+                )
+            };
+            if matches!(
+                lang,
+                None | Some(Language::Markdown | Language::JsonSchema | Language::Just)
+            ) {
+                for (query, span) in queries {
+                    if !src
+                        .lines()
+                        .take(span.end_line)
+                        .skip(span.start_line - 1)
+                        .any(|line| {
+                            if lang != Some(Language::Just) {
+                                return find_identifier_mention_line(line, query).is_some();
+                            }
+                            // Recipes need graph evidence. Top-level Just settings
+                            // and ordinary assignments have no syntax-tree node.
+                            let key = if let Some(setting) = line.strip_prefix("set ") {
+                                setting.split([':', '#']).next().unwrap_or("").trim()
+                            } else if let Some((lhs, _)) = line.split_once(":=") {
+                                lhs.trim_end()
+                            } else {
+                                return false;
+                            };
+                            !key.is_empty()
+                                && key.bytes().all(|b| is_ident_byte(b) || b == b'-')
+                                && (query.is_empty() || key == query)
+                        })
+                    {
+                        return Err(missing(query, span));
+                    }
+                }
+                continue;
+            }
+            let lookup = kagami::lang::IdentifierLookup::parse(
+                file,
+                src,
+                ParseControl {
+                    cancel: None,
+                    parse_timeout_micros: Some(MAX_PARSE_TIMEOUT_MICROS),
+                },
+            )
+            .ok_or_else(|| format!("cannot verify identifiers in '{file}' at head"))?;
+            for (query, span) in queries {
+                let mut lines = lookup.lines(query, span).peekable();
+                if lines.peek().is_none() {
+                    return Err(missing(query, span));
+                }
+                if !primary_cited && file == primary_file {
+                    // A definition-start citation can cover a later use, even
+                    // if a binding or earlier use also matches the query.
+                    primary_cited = lines.any(|line| (first..=last).contains(&line));
+                }
+            }
         }
         if !primary_cited {
             return Err(format!(
@@ -3644,105 +3668,6 @@ fn has_graph_path_within_depth(
         }
     }
     false
-}
-
-fn is_plausible_repo_path(raw: &str, require_known_ext: bool) -> bool {
-    let s = raw.trim();
-    if s.is_empty()
-        || s.contains("://")
-        || s.starts_with("http:")
-        || s.starts_with("https:")
-        || s.starts_with("ws:")
-        || s.starts_with("wss:")
-        || s.contains("..")
-    {
-        return false;
-    }
-    let lower = s.to_ascii_lowercase();
-    let base = lower.rsplit('/').next().unwrap_or(&lower);
-    let known_bare = matches!(base, "dockerfile" | "makefile" | "justfile");
-    const KNOWN_EXTS: &[&str] = &[
-        ".rs",
-        ".go",
-        ".ts",
-        ".tsx",
-        ".js",
-        ".jsx",
-        ".mjs",
-        ".cjs",
-        ".svelte",
-        ".py",
-        ".sh",
-        ".bash",
-        ".md",
-        ".markdown",
-        ".json",
-        ".toml",
-        ".yml",
-        ".yaml",
-        ".sql",
-        ".proto",
-        ".c",
-        ".h",
-        ".cc",
-        ".cpp",
-        ".hpp",
-        ".java",
-        ".kt",
-        ".rb",
-        ".php",
-        ".css",
-        ".scss",
-        ".html",
-    ];
-    let has_known_ext = KNOWN_EXTS.iter().any(|ext| lower.ends_with(ext));
-    if require_known_ext {
-        return has_known_ext || known_bare;
-    }
-    if known_bare || has_known_ext {
-        return true;
-    }
-    s.contains('/') && base.contains('.')
-}
-
-fn is_valid_symbol_token(raw: &str) -> bool {
-    let s = raw.trim().trim_end_matches("()");
-    if s.is_empty() || s.len() > 160 {
-        return false;
-    }
-    let mut chars = s.chars().peekable();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return false;
-    }
-    while let Some(c) = chars.next() {
-        if c.is_ascii_alphanumeric() || c == '_' {
-            continue;
-        }
-        if c == ':' && chars.peek() == Some(&':') {
-            chars.next();
-            if chars
-                .peek()
-                .is_none_or(|nc| !(nc.is_ascii_alphabetic() || *nc == '_'))
-            {
-                return false;
-            }
-            continue;
-        }
-        if c == '.' {
-            if chars
-                .peek()
-                .is_none_or(|nc| !(nc.is_ascii_alphabetic() || *nc == '_'))
-            {
-                return false;
-            }
-            continue;
-        }
-        return false;
-    }
-    true
 }
 
 fn is_removed_interface_candidate(name: &str) -> bool {
@@ -4001,361 +3926,6 @@ fn git_blob_line_count(repo: &Path, git_ref: &str, rel_path: &str) -> Option<usi
         return None;
     }
     Some(String::from_utf8_lossy(&out.stdout).lines().count())
-}
-
-fn is_path_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b'[' | b']' | b'@')
-}
-
-fn strip_unmatched_leading_brackets(mut start: usize, end: usize, evidence: &str) -> (usize, &str) {
-    let bytes = evidence.as_bytes();
-    while start < end && bytes[start] == b'[' {
-        let rest = &evidence[start..end];
-        let opens = rest.bytes().filter(|&b| b == b'[').count();
-        let closes = rest.bytes().filter(|&b| b == b']').count();
-        if opens > closes {
-            start += 1;
-        } else {
-            break;
-        }
-    }
-    (start, &evidence[start..end])
-}
-
-fn is_single_quoted_path_candidate(candidate: &str) -> bool {
-    !candidate.contains('\n')
-        && !candidate.contains(':')
-        && !candidate.contains("->")
-        && !candidate.contains("=>")
-        && !candidate.contains('→')
-        && is_plausible_repo_path(candidate, false)
-}
-
-fn scan_path_before_colon(evidence: &str, colon_idx: usize) -> (usize, &str) {
-    let bytes = evidence.as_bytes();
-    // Case A: `path with spaces`:line or "path with spaces":line
-    if colon_idx > 0 && matches!(bytes[colon_idx - 1], b'`' | b'"' | b'\'') {
-        let delim = bytes[colon_idx - 1];
-        if let Some(open_idx) = evidence[..colon_idx - 1].rfind(delim as char) {
-            let candidate = &evidence[open_idx + 1..colon_idx - 1];
-            if is_single_quoted_path_candidate(candidate) {
-                return (open_idx + 1, candidate);
-            }
-        }
-    }
-
-    // Case B: `path with spaces:line` (colon inside backticks or quotes)
-    if let Some((open_idx, delim)) = find_enclosing_quote_start(evidence, colon_idx)
-        && evidence[colon_idx + 1..]
-            .find(delim as char)
-            .is_some_and(|rel| {
-                let after_colon = &evidence[colon_idx + 1..colon_idx + 1 + rel];
-                after_colon
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || matches!(b, b'L' | b'-'))
-            })
-    {
-        let candidate = &evidence[open_idx + 1..colon_idx];
-        if is_single_quoted_path_candidate(candidate) {
-            return (open_idx + 1, candidate);
-        }
-    }
-
-    // Case C: unquoted path token
-    let mut path_end = colon_idx;
-    if path_end > 0 && matches!(bytes[path_end - 1], b'`' | b'"' | b'\'') {
-        path_end -= 1;
-    }
-    let mut path_start = path_end;
-    while path_start > 0 && is_path_byte(bytes[path_start - 1]) {
-        path_start -= 1;
-    }
-    strip_unmatched_leading_brackets(path_start, path_end, evidence)
-}
-
-fn find_enclosing_quote_start(evidence: &str, pos: usize) -> Option<(usize, u8)> {
-    let prefix = &evidence[..pos];
-    for delim in *b"`\"" {
-        let mut count = 0usize;
-        let mut last = None;
-        for (idx, b) in prefix.bytes().enumerate() {
-            if b == delim {
-                count += 1;
-                last = Some(idx);
-            }
-        }
-        if count % 2 == 1
-            && let Some(idx) = last
-            && !prefix[idx..].contains('\n')
-        {
-            return Some((idx, delim));
-        }
-    }
-    None
-}
-
-fn extract_trace_hops(evidence: &str, known_paths: &HashSet<String>) -> Vec<TraceHopCitation> {
-    let bytes = evidence.as_bytes();
-    let mut hops: Vec<TraceHopCitation> = Vec::new();
-    let mut seen = HashSet::new();
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        if bytes[i] == b':' {
-            // Case 1: file::Symbol (double colon without line number)
-            if i + 1 < bytes.len() && bytes[i + 1] == b':' {
-                let mut start = i;
-                while start > 0 && is_path_byte(bytes[start - 1]) {
-                    start -= 1;
-                }
-                let (start, raw_path) = strip_unmatched_leading_brackets(start, i, evidence);
-                if is_plausible_repo_path(raw_path, true) {
-                    let sym_start = i + 2;
-                    let mut sym_end = sym_start;
-                    while sym_end < bytes.len()
-                        && (bytes[sym_end].is_ascii_alphanumeric()
-                            || matches!(bytes[sym_end], b'_' | b':' | b'.'))
-                    {
-                        sym_end += 1;
-                    }
-                    let mut end = sym_end;
-                    if evidence[end..].starts_with("()") {
-                        end += 2;
-                    }
-                    let sym_raw = evidence[sym_start..sym_end].trim_end_matches([':', '.']);
-                    if is_valid_symbol_token(sym_raw) {
-                        let norm = normalize_path(raw_path);
-                        let sym = Some(sym_raw.to_string());
-                        if !norm.is_empty() && seen.insert((norm.clone(), None, None, sym.clone()))
-                        {
-                            hops.push(TraceHopCitation {
-                                raw: evidence[start..end].to_string(),
-                                file: norm,
-                                line: None,
-                                end_line: None,
-                                symbol: sym,
-                            });
-                        }
-                        i = end;
-                        continue;
-                    }
-                }
-                i += 2;
-                continue;
-            }
-
-            // Case 2: file:line (or `file`:line or `file with spaces:line`)
-            let (path_start, raw_path) = scan_path_before_colon(evidence, i);
-
-            let mut num_start = i + 1;
-            if num_start < bytes.len() && bytes[num_start] == b'L' {
-                num_start += 1;
-            }
-            let mut num_end = num_start;
-            while num_end < bytes.len() && bytes[num_end].is_ascii_digit() {
-                num_end += 1;
-            }
-            if num_end > num_start
-                && (is_plausible_repo_path(raw_path, false) || known_paths.contains(raw_path))
-                && let Ok(line_num) = evidence[num_start..num_end].parse::<usize>()
-            {
-                // Parse optional -end_line range (e.g. file.rs:10-24)
-                let mut after = num_end;
-                let mut end_line: Option<usize> = None;
-                if after < bytes.len() && bytes[after] == b'-' {
-                    let mut range_end = after + 1;
-                    if range_end < bytes.len() && bytes[range_end] == b'L' {
-                        range_end += 1;
-                    }
-                    let d_start = range_end;
-                    while range_end < bytes.len() && bytes[range_end].is_ascii_digit() {
-                        range_end += 1;
-                    }
-                    if range_end > d_start {
-                        end_line = evidence[d_start..range_end].parse::<usize>().ok();
-                        after = range_end;
-                    }
-                }
-                let mut raw_end = after;
-                if raw_end < bytes.len() && matches!(bytes[raw_end], b'`' | b'"' | b'\'') {
-                    raw_end += 1;
-                }
-
-                // Look for an explicit symbol citation right after or right before file:line
-                let (symbol, final_end) = extract_adjacent_symbol(evidence, path_start, raw_end);
-                let norm = normalize_path(raw_path);
-                if !norm.is_empty()
-                    && seen.insert((norm.clone(), Some(line_num), end_line, symbol.clone()))
-                {
-                    hops.push(TraceHopCitation {
-                        raw: evidence[path_start..final_end].trim().to_string(),
-                        file: norm,
-                        line: Some(line_num),
-                        end_line,
-                        symbol,
-                    });
-                }
-                i = final_end.max(after);
-                continue;
-            }
-        }
-        i += 1;
-    }
-    hops
-}
-
-fn extract_adjacent_symbol(
-    evidence: &str,
-    path_start: usize,
-    after_citation: usize,
-) -> (Option<String>, usize) {
-    let tail = &evidence[after_citation..];
-
-    // Form A: file:line::Symbol
-    if let Some(rest) = tail.strip_prefix("::") {
-        let len = rest
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.'))
-            .count();
-        let sym = rest[..len].trim_end_matches([':', '.']);
-        if is_valid_symbol_token(sym) {
-            let mut end = after_citation + 2 + len;
-            if evidence[end..].starts_with("()") {
-                end += 2;
-            }
-            return (Some(sym.to_string()), end);
-        }
-    }
-
-    let ws_len = tail
-        .bytes()
-        .take_while(|b| *b == b' ' || *b == b'\t')
-        .count();
-    let trimmed_tail = &tail[ws_len..];
-
-    // Form B: file:line (Symbol) or file:line (`Symbol`)
-    if let Some(after_open) = trimmed_tail.strip_prefix('(')
-        && let Some(close_idx) = after_open
-            .match_indices(')')
-            .map(|(idx, _)| idx)
-            .find(|&idx| !after_open[..idx].ends_with('('))
-    {
-        let inner = after_open[..close_idx].trim().trim_matches('`').trim();
-        let cleaned = inner.trim_end_matches("()");
-        if is_valid_symbol_token(cleaned) {
-            return (
-                Some(cleaned.to_string()),
-                after_citation + ws_len + 1 + close_idx + 1,
-            );
-        }
-    }
-
-    // Form C: file:line `Symbol`
-    if let Some(after_tick) = trimmed_tail.strip_prefix('`')
-        && let Some(close_idx) = after_tick.find('`')
-    {
-        let inner = after_tick[..close_idx].trim();
-        let cleaned = inner.trim_end_matches("()");
-        if is_valid_symbol_token(cleaned) {
-            return (
-                Some(cleaned.to_string()),
-                after_citation + ws_len + 1 + close_idx + 1,
-            );
-        }
-    }
-
-    // Form D: file:line Symbol() (explicit parens after token)
-    let tok_len = trimmed_tail
-        .bytes()
-        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.'))
-        .count();
-    if tok_len > 0 && trimmed_tail[tok_len..].starts_with("()") {
-        let sym = trimmed_tail[..tok_len].trim_end_matches([':', '.']);
-        if is_valid_symbol_token(sym) {
-            return (Some(sym.to_string()), after_citation + ws_len + tok_len + 2);
-        }
-    }
-
-    // Form E: Symbol (file:line) or `Symbol` (`file:line`) or Symbol [file:line]
-    let prefix = evidence[..path_start].trim_end_matches(['`', '"', '\'']);
-    let prefix_trimmed = prefix.trim_end();
-    if let Some(before_delim) = prefix_trimmed
-        .strip_suffix('(')
-        .or_else(|| prefix_trimmed.strip_suffix('['))
-    {
-        let before_trim = before_delim.trim_end();
-        let was_backticked = before_trim.ends_with('`');
-        let before = before_trim.trim_end_matches('`');
-        let tok_start = before
-            .bytes()
-            .rposition(|b| {
-                !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.' | b'(' | b')'))
-            })
-            .map_or(0, |p| p + 1);
-        let raw_tok = &before[tok_start..];
-        if is_unambiguous_form_e_symbol(raw_tok, was_backticked) {
-            let cand = raw_tok.trim_end_matches("()");
-            return (Some(cand.to_string()), after_citation);
-        }
-    }
-
-    (None, after_citation)
-}
-
-fn is_unambiguous_form_e_symbol(raw_tok: &str, was_backticked: bool) -> bool {
-    let has_parens = raw_tok.ends_with("()");
-    let cand = raw_tok.trim_end_matches("()");
-    if !is_valid_symbol_token(cand) {
-        return false;
-    }
-    if was_backticked || has_parens {
-        return true;
-    }
-    // Trace labels in prose are not implicitly cited identifiers.
-    if matches!(cand, "entry_point" | "call_path" | "failing_state") {
-        return false;
-    }
-    cand.contains("::")
-        || cand.contains('.')
-        || cand.contains('_')
-        || cand.bytes().skip(1).any(|b| b.is_ascii_uppercase())
-}
-
-fn resolve_hop_file_path(
-    hop_file: &str,
-    focus_paths: &HashSet<String>,
-    known_paths: &HashSet<String>,
-    extracts_by_file: &HashMap<String, TraceFile>,
-    syms_by_file: &HashMap<&str, Vec<u32>>,
-) -> Option<String> {
-    if known_paths.contains(hop_file)
-        || extracts_by_file.contains_key(hop_file)
-        || syms_by_file.contains_key(hop_file)
-    {
-        return Some(hop_file.to_string());
-    }
-    if hop_file.contains('/') {
-        return None;
-    }
-    let suffix = format!("/{hop_file}");
-    // Prefer unambiguous match among changed (focus) files first, then fall back to all known paths
-    let mut focus_matches = focus_paths
-        .iter()
-        .filter(|p| (*p == hop_file || p.ends_with(&suffix)) && known_paths.contains(*p));
-    if let Some(first) = focus_matches.next()
-        && focus_matches.next().is_none()
-    {
-        return Some(first.clone());
-    }
-    let mut known_matches = known_paths
-        .iter()
-        .filter(|p| *p == hop_file || p.ends_with(&suffix));
-    if let Some(first) = known_matches.next()
-        && known_matches.next().is_none()
-    {
-        return Some(first.clone());
-    }
-    None
 }
 
 #[cfg(test)]
@@ -5861,6 +5431,15 @@ struct PreexistingDeadType {
         }
     }
 
+    fn hop(file: &str, lines: [usize; 2], symbol: &str) -> TraceHopCitation {
+        TraceHopCitation {
+            file: file.into(),
+            lines,
+            symbol: symbol.into(),
+            step: "passes the request".into(),
+        }
+    }
+
     #[test]
     fn test_corroborate_reachability_trace_accepts_real_hops_and_rejects_hallucinated_hops() {
         let repo = TempGitRepo::new("trace-corroboration");
@@ -5896,23 +5475,38 @@ struct PreexistingDeadType {
         );
 
         let config = idx
-            .corroborate_reachability_trace("go.mod:3 conflicts with go.mod:4", "go.mod", [3, 4])
+            .corroborate_reachability_trace(
+                &[hop("go.mod", [3, 3], ""), hop("go.mod", [4, 4], "")],
+                "go.mod",
+                [3, 4],
+            )
             .unwrap();
         assert_eq!(config.hops_checked, 2);
         assert!(
-            idx.corroborate_reachability_trace("go.mod:42", "go.mod", [3, 4])
+            idx.corroborate_reachability_trace(&[hop("go.mod", [42, 42], "")], "go.mod", [3, 4])
                 .is_err()
         );
         let ci = idx
-            .corroborate_reachability_trace("Jenkinsfile:1", "Jenkinsfile", [1, 1])
+            .corroborate_reachability_trace(
+                &[hop("Jenkinsfile", [1, 1], "")],
+                "Jenkinsfile",
+                [1, 1],
+            )
             .unwrap();
         assert_eq!(ci.hops_checked, 1);
 
         // 1. Valid multi-hop trace with real files, module-qualified symbol, and real symbols
-        let ok = idx.corroborate_reachability_trace(
-            "src/main.rs:3 (main) -> src/auth.rs:1-3 (crate::auth::verify_token) -> src/db.rs:1 (check_session) -> failing_state: session accepted",
-            "src/auth.rs", [1, 1],
-        ).unwrap();
+        let ok = idx
+            .corroborate_reachability_trace(
+                &[
+                    hop("src/main.rs", [3, 3], "main"),
+                    hop("src/auth.rs", [1, 3], "crate::auth::verify_token"),
+                    hop("src/db.rs", [1, 1], "check_session"),
+                ],
+                "src/auth.rs",
+                [1, 1],
+            )
+            .unwrap();
         assert_eq!(ok.hops_checked, 3);
         assert_eq!(ok.symbols_corroborated, 3);
         assert!(
@@ -5923,7 +5517,10 @@ struct PreexistingDeadType {
         // 2. Hallucinated symbol inside an existing file must be rejected
         let bad_sym = idx
             .corroborate_reachability_trace(
-                "src/main.rs:3 (main) -> src/auth.rs:1 (ghost_validator)",
+                &[
+                    hop("src/main.rs", [3, 3], "main"),
+                    hop("src/auth.rs", [1, 1], "ghost_validator"),
+                ],
                 "src/auth.rs",
                 [1, 1],
             )
@@ -5936,7 +5533,10 @@ struct PreexistingDeadType {
         // 3. Hallucinated file must be rejected
         let bad_file = idx
             .corroborate_reachability_trace(
-                "src/main.rs:3 (main) -> src/nonexistent.rs:10 (verify_token)",
+                &[
+                    hop("src/main.rs", [3, 3], "main"),
+                    hop("src/nonexistent.rs", [10, 10], "verify_token"),
+                ],
                 "src/auth.rs",
                 [1, 1],
             )
@@ -5945,38 +5545,28 @@ struct PreexistingDeadType {
 
         // 4. Out-of-range line number must be rejected
         let bad_line = idx
-            .corroborate_reachability_trace("src/auth.rs:999 (verify_token)", "src/auth.rs", [1, 1])
-            .unwrap_err();
-        assert!(bad_line.contains("out-of-range line"), "{bad_line}");
-
-        // 5. Non-kagami CI workflow file + parenthesized English prose must NOT false-reject
-        idx.corroborate_reachability_trace(
-            ".github/workflows/ci.yml:1 (missing permissions block) -> workflow runs with write-all",
-            ".github/workflows/ci.yml", [1,1],
-        ).unwrap();
-
-        // 6. Multi-byte UTF-8 punctuation/arrows immediately after symbol citations must never panic
-        let unicode_ok = idx
             .corroborate_reachability_trace(
-                "src/main.rs::main→src/auth.rs::verify_token—src/db.rs:1 (check_session)",
+                &[hop("src/auth.rs", [999, 999], "verify_token")],
                 "src/auth.rs",
                 [1, 1],
             )
-            .unwrap();
-        assert_eq!(unicode_ok.hops_checked, 3);
-        assert_eq!(unicode_ok.symbols_corroborated, 3);
+            .unwrap_err();
+        assert!(bad_line.contains("out-of-range line"), "{bad_line}");
 
-        // 7. Out-of-range line in unindexed workflow file must be rejected
-        let ci_bad_line = idx.corroborate_reachability_trace(
-            ".github/workflows/ci.yml:99 (missing permissions)",
-            ".github/workflows/ci.yml",
-            [1, 1],
-        );
-        assert!(ci_bad_line.is_err(), "out-of-range workflow line must fail");
+        let check_workflow = |symbol| {
+            idx.corroborate_reachability_trace(
+                &[hop(".github/workflows/ci.yml", [1, 1], symbol)],
+                ".github/workflows/ci.yml",
+                [1, 1],
+            )
+        };
+        assert!(check_workflow("").is_ok());
+        assert!(check_workflow("name").is_ok());
+        assert!(check_workflow("permissions").is_err());
     }
 
     #[test]
-    fn test_review_hardening_sql_comments_line_binding_and_path_delimiters() {
+    fn test_review_hardening_sql_comments_line_binding_and_paths_with_spaces() {
         // 1. Deleted SQL comment (`-- note` => `--- note` in diff) must not cut off hunk parsing
         let sql_diff = concat!(
             "diff --git a/src/query.rs b/src/query.rs\n",
@@ -6070,8 +5660,11 @@ struct PreexistingDeadType {
         );
 
         // Symbol cited at an unrelated line in the same file must be rejected
-        let mismatched_line =
-            idx.corroborate_reachability_trace("src/parser.rs:4 (finish)", "src/parser.rs", [4, 4]);
+        let mismatched_line = idx.corroborate_reachability_trace(
+            &[hop("src/parser.rs", [4, 4], "finish")],
+            "src/parser.rs",
+            [4, 4],
+        );
         assert!(
             mismatched_line.is_err(),
             "symbol at unrelated line must be rejected; got {mismatched_line:?}"
@@ -6079,7 +5672,10 @@ struct PreexistingDeadType {
 
         // Rust import alias call (`use crate::wire::dispatch_wire as send_request`) at call site MUST pass
         let alias_ok = idx.corroborate_reachability_trace(
-            "src/parser.rs:8 (send_request) -> src/wire.rs:1 (dispatch_wire)",
+            &[
+                hop("src/parser.rs", [8, 8], "send_request"),
+                hop("src/wire.rs", [1, 1], "dispatch_wire"),
+            ],
             "src/parser.rs",
             [8, 8],
         );
@@ -6090,7 +5686,7 @@ struct PreexistingDeadType {
 
         // Same alias cited far from its actual call site inside the same caller MUST be rejected
         let alias_wrong_line = idx.corroborate_reachability_trace(
-            "src/parser.rs:3 (send_request)",
+            &[hop("src/parser.rs", [3, 3], "send_request")],
             "src/parser.rs",
             [3, 3],
         );
@@ -6099,25 +5695,17 @@ struct PreexistingDeadType {
             "alias cited at wrong line in caller must be rejected; got {alias_wrong_line:?}"
         );
 
-        // Bracketed `[file:line]`, backticked path with spaces, and quoted multi-hop call chain must all pass
-        let delimited_ok = idx
+        let with_space = idx
             .corroborate_reachability_trace(
-                "dispatch [src/parser.rs:3] -> `src/ui views/view.ts:1` (render)",
+                &[
+                    hop("src/parser.rs", [3, 3], "dispatch"),
+                    hop("src/ui views/view.ts", [1, 1], "render"),
+                ],
                 "src/parser.rs",
                 [3, 3],
             )
             .unwrap();
-        assert_eq!(delimited_ok.hops_checked, 2);
-        assert_eq!(delimited_ok.symbols_corroborated, 2);
-
-        let quoted_chain_ok = idx
-            .corroborate_reachability_trace(
-                "`src/parser.rs:3 -> src/wire.rs:1`",
-                "src/parser.rs",
-                [3, 3],
-            )
-            .unwrap();
-        assert_eq!(quoted_chain_ok.hops_checked, 2);
+        assert_eq!(with_space.symbols_corroborated, 2);
     }
 
     #[test]
@@ -6700,56 +6288,6 @@ struct PreexistingDeadType {
         assert!(
             !head_idx.trace_files.contains_key("generated/huge.rs"),
             "generated/huge.rs should be excluded by exclude_globs"
-        );
-    }
-
-    #[test]
-    fn test_form_e_ignores_prose_words_and_resolves_unambiguous_basenames() {
-        let repo = TempGitRepo::new("form-e-and-basename");
-        repo.write(
-            "pkg/net/server_control.go",
-            "package net\n\nfunc handleConnection() {}\n",
-        );
-        repo.write("pkg/a/app.rs", "pub fn run_a() {}\n");
-        repo.write("pkg/b/app.rs", "pub fn run_b() {}\n");
-        let head_sha = repo.commit_all("init");
-
-        let mut scope = KagamiDiffScope::default();
-        scope
-            .all_changed_paths
-            .insert("pkg/net/server_control.go".to_string());
-        let (idx, _) = KagamiIndex::build(
-            repo.dir.clone(),
-            head_sha.clone(),
-            head_sha,
-            &scope,
-            KanteiKagamiConfig::default(),
-            Duration::from_secs(15),
-        );
-
-        // Prose words before (file:line) must NOT be extracted as symbol citations
-        let prose_trace = "drops active connection (pkg/net/server_control.go:3) during background (pkg/net/server_control.go:3) replacement (pkg/net/server_control.go:3)";
-        let parsed_hops = extract_trace_hops(prose_trace, &HashSet::new());
-        assert!(
-            parsed_hops.iter().all(|h| h.symbol.is_none()),
-            "prose words must not be parsed as symbols: {parsed_hops:?}"
-        );
-        idx.corroborate_reachability_trace(prose_trace, "pkg/net/server_control.go", [3, 3])
-            .unwrap();
-
-        // Unambiguous basename resolves to pkg/net/server_control.go and corroborates real camelCase symbol
-        let basename_trace = "handleConnection (server_control.go:3) leaks socket";
-        let corr_base = idx
-            .corroborate_reachability_trace(basename_trace, "pkg/net/server_control.go", [3, 3])
-            .unwrap();
-        assert_eq!(corr_base.symbols_corroborated, 1);
-
-        // Ambiguous basename (pkg/a/app.rs and pkg/b/app.rs) must still be rejected
-        let ambig_trace = "run_a (app.rs:1) fails";
-        let corr_ambig = idx.corroborate_reachability_trace(ambig_trace, "pkg/a/app.rs", [1, 1]);
-        assert!(
-            corr_ambig.is_err(),
-            "ambiguous basename must not silently resolve"
         );
     }
 

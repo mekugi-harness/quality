@@ -1799,10 +1799,14 @@ fn decide(repo: &TempRepo, response: Value, args: &[&str], exit: i32) -> Value {
     review(repo, args, exit)
 }
 
+fn hop(file: &str, lines: [usize; 2], symbol: &str) -> Value {
+    json!({"file":file, "lines":lines, "symbol":symbol, "step":"returns the wrong value"})
+}
+
 fn trace_proof() -> Value {
     json!({
         "decision":"survived", "proof_type":"reachability_trace", "rejection_reason":null,
-        "evidence":"driver.rs:2 (main) -> one.rs:1 (total) -> failing_state: wrong result"
+        "evidence":[hop("driver.rs", [2,2], "main"), hop("one.rs", [1,1], "total")]
     })
 }
 
@@ -2058,6 +2062,15 @@ fn falsifier_gets_its_role_and_rules_without_critic_roles() {
         .iter()
         .find(|r| r["response_schema"]["properties"]["proof_type"].is_object())
         .unwrap();
+    let location = &request["response_schema"]["properties"]["evidence"]["items"];
+    for key in ["file", "lines", "symbol", "step"] {
+        assert!(
+            location["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(key))
+        );
+    }
     let input = request["user_input"].as_str().unwrap();
     assert_eq!(
         request["role_instructions"],
@@ -2083,20 +2096,19 @@ fn falsifier_gets_its_role_and_rules_without_critic_roles() {
 fn verified_trace_must_cover_a_real_head_location() {
     let repo = candidate_fixture();
     for (lines, evidence) in [
-        ([90, 91], "driver.rs:2 (main)"),
-        ([1, 22], "one.rs:1 (total)"),
-        ([0, 1], "one.rs:1 (total)"),
-        ([2, 1], "one.rs:1-2 (total)"),
-        ([1, 1], "driver.rs:2 (main)"),
-        ([1, 1], "one.rs:12 (EXPECTED_RESULT_10)"),
-        ([1, 1], "one.rs:1 (state)"),
-        ([1, 1], "one.rs:1 `path`"),
-        ([1, 1], "one.rs:1::error"),
-        ([1, 1], "one.rs:1 (error())"),
+        ([90, 91], hop("driver.rs", [2, 2], "main")),
+        ([1, 22], hop("one.rs", [1, 1], "total")),
+        ([0, 1], hop("one.rs", [1, 1], "total")),
+        ([2, 1], hop("one.rs", [1, 2], "total")),
+        ([1, 1], hop("driver.rs", [2, 2], "main")),
+        ([1, 1], hop("one.rs", [12, 12], "EXPECTED_RESULT_10")),
+        ([1, 1], hop("one.rs", [1, 1], "state")),
+        ([1, 1], hop("one.rs", [1, 1], "")),
+        ([1, 1], hop("one.rs", [1, 1], "error()")),
     ] {
         set_candidate(&repo, lines);
         let mut proof = trace_proof();
-        proof["evidence"] = json!(evidence);
+        proof["evidence"] = json!([evidence]);
         let report = decide(&repo, proof, &["--no-cache"], 0);
         assert_eq!(
             report["rejected_findings"][0]["rejection_reason"], "unverified_trace",
@@ -2107,12 +2119,39 @@ fn verified_trace_must_cover_a_real_head_location() {
     run_git(repo.path(), &["rm", "one.rs"]);
     run_git(repo.path(), &["commit", "-m", "drop implementation"]);
     let mut proof = trace_proof();
-    proof["evidence"] = json!("driver.rs:2 (main)");
+    proof["evidence"] = json!([hop("driver.rs", [2, 2], "main")]);
     let report = decide(&repo, proof, &["--no-cache"], 0);
     assert_eq!(
         report["rejected_findings"][0]["rejection_reason"],
         "unverified_trace"
     );
+}
+
+#[test]
+fn invalid_span_cannot_suppress_a_valid_cross_boundary_finding() {
+    let repo = two_shard_fixture();
+    let mut valid = candidate([1, 1]);
+    valid["file"] = json!("./one.rs");
+    write_files(
+        repo.path(),
+        &[
+            ("cross", &critic_reply(json!([valid]))),
+            ("second", &critic_reply(json!([]))),
+        ],
+    );
+    for invalid in [[2, 1], [1, 282], [0, 1]] {
+        write_files(
+            repo.path(),
+            &[("shard", &critic_reply(json!([candidate(invalid)])))],
+        );
+        let report = decide(&repo, trace_proof(), &["--no-cache"], 1);
+        assert_eq!(report["coverage"]["shards_completed"], 2);
+        assert_eq!(report["blocking_findings"][0]["lines"], json!([1, 1]));
+        assert_eq!(
+            report["rejected_findings"][0]["rejection_reason"],
+            "unverified_trace"
+        );
+    }
 }
 
 #[test]
@@ -2142,39 +2181,25 @@ fn trace_checks_local_fields_and_bindings_in_the_pinned_span() {
         dir,
         &[("one.rs", "pub fn total() { let wrong_name = 0; }\n")],
     );
-    let check = |evidence: &str, exit| {
+    for (lines, symbol, exit) in [
+        ([1, 9], "file_path", 1),
+        ([1, 1], "file_path", 1),
+        ([6, 7], "row.file_path", 1),
+        ([6, 6], "byte_count", 1),
+        ([1, 5], "file_path", 0),
+        ([1, 9], "wrong_name", 0),
+        ([1, 9], "cache_key", 0),
+        ([1, 9], "unrelated", 0),
+        ([6, 7], "other.file_path", 0),
+        ([7, 7], "row.file_path", 0),
+        ([1, 90], "file_path", 0),
+    ] {
         let mut proof = trace_proof();
-        proof["evidence"] = json!(format!(
-            "driver.rs:2 (main) -> one.rs:1 (total) -> {evidence} -> wrong result"
-        ));
-        decide(&repo, proof, &["--no-cache"], exit)
-    };
-    for citation in [
-        "one.rs:1-9 (file_path)",
-        "one.rs:1 (file_path)",
-        "one.rs:L6-L7 (row.file_path)",
-        "one.rs:6 (byte_count)",
-    ] {
-        let report = check(citation, 1);
-        assert_eq!(
-            report["blocking_findings"][0]["proof"]["verified"], true,
-            "{citation}"
-        );
-    }
-    for citation in [
-        "one.rs:1-5 (file_path)",
-        "one.rs:1-9 (wrong_name)",
-        "one.rs:1-9 (cache_key)",
-        "one.rs:1-9 (unrelated)",
-        "one.rs:6-7 (other.file_path)",
-        "one.rs:7 (row.file_path)",
-        "one.rs:1-9 (file_path) -> one.rs:1-90 (file_path)",
-    ] {
-        let report = check(citation, 0);
-        assert_eq!(
-            report["rejected_findings"][0]["rejection_reason"], "unverified_trace",
-            "{citation}"
-        );
+        proof["evidence"]
+            .as_array_mut()
+            .unwrap()
+            .push(hop("one.rs", lines, symbol));
+        decide(&repo, proof, &["--no-cache"], exit);
     }
 }
 
@@ -2188,7 +2213,7 @@ fn trace_allows_named_definition_start_but_not_other_nonoverlapping_lines() {
             "one.rs",
             concat!(
                 "pub fn total() -> u32 {\n",
-                "    let row = current();\n",
+                "    let row = current(); log(row.file_count);\n",
                 "    row.file_count\n",
                 "}\n",
                 "fn other() {}\n",
@@ -2197,16 +2222,19 @@ fn trace_allows_named_definition_start_but_not_other_nonoverlapping_lines() {
     );
     run_git(dir, &["commit", "-am", "use the current count"]);
     set_candidate(&repo, [3, 3]);
-    for (citation, exit) in [
-        ("one.rs:1 (total)", 1),
-        ("one.rs:1 (row.file_count)", 1),
-        ("one.rs:1-2 (total)", 0),
-        ("one.rs:2 (total)", 0),
-        ("one.rs:1", 0),
-        ("one.rs:5 (other)", 0),
+    for (lines, symbol, exit) in [
+        ([1, 1], "total", 1),
+        ([1, 1], "row", 1),
+        ([1, 1], "row.file_count", 1),
+        ([1, 1], "log", 0),
+        ([3, 3], "other", 0),
+        ([1, 2], "total", 0),
+        ([2, 2], "total", 0),
+        ([1, 1], "", 0),
+        ([5, 5], "other", 0),
     ] {
         let mut proof = trace_proof();
-        proof["evidence"] = json!(citation);
+        proof["evidence"] = json!([hop("one.rs", lines, symbol)]);
         decide(&repo, proof, &["--no-cache"], exit);
     }
 }
@@ -2239,21 +2267,21 @@ fn trace_checks_svelte_script_and_template_expressions_outside_the_graph() {
     );
     run_git(dir, &["add", ".kagami.toml", "Row.svelte"]);
     run_git(dir, &["commit", "-m", "show a row"]);
-    for (citation, exit) in [
-        ("2 (row.count)", 1),
-        ("6 (row.title)", 1),
-        ("7-8 (row.detail)", 1),
-        ("8 (row.detail)", 0),
-        ("3 (row.title)", 0),
-        ("5 (row.old)", 0),
-        ("6 (row.description)", 0),
-        ("9 (color)", 0),
-        ("10 (row.tip)", 0),
-        ("11 (row.key)", 1),
-        ("11 (row.name)", 1),
+    for (lines, symbol, exit) in [
+        ([2, 2], "row.count", 1),
+        ([6, 6], "row.title", 1),
+        ([7, 8], "row.detail", 1),
+        ([8, 8], "row.detail", 0),
+        ([3, 3], "row.title", 0),
+        ([5, 5], "row.old", 0),
+        ([6, 6], "row.description", 0),
+        ([9, 9], "color", 0),
+        ([10, 10], "row.tip", 0),
+        ([11, 11], "row.key", 1),
+        ([11, 11], "row.name", 1),
     ] {
         let mut proof = trace_proof();
-        proof["evidence"] = json!(format!("Row.svelte:{citation} -> one.rs:1 (total)"));
+        proof["evidence"][0] = hop("Row.svelte", lines, symbol);
         decide(&repo, proof, &["--no-cache"], exit);
     }
 }
@@ -2273,7 +2301,37 @@ fn trace_verifies_symbols_even_when_kagami_ignores_the_source() {
     run_git(dir, &["commit", "-m", "exclude generated code from graph"]);
     for (field, exit) in [("row.missing", 0), ("row.state", 1)] {
         let mut proof = trace_proof();
-        proof["evidence"] = json!(format!("driver.rs:2 (main) -> one.rs:1 ({field})"));
+        proof["evidence"][1] = hop("one.rs", [1, 1], field);
+        decide(&repo, proof, &["--no-cache"], exit);
+    }
+}
+
+#[test]
+fn trace_checks_just_settings_and_variables_without_weakening_recipe_proof() {
+    let repo = candidate_fixture();
+    let dir = repo.path();
+    let file = "Justfile";
+    let source = "set shell := [\"sh\", \"-c\"]\nbuild-dir := 'target'\ncheck:\n    echo ok\n";
+    write_files(dir, &[(file, source)]);
+    run_git(dir, &["add", file]);
+    run_git(dir, &["commit", "-m", "configure build shell"]);
+    write_files(dir, &[(file, "set dotenv-load\n")]);
+    for (line, symbol, exit) in [
+        (1, "", 1),
+        (1, "shell", 1),
+        (1, "dotenv-load", 0),
+        (2, "build-dir", 1),
+        (2, "dir", 0),
+        (2, "shell", 0),
+        (3, "check", 1),
+        (4, "", 0),
+    ] {
+        let lines = [line, line];
+        let mut cand = candidate(lines);
+        cand["file"] = json!(file);
+        reply_with_candidates(&repo, &json!({"candidates":[cand]}).to_string());
+        let mut proof = trace_proof();
+        proof["evidence"] = json!([hop(file, lines, symbol)]);
         decide(&repo, proof, &["--no-cache"], exit);
     }
 }
@@ -2296,14 +2354,59 @@ fn trace_verifies_qualified_uses_in_rust_macros() {
     );
     run_git(dir, &["commit", "-am", "log proof status"]);
     set_candidate(&repo, [3, 3]);
-    for (citation, exit) in [
-        ("one.rs:2-3 (f.proof.verified)", 1),
-        ("one.rs:3 (f.proof.verified)", 0),
-        ("one.rs:2-3 (other.proof.verified)", 0),
-        ("one.rs:2-3 (proof.verified)", 0),
+    for (lines, symbol, exit) in [
+        ([2, 3], "f.proof.verified", 1),
+        ([3, 3], "f.proof.verified", 0),
+        ([2, 3], "other.proof.verified", 0),
+        ([2, 3], "proof.verified", 0),
     ] {
         let mut proof = trace_proof();
-        proof["evidence"] = json!(citation);
+        proof["evidence"] = json!([hop("one.rs", lines, symbol)]);
+        decide(&repo, proof, &["--no-cache"], exit);
+    }
+}
+
+#[test]
+fn only_explicit_trace_locations_are_checked() {
+    let repo = candidate_fixture();
+    let mut proof = trace_proof();
+    proof["evidence"][1]["step"] =
+        json!("misreads a citation such as Component.svelte:3 (row.status)");
+    let report = decide(&repo, proof.clone(), &[], 1);
+    let verified = report["blocking_findings"][0]["proof"]["evidence"]
+        .as_str()
+        .unwrap();
+    assert!(verified.contains("one.rs:1 (total) misreads a citation"));
+    assert!(verified.contains("checked 2 hop(s), 2 symbol(s) verified"));
+    proof["evidence"][0] = hop("Component.svelte", [3, 3], "row.status");
+    let rejected = decide(&repo, proof, &[], 0);
+    assert_eq!(
+        rejected["rejected_findings"][0]["rejection_reason"],
+        "unverified_trace"
+    );
+}
+
+#[test]
+fn qualified_typescript_fields_cannot_disappear_into_line_only_proof() {
+    let repo = candidate_fixture();
+    let dir = repo.path();
+    write_files(
+        dir,
+        &[(
+            "view.ts",
+            "export function view(row: Row) { return row?.state ?? row.$fallback; }\n",
+        )],
+    );
+    run_git(dir, &["add", "view.ts"]);
+    run_git(dir, &["commit", "-m", "use optional state"]);
+    for (field, exit) in [
+        ("row?.missing", 0),
+        ("row?.state", 1),
+        ("row.$missing", 0),
+        ("row.$fallback", 1),
+    ] {
+        let mut proof = trace_proof();
+        proof["evidence"][0] = hop("view.ts", [1, 1], field);
         decide(&repo, proof, &["--no-cache"], exit);
     }
 }
@@ -2337,7 +2440,7 @@ fn sparse_falsifier_responses_keep_their_verdicts() {
             "evidence":"caller receives the wrong value"
         }),
         &[],
-        0,
+        3,
     );
     assert_eq!(
         uncited["rejected_findings"][0]["rejection_reason"],
@@ -2346,7 +2449,7 @@ fn sparse_falsifier_responses_keep_their_verdicts() {
 
     let invalid = decide(
         serde_json::json!({
-            "decision":"survived", "proof_type":"unknown", "evidence":"wrong result"
+            "decision":"survived", "proof_type":"unknown", "evidence":[]
         }),
         &[],
         3,

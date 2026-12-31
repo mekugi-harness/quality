@@ -536,15 +536,22 @@ rule violations (`advisory_critic`). Its response cannot relabel
 deterministic rows. Failed or missing responses leave them intact.
 
 - **No proof, no block:** A blocker needs a `reachability_trace`
-  corroborated against the pinned head and Kagami graph. At least
-  one hop must cover the reported location. For removed code, report
-  a surviving affected caller or contract, not a deleted span. Cite
-  `path:line (symbol)` or `path:start-end (symbol)`. For a local
+  corroborated against the pinned head and Kagami graph. Kantei
+  rejects a missing file or invalid line range before deduplication
+  or per-file limits. At least one hop must cover the reported
+  location. For removed code, report
+  a surviving affected caller or contract, not a deleted span. The
+  falsifier supplies a full repository path, inclusive line pair,
+  symbol and explanation per hop. Kantei checks the locations, not
+  file-like strings in explanations or examples. It renders verified
+  hops as `path:line (symbol)` or `path:start-end (symbol)` in the
+  report's `proof.evidence` string. For a local
   identifier that the graph cannot resolve, Kantei can check the
   identifier token in the cited source range, including in supported
   source files excluded from the graph. A single line at the start of
-  an indexed definition can stand for its span. This check does not
-  create new graph edges. Uncorroborated traces are rejected with
+  an indexed definition can stand for its span. A cited local must
+  occur at the reported location to establish coverage this way.
+  This check creates no graph edges. Uncorroborated traces fail with
   `unverified_trace`.
 - **Advisory channels:** Documentation, performance, test quality,
   bloat and approach findings never block. Severe performance cliffs

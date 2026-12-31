@@ -52,16 +52,6 @@ struct HeadingEntry {
     qualified_name: String,
 }
 
-fn build_line_starts(src: &str) -> Vec<usize> {
-    let mut starts = vec![0usize];
-    for (i, b) in src.bytes().enumerate() {
-        if b == b'\n' {
-            starts.push(i + 1);
-        }
-    }
-    starts
-}
-
 fn line_of(line_starts: &[usize], byte_offset: usize) -> usize {
     line_starts.partition_point(|&s| s <= byte_offset).max(1)
 }
@@ -105,7 +95,7 @@ pub fn extract_with_control(
         return Err(CancelledError.into());
     }
     let total_lines = src.lines().count().max(1);
-    let line_starts = build_line_starts(src);
+    let line_starts = super::build_line_starts(src);
 
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);

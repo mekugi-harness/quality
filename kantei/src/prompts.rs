@@ -151,7 +151,22 @@ pub fn falsifier_schema() -> Value {
             "rejection_reason": { "type": "string", "enum": ["", "unreachable", "already_enforced_at_boundary", "intentional_pr_scope", "contradicts_prior_round", "unverified_trace", "banned_category", "complexity_not_justified"] },
             "notes": { "type": "string" },
             "proof_type": { "type": "string", "enum": ["", "reachability_trace"] },
-            "evidence": { "type": "string" }
+            "evidence": {
+                "type": "array",
+                "items": {
+                    "type": "object", "additionalProperties": false,
+                    "required": ["file", "lines", "symbol", "step"],
+                    "properties": {
+                        "file": { "type": "string", "minLength": 1 },
+                        "lines": {
+                            "type": "array", "minItems": 2, "maxItems": 2,
+                            "items": { "type": "integer", "minimum": 1 }
+                        },
+                        "symbol": { "type": "string" },
+                        "step": { "type": "string", "minLength": 1 }
+                    }
+                }
+            }
         }
     })
 }

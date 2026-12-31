@@ -12,6 +12,7 @@ use crate::decision_log;
 use crate::git;
 use crate::kagami::{
     ChangedBoundarySummary, DEFAULT_KAGAMI_TIMEOUT, KagamiDiffScope, KagamiIndex, KagamiPreflight,
+    TraceHopCitation,
 };
 use crate::prompts;
 use crate::runner::{self, RepoReadContext, StageConfig};
@@ -149,7 +150,7 @@ struct FalsifierResponse {
     #[serde(default, deserialize_with = "default_on_null")]
     proof_type: String,
     #[serde(default, deserialize_with = "default_on_null")]
-    evidence: String,
+    evidence: Vec<TraceHopCitation>,
 }
 
 impl FalsifierResponse {
@@ -159,7 +160,11 @@ impl FalsifierResponse {
             ("rejected", _) => {}
             ("survived", "reachability_trace") => {
                 anyhow::ensure!(
-                    !response.evidence.trim().is_empty(),
+                    !response.evidence.is_empty()
+                        && response
+                            .evidence
+                            .iter()
+                            .all(|hop| !hop.step.trim().is_empty()),
                     "reachability_trace requires non-empty evidence"
                 );
             }
@@ -456,14 +461,19 @@ fn build_xbound_prefix(
 fn verify_reachability_trace(
     cand_file: &str,
     lines: [usize; 2],
-    raw_evidence: &str,
+    hops: &[TraceHopCitation],
     kagami: &KagamiIndex,
 ) -> Result<FindingProof, String> {
-    let corr = kagami.corroborate_reachability_trace(raw_evidence, cand_file, lines)?;
+    let corr = kagami.corroborate_reachability_trace(hops, cand_file, lines)?;
+    let trace = hops
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" -> ");
     Ok(FindingProof {
         proof_type: "reachability_trace".to_string(),
         verified: true,
-        evidence: format!("{}\n{corr}", raw_evidence.trim_end()),
+        evidence: format!("{trace}\n{corr}"),
     })
 }
 
@@ -1658,14 +1668,36 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     stage_diagnostics.extend(s1a.diagnostics);
     stage_diagnostics.extend(s1b.diagnostics);
 
-    // Deduplicate candidates across shards + cross-boundary BEFORE LCF per-file cap (3) and Stage 2
+    // A bad location must not win a cluster or consume a per-file slot.
+    // Checking an unindexed file may require reading its pinned blob.
     let mut raw_candidates = s1a.candidates;
     raw_candidates.extend(s1b.candidates);
-    let deduped_candidates = shard::deduplicate_candidates(raw_candidates);
+    let index = read_ctx.kagami.clone();
+    had_stage_error |= !raw_candidates.is_empty() && index.head_error().is_some();
+    let (deduped_candidates, mut rejected_findings) = tokio::task::spawn_blocking(move || {
+        let mut rejected = Vec::new();
+        let eligible = |cand: &ShardCandidate| {
+            if let Err(notes) = index.check_head_span(&cand.file, cand.lines) {
+                rejected.push(RejectedFinding {
+                    id: format!("R-{:03}", rejected.len() + 1),
+                    file: cand.file.clone(),
+                    summary: cand.summary.clone(),
+                    rejection_reason: "unverified_trace".into(),
+                    notes,
+                });
+                return false;
+            }
+            true
+        };
+        (
+            shard::deduplicate_candidates(raw_candidates, eligible),
+            rejected,
+        )
+    })
+    .await?;
 
     let mut lcf_per_file: HashMap<String, usize> = HashMap::new();
     let mut capped_candidates = Vec::new();
-    let mut rejected_findings = Vec::new();
     for cand in deduped_candidates {
         if cand.channel == "local_control_flow" {
             let count = lcf_per_file.entry(cand.file.clone()).or_insert(0);
@@ -1919,19 +1951,19 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 };
             }
 
-            if let Some(err) = rctx.kagami.head_error() {
+            let index = rctx.kagami.clone();
+            let file = cand.file.clone();
+            let verification = tokio::task::spawn_blocking(move || {
+                verify_reachability_trace(&file, cand.lines, &parsed.evidence, &index)
+            }).await.unwrap_or_else(|err| {
                 task_err = true;
                 task_diags.push(StageDiagnostic::new(
                     format!("falsifier_{cand_idx}"), "error",
                     format!("cannot corroborate trace: {err}"),
                 ));
-            }
-            let proof = match verify_reachability_trace(
-                &cand.file,
-                cand.lines,
-                &parsed.evidence,
-                &rctx.kagami,
-            ) {
+                Err(err.to_string())
+            });
+            let proof = match verification {
                 Ok(proof) => proof,
                 Err(reason_note) => {
                     return FalsifierTaskOutput {
@@ -2461,86 +2493,6 @@ mod tests {
             "DIFF",
         );
         assert!(!without_map.contains("Precomputed Cross-Boundary Symbol Map"));
-    }
-
-    #[test]
-    fn test_verify_reachability_trace_corroborates_and_rejects_hallucinated_symbols() {
-        use std::process::Command;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        static TRACE_TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
-        let seq = TRACE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "kantei-pipeline-trace-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("src")).expect("create temp dir");
-
-        let git = |args: &[&str]| -> String {
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(&dir)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_SYSTEM", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .args(args)
-                .output()
-                .expect("run git");
-            assert!(out.status.success(), "git {:?} failed", args);
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
-
-        git(&["init", "-q"]);
-        git(&["config", "user.name", "Kantei Test"]);
-        git(&["config", "user.email", "test@kantei.local"]);
-        git(&["config", "commit.gpgsign", "false"]);
-
-        std::fs::write(
-            dir.join("Cargo.toml"),
-            "[package]\nname = \"tracedemo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("src/main.rs"),
-            "mod auth;\nfn main() { auth::check_req(); }\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("src/auth.rs"),
-            "pub fn check_req() -> bool { true }\n",
-        )
-        .unwrap();
-        git(&["add", "-A"]);
-        git(&["commit", "-q", "-m", "init"]);
-        let head_sha = git(&["rev-parse", "HEAD"]);
-
-        let scope = KagamiDiffScope::from_paths(&["src/auth.rs".to_string()]);
-        let (kagami, _pf) = KagamiIndex::build(
-            dir.clone(),
-            head_sha.clone(),
-            head_sha.clone(),
-            &scope,
-            config::KagamiConfig::default(),
-            DEFAULT_KAGAMI_TIMEOUT,
-        );
-
-        let verify = |trace: &str| verify_reachability_trace("src/auth.rs", [1, 1], trace, &kagami);
-        let proof =
-            verify("src/main.rs:2 (main) -> src/auth.rs:1 (check_req) -> auth bypassed").unwrap();
-        assert!(proof.verified);
-        assert!(
-            proof
-                .evidence
-                .contains("[kagami corroboration: checked 2 hop(s), 2 symbol(s) verified on head")
-        );
-        assert!(verify("The client will call the wrong endpoint.").is_err());
-        let reason =
-            verify("src/main.rs:2 (main) -> src/auth.rs:1 (nonexistent_guard) -> auth bypassed")
-                .unwrap_err();
-        assert!(reason.contains("nonexistent_guard"), "reason={reason}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
