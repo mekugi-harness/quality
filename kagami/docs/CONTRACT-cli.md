@@ -129,3 +129,37 @@ Returns a JSON array or Markdown table of structurally similar functions/recipes
 - `--strict-literals`: Preserve exact literal values instead of type-class / volatile-literal (`<VER>`, `<DATE>`, `<URL>`, `<NUM>`) bucketing (default: `false`).
 - `--limit <N>`: Max pairs to output (default: `100`).
 - `--format <md|json>`: Output format (default: `md`).
+
+### Agent hook
+
+`kagami hook` reads one JSON event from stdin. It needs a nonempty
+`session_id`, absolute `cwd`, `hook_event_name`, and a JSONL
+`transcript_path` for edit attribution. Use Git checkouts.
+
+- `SessionStart` captures the current checkout asynchronously. Sources
+  `startup` and `clear` reset the comparison. Resume, compaction and
+  `CwdChanged` preserve existing baselines and record directory visits.
+  Use `kagami hook --wait` on startup and directory changes to finish
+  capture before editing. Otherwise early edits can enter the baseline.
+- `Stop` reads completed patch, file change, change receipt and successful
+  editor tool events since the last check. It matches them to Git changes,
+  including first-parent non-merge commits, across edited checkouts.
+  Shell commands alone do not count. Available receipt ranges narrow
+  Kagami matches. Togi uses files, or the whole build when no source
+  or story is known. For a newly discovered checkout, Kagami requires
+  additions. A removed worktree needs a previously observed blob.
+- The hook compares `dead` and `similar --no-tests` results with its
+  per-session, per-root baseline. A tool version change seeds a new one.
+  A new finding prints a JSON object with `decision: "block"` and a
+  `reason` and refreshes the baseline. Otherwise stdout stays empty.
+  Both exit zero. Failed scans do not block or replace good results.
+- State lives in `$XDG_STATE_HOME/baseline-gate` or
+  `~/.local/state/baseline-gate`, not the analysis cache. Startup and
+  clear prune state older than seven days.
+
+For a trusted UI checkout, opt in with
+`git config --local baseline.togiBuild dist`. Use a relative build
+directory inside the checkout. Build before startup and rebuild before
+Stop. The hook never builds. Togi executes the build's JavaScript and
+needs `togi` and GNU `timeout` on PATH. Disable it with
+`git config --local --unset baseline.togiBuild`.

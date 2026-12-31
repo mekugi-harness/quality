@@ -83,10 +83,40 @@ kagami similar --path src/changed.rs     # indexes full repo, focuses pairs
 kagami similar --cross-lang --strict-literals --no-docs --format json
 ```
 
+### Check an agent's edits
+
+Add `kagami hook` as a command hook for `SessionStart` and `Stop` in
+Codex or Claude Code. If your client sends `CwdChanged`, register that
+event too. Merge this example into your hook settings, keeping any
+existing entries. Make sure the client can find `git` and `kagami` on
+its PATH, approve the command if prompted, and start a new session.
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {"hooks": [{"type": "command", "command": "kagami hook --wait",
+                  "timeout": 300}]}
+    ],
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "kagami hook",
+                  "timeout": 300}]}
+    ]
+  }
+}
+```
+
+Startup captures a baseline. Omit `--wait` for background capture, but
+edits made before it finishes may be missed. Stop reports new dead
+symbols and similar pairs in code the agent edited, not every change
+in the checkout. A finding blocks once. Fix it, or stop again without
+editing if intentional. Missing edit receipts cannot establish ownership.
+See the [hook contract](docs/CONTRACT-cli.md#agent-hook) for state, limits and optional Togi checks.
+
 ### As a Rust Library
 
-Depend on `kagami` with `default-features = false` to omit the `cli` (`clap`)
-dependency and index in-memory sources (such as pinned git commits) without
+Depend on `kagami` with `default-features = false` to omit CLI-only
+dependencies and index in-memory sources (such as pinned git commits) without
 filesystem reads or `.kagami/` cache writes:
 
 ```toml

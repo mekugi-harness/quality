@@ -8,7 +8,7 @@ description = "Polyglot code-graph & canonical-IR analyzer (blast-radius, dead c
 
 [features]
 default = ["cli"]
-cli = ["dep:clap"]
+cli = ["dep:clap", "dep:sha2", "dep:tempfile", "dep:time"]
 
 [[bin]]
 name = "kagami"
@@ -27,6 +27,9 @@ rayon.workspace = true
 rustc-hash = "2"
 serde.workspace = true
 serde_json.workspace = true
+sha2 = { version = "0.11", optional = true }
+tempfile = { version = "3", optional = true }
+time = { version = "0.3", features = ["formatting"], optional = true }
 toml.workspace = true
 tree-sitter = "0.25"
 tree-sitter-bash = "0.25"

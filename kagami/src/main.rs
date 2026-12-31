@@ -1,3 +1,5 @@
+mod hook;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use kagami::config::{
@@ -135,6 +137,14 @@ impl From<CliConfidence> for Confidence {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Check new findings on agent edits (reads one JSON hook event from stdin)
+    Hook {
+        /// Finish startup capture before returning to the agent
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, hide = true)]
+        capture: Option<String>,
+    },
     /// Return a symbol, its references, and relationships across languages
     BlastRadius {
         /// File path relative to repo root
@@ -222,7 +232,7 @@ enum Commands {
 fn is_known_subcommand(arg: &std::ffi::OsStr) -> bool {
     matches!(
         arg.to_str(),
-        Some("blast-radius" | "dead" | "similar" | "help")
+        Some("blast-radius" | "dead" | "similar" | "hook" | "help")
     )
 }
 
@@ -415,6 +425,12 @@ fn build_multi_root_commands(
 fn main() -> Result<()> {
     let normalized_args = normalize_cli_args(std::env::args_os().collect());
     let cli = Cli::parse_from(&normalized_args);
+    if let Commands::Hook { capture, wait } = cli.command {
+        if let Err(err) = hook::run(capture, wait) {
+            eprintln!("kagami hook: {err:#}");
+        }
+        return Ok(());
+    }
     if let Some(ref cache_dir) = cli.cache_dir {
         kagami::cache::set_cache_base_dir_override(cache_dir.clone());
     }
@@ -456,6 +472,7 @@ fn main() -> Result<()> {
         };
 
     match cli.command {
+        Commands::Hook { .. } => unreachable!(),
         Commands::BlastRadius {
             file_path,
             symbol,
