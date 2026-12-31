@@ -15,8 +15,10 @@ fn parse_bash(
     parser: &mut Parser,
     src: &str,
     control: ParseControl<'_>,
+    on_tree: super::OnTree<'_>,
 ) -> Result<Tree, ParseFailure> {
     let mut tree = parse_with_control(parser, src, control)?;
+    on_tree(&tree);
     // After a brace group, tree-sitter-bash can parse <<< as << with a
     // delimiter starting with '<', swallowing later commands as heredoc data.
     // Model just those operators as input redirects. Keep byte offsets intact
@@ -71,9 +73,29 @@ pub fn extract_with_control(
     owner_symbol_id: Option<&str>,
     control: ParseControl<'_>,
 ) -> Result<FileExtract> {
+    extract_observing(
+        rel_path,
+        src,
+        blake3_hex,
+        line_offset,
+        owner_symbol_id,
+        control,
+        &mut |_| {},
+    )
+}
+
+pub(super) fn extract_observing(
+    rel_path: &str,
+    src: &str,
+    blake3_hex: String,
+    line_offset: usize,
+    owner_symbol_id: Option<&str>,
+    control: ParseControl<'_>,
+    on_tree: super::OnTree<'_>,
+) -> Result<FileExtract> {
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_bash::LANGUAGE.into())?;
-    let tree = parse_bash(&mut parser, src, control)
+    let tree = parse_bash(&mut parser, src, control, on_tree)
         .map_err(|err| parse_failure_to_anyhow(err, "bash", rel_path, control))?;
 
     let mut symbols = Vec::new();
@@ -372,7 +394,7 @@ fn extract_bash_trap_refs(
     if parser
         .set_language(&tree_sitter_bash::LANGUAGE.into())
         .is_ok()
-        && let Ok(tree) = parse_bash(&mut parser, action, control)
+        && let Ok(tree) = parse_bash(&mut parser, action, control, &mut |_| {})
     {
         collect_bash_command_names(tree.root_node(), action, from_id, line, refs);
     }

@@ -298,15 +298,18 @@ mod tests {
             }
         }
         let diff = git::PinnedDiff::parse(patch);
-        let structure = added
+        let sources: Vec<_> = added
             .iter()
-            .filter_map(|(path, lines)| {
-                let changed = parse_changed_file_lines(diff.get(path)?);
-                let facts =
-                    FileStructure::inspect(path, &lines.join("\n"), &changed, Default::default())?;
-                Some((path.clone(), facts))
-            })
+            .map(|(path, lines)| (path, lines.join("\n")))
             .collect();
+        let (_, structure) = kagami::graph::CodeGraph::build_from_sources_with_syntax(
+            &sources,
+            &Default::default(),
+            |path, syntax| {
+                FileStructure::inspect(syntax, &parse_changed_file_lines(diff.get(path)?))
+            },
+        )
+        .unwrap();
         evaluate_gate_for_diff(mode, files, &diff, &generated, &structure, None).decision
     }
 

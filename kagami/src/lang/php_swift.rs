@@ -48,6 +48,7 @@ pub(super) fn extract(
     blake3_hex: String,
     lang: Language,
     control: ParseControl<'_>,
+    on_tree: super::OnTree<'_>,
 ) -> Result<FileExtract> {
     let mut parser = Parser::new();
     parser.set_language(&match lang {
@@ -56,6 +57,7 @@ pub(super) fn extract(
     })?;
     let tree = parse_with_control(&mut parser, src, control)
         .map_err(|e| parse_failure_to_anyhow(e, lang.as_str(), rel_path, control))?;
+    on_tree(&tree);
     let root = tree.root_node();
     let path = Path::new(rel_path);
     let name = path

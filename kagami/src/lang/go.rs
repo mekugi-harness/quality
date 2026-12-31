@@ -23,10 +23,21 @@ pub fn extract_with_control(
     blake3_hex: String,
     control: ParseControl<'_>,
 ) -> Result<FileExtract> {
+    extract_observing(rel_path, src, blake3_hex, control, &mut |_| {})
+}
+
+pub(super) fn extract_observing(
+    rel_path: &str,
+    src: &str,
+    blake3_hex: String,
+    control: ParseControl<'_>,
+    on_tree: super::OnTree<'_>,
+) -> Result<FileExtract> {
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_go::LANGUAGE.into())?;
     let tree = parse_with_control(&mut parser, src, control)
         .map_err(|err| parse_failure_to_anyhow(err, "Go", rel_path, control))?;
+    on_tree(&tree);
 
     let is_test_file = super::is_test_path(rel_path);
     let dir_prefix = rel_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");

@@ -10,6 +10,50 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 #[test]
+fn in_memory_syntax_visits_complete_files_not_embedded_fragments() {
+    use kagami::lang::structure::Fact;
+    let files = [
+        (
+            "lib.rs",
+            "#[cfg(test)] fn test() { if true {} }\nfn check() { if ok() {} }",
+        ),
+        ("pkg.go", "package pkg\nfunc check() { if ok() {} }"),
+        ("main.ts", "// if fake\nif (ok()) {}"),
+        ("page.jsx", "// comment\nif (ok()) { draw(<b />) }"),
+        ("index.php", "<?php\nif (ok()) {}"),
+        ("run.swift", "func check() {\nif ok() {} }"),
+        (
+            "run.sh",
+            "#!/bin/bash\nif test -f lock; then exit; fi\ntrap 'if true; then echo done; fi' EXIT",
+        ),
+        (
+            "docs.md",
+            "# Example\n```rust\nfn check() { if true {} }\n```\n",
+        ),
+        ("ignore.rs", "fn other() {}"),
+    ];
+    let (graph, branches) =
+        CodeGraph::build_from_sources_with_syntax(&files, &Default::default(), |path, syntax| {
+            if path == "ignore.rs" {
+                return None;
+            }
+            let mut lines = Vec::new();
+            syntax.visit(|line, fact| {
+                if matches!(fact, Fact::Branch { .. }) {
+                    lines.push(line);
+                }
+            })?;
+            Some(lines)
+        })
+        .unwrap();
+    assert!(graph.symbols.values().any(|s| s.name == "other"));
+    assert_eq!(branches.len(), 7, "{branches:?}");
+    for (path, _) in &files[..7] {
+        assert_eq!(branches[*path], [2], "{path}");
+    }
+}
+
+#[test]
 fn script_test_paths_agree_with_symbols_and_ir() {
     for (path, source, expected) in [
         ("scripts/contest.sh", "run() { echo done; }", false),

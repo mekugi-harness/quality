@@ -116,6 +116,13 @@ per-parse `parse_timeout_micros`). Run `analyze_blast_radius`, `analyze_dead`
 (with `DeadOptions::exact_paths`), and `find_similar_all_cancellable` (with
 `SimilarOptions::focus_paths`) against a shared `Arc<CodeGraph>`.
 
+For source-local facts such as branch locations and type declarations,
+use `CodeGraph::build_from_sources_with_syntax`. Its callback can call
+`syntax.visit` on selected files and return `None` for the rest.
+It returns the graph and a map of results by path without a second
+parse. The callback runs on parallel workers for whole UTF-8 trees,
+not snippets, Markdown, Just, Svelte or JSON.
+
 ### Common Global Flags
 
 - `--root <dir>`: Repository root (default: `.`).

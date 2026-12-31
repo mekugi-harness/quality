@@ -354,23 +354,53 @@ pub fn extract_file_with_options(
     md_cfg: &MarkdownConfig,
     control: ParseControl<'_>,
 ) -> Result<FileExtract> {
+    extract_observing(rel_path, lang, src, blake3_hex, md_cfg, control, |_| {})
+}
+
+// Observe only the initial source tree, never recovery parses,
+// embedded snippets, module-only scans or generated fragments.
+type OnTree<'a> = &'a mut dyn FnMut(&Tree);
+
+pub(crate) fn extract_observing(
+    rel_path: &str,
+    lang: Language,
+    src: &str,
+    blake3_hex: String,
+    md_cfg: &MarkdownConfig,
+    control: ParseControl<'_>,
+    mut observe: impl FnMut(structure::Syntax<'_>),
+) -> Result<FileExtract> {
     if control.is_cancelled() {
         return Err(CancelledError.into());
     }
+    let on_tree: OnTree<'_> = &mut |tree| {
+        observe(structure::Syntax {
+            root: tree.root_node(),
+            src,
+            control,
+        })
+    };
     let mut ext = match lang {
         Language::Php | Language::Swift => {
-            php_swift::extract(rel_path, src, blake3_hex, lang, control)
+            php_swift::extract(rel_path, src, blake3_hex, lang, control, on_tree)
         }
-        Language::Go => go::extract_with_control(rel_path, src, blake3_hex, control),
-        Language::Rust => rust::extract_with_control(rel_path, src, blake3_hex, control),
-        Language::TypeScript => {
-            ts_js::extract_with_control(rel_path, src, blake3_hex, Language::TypeScript, 0, control)
-        }
-        Language::JavaScript => {
-            ts_js::extract_with_control(rel_path, src, blake3_hex, Language::JavaScript, 0, control)
-        }
+        Language::Go => go::extract_observing(rel_path, src, blake3_hex, control, on_tree),
+        Language::Rust => rust::extract_items(rel_path, src, blake3_hex, control, false, on_tree),
+        Language::TypeScript | Language::JavaScript => ts_js::extract_with_context_inner(
+            rel_path,
+            src,
+            blake3_hex,
+            lang,
+            ts_js::path_is_tsx(rel_path),
+            0,
+            None,
+            control,
+            on_tree,
+        ),
         Language::Svelte => svelte::extract_with_control(rel_path, src, blake3_hex, control),
-        Language::Bash => bash::extract_with_control(rel_path, src, blake3_hex, 0, None, control),
+        Language::Bash => {
+            bash::extract_observing(rel_path, src, blake3_hex, 0, None, control, on_tree)
+        }
         Language::Just => justfile::extract_with_control(rel_path, src, blake3_hex, control),
         Language::JsonSchema => extract_json_schema(rel_path, src, blake3_hex),
         Language::Markdown => {

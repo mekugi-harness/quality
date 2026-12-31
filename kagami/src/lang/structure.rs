@@ -1,5 +1,5 @@
 //! Source-local facts for focused queries that need syntax, not resolved edges.
-use super::{ParseControl, node_text, rust, syntax_tree};
+use super::{ParseControl, node_text, rust};
 use crate::model::SymbolKind;
 use tree_sitter::Node;
 
@@ -25,39 +25,41 @@ pub enum Fact<'a> {
     Attribute(&'a str),
 }
 
-/// Visit facts at their one-based source line. Always parse a complete
-/// file: fragments lack the surrounding string, scope or declaration.
-/// Discard any partial results on `None` (unsupported or interrupted).
-/// Skips comments, parse errors and Rust items gated solely to tests.
-pub fn visit<'a>(
-    path: &str,
-    src: &'a str,
-    control: ParseControl<'_>,
-    mut emit: impl FnMut(usize, Fact<'a>),
-) -> Option<()> {
-    let lang = crate::walker::detect_language(std::path::Path::new(path))?;
-    let tree = syntax_tree(lang, path, src, control)?;
-    let mut cursor = tree.walk();
-    let mut depth = 0usize;
-    loop {
-        if control.is_cancelled() {
-            return None;
-        }
-        let node = cursor.node();
-        if !node.is_extra() && !node.is_error() && !test_item(node, src) {
-            if let Some((line, fact)) = classify(node, src, depth >= 2) {
-                emit(line, fact);
+/// A borrowed view of the complete file during extraction. It cannot
+/// outlive the parser's tree or escape the source worker.
+pub struct Syntax<'a> {
+    pub(super) root: Node<'a>,
+    pub(super) src: &'a str,
+    pub(super) control: ParseControl<'a>,
+}
+
+impl<'a> Syntax<'a> {
+    /// Visit facts at one-based lines, skipping comments, parse errors
+    /// and Rust items gated solely to tests. Cancellation returns None.
+    pub fn visit(self, mut emit: impl FnMut(usize, Fact<'a>)) -> Option<()> {
+        let Self { root, src, control } = self;
+        let mut cursor = root.walk();
+        let mut depth = 0usize;
+        loop {
+            if control.is_cancelled() {
+                return None;
             }
-            if cursor.goto_first_child() {
-                depth += usize::from(is_block(node));
-                continue;
+            let node = cursor.node();
+            if !node.is_extra() && !node.is_error() && !test_item(node, src) {
+                if let Some((line, fact)) = classify(node, src, depth >= 2) {
+                    emit(line, fact);
+                }
+                if cursor.goto_first_child() {
+                    depth += usize::from(is_block(node));
+                    continue;
+                }
             }
-        }
-        while !cursor.goto_next_sibling() {
-            if !cursor.goto_parent() {
-                return Some(());
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return Some(());
+                }
+                depth -= usize::from(is_block(cursor.node()));
             }
-            depth -= usize::from(is_block(cursor.node()));
         }
     }
 }

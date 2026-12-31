@@ -1389,29 +1389,22 @@ fn build_indexed_ref(
             parse_timeout_micros,
         };
         drop(blob_map);
-        let graph = CodeGraph::build_from_sources(&sources, &build_opts)?;
-        // Query only focused head blobs while they are still in memory.
-        // An unavailable syntax tree leaves volume and density as fallbacks.
-        if let Some((scope, passes)) = &mut head
+        let graph = if let Some((scope, passes)) = &mut head
             && scope.inspect_structure
         {
-            let control = ParseControl {
-                cancel: Some(cancel.flag()),
-                parse_timeout_micros,
-            };
-            for (path, bytes) in &sources {
-                if control.is_cancelled() {
-                    break;
-                }
-                if let Some(lines) = scope.changed_lines_by_file.get(path)
-                    && !lines.added_lines.is_empty()
-                    && let Ok(src) = std::str::from_utf8(bytes)
-                    && let Some(facts) = FileStructure::inspect(path, src, lines, control)
-                {
-                    passes.structure.insert(path.clone(), facts);
-                }
-            }
-        }
+            // Summarize only changed head files, while their trees are live.
+            let (graph, structure) = CodeGraph::build_from_sources_with_syntax(
+                &sources,
+                &build_opts,
+                |path, syntax| {
+                    FileStructure::inspect(syntax, scope.changed_lines_by_file.get(path)?)
+                },
+            )?;
+            passes.structure = structure;
+            graph
+        } else {
+            CodeGraph::build_from_sources(&sources, &build_opts)?
+        };
         if head
             .as_ref()
             .is_none_or(|(scope, _)| scope.review_excludes.is_none())

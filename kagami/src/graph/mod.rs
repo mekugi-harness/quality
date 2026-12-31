@@ -749,6 +749,24 @@ impl CodeGraph {
         S: AsRef<str> + Sync,
         B: AsRef<[u8]> + Sync,
     {
+        Self::build_from_sources_with_syntax(sources, opts, |_, _| None::<()>)
+            .map(|(graph, _)| graph)
+    }
+
+    /// Like [Self::build_from_sources], but inspect complete UTF-8 source
+    /// trees in the same parallel extraction pass. Return None for paths
+    /// outside the query. Only owned results escape, keyed by relative path.
+    /// Markdown, Just, Svelte and JSON have no single source tree here.
+    pub fn build_from_sources_with_syntax<'a, S, B, T>(
+        sources: &'a [(S, B)],
+        opts: &SourceBuildOptions<'a>,
+        inspect: impl Fn(&str, lang::structure::Syntax<'_>) -> Option<T> + Sync,
+    ) -> Result<(Self, HashMap<String, T>)>
+    where
+        S: AsRef<str> + Sync,
+        B: AsRef<[u8]> + Sync,
+        T: Send,
+    {
         let control = ParseControl {
             cancel: opts.cancel,
             parse_timeout_micros: opts.parse_timeout_micros,
@@ -853,7 +871,7 @@ impl CodeGraph {
         }
         work.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
-        let parsed: Result<Vec<Option<FileExtract>>> = work
+        let parsed: Result<Vec<_>> = work
             .par_iter()
             .map(|item| {
                 if control.is_cancelled() {
@@ -861,15 +879,21 @@ impl CodeGraph {
                 }
                 let hash = source_hash(item.lang, item.bytes, &md_fp);
                 let src = String::from_utf8_lossy(item.bytes);
-                match lang::extract_file_with_options(
+                let mut facts = None;
+                match lang::extract_observing(
                     &item.rel_path,
                     item.lang,
                     &src,
                     hash,
                     &opts.markdown,
                     control,
+                    |syntax| {
+                        if matches!(src, std::borrow::Cow::Borrowed(_)) {
+                            facts = inspect(&item.rel_path, syntax);
+                        }
+                    },
                 ) {
-                    Ok(extract) => Ok(Some(extract)),
+                    Ok(extract) => Ok(Some((extract, facts))),
                     Err(err) if err.is::<CancelledError>() || control.is_cancelled() => {
                         Err(CancelledError.into())
                     }
@@ -877,7 +901,17 @@ impl CodeGraph {
                 }
             })
             .collect();
-        let extracts: Vec<FileExtract> = parsed?.into_iter().flatten().collect();
+        let mut by_file = HashMap::new();
+        let extracts: Vec<FileExtract> = parsed?
+            .into_iter()
+            .flatten()
+            .map(|(extract, facts)| {
+                if let Some(value) = facts {
+                    by_file.insert(extract.file.clone(), value);
+                }
+                extract
+            })
+            .collect();
 
         if control.is_cancelled() {
             return Err(CancelledError.into());
@@ -899,7 +933,7 @@ impl CodeGraph {
         if let Some(tp) = opts.test_paths {
             graph.apply_test_paths(tp);
         }
-        Ok(graph)
+        Ok((graph, by_file))
     }
 
     pub fn from_extracts(extracts: Vec<FileExtract>) -> Self {

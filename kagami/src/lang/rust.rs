@@ -165,7 +165,7 @@ pub fn extract_with_control(
     blake3_hex: String,
     control: ParseControl<'_>,
 ) -> Result<FileExtract> {
-    extract_items(rel_path, src, blake3_hex, control, false)
+    extract_items(rel_path, src, blake3_hex, control, false, &mut |_| {})
 }
 
 pub(crate) fn extract_modules(
@@ -173,20 +173,22 @@ pub(crate) fn extract_modules(
     src: &str,
     control: ParseControl<'_>,
 ) -> Result<FileExtract> {
-    extract_items(rel_path, src, String::new(), control, true)
+    extract_items(rel_path, src, String::new(), control, true, &mut |_| {})
 }
 
-fn extract_items(
+pub(super) fn extract_items(
     rel_path: &str,
     src: &str,
     blake3_hex: String,
     control: ParseControl<'_>,
     modules_only: bool,
+    on_tree: super::OnTree<'_>,
 ) -> Result<FileExtract> {
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_rust::LANGUAGE.into())?;
     let tree = parse_with_control(&mut parser, src, control)
         .map_err(|err| parse_failure_to_anyhow(err, "Rust", rel_path, control))?;
+    on_tree(&tree);
 
     let is_test_file = super::is_test_path(rel_path) || has_inner_test_attr(tree.root_node(), src);
     let pkg = rel_path.split('/').take(2).collect::<Vec<_>>().join("/");

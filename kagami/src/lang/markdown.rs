@@ -997,7 +997,14 @@ fn extract_fenced_code_block(
                     };
                     (
                         lang,
-                        super::php_swift::extract(rel_path, body, String::new(), lang, control),
+                        super::php_swift::extract(
+                            rel_path,
+                            body,
+                            String::new(),
+                            lang,
+                            control,
+                            &mut |_| {},
+                        ),
                     )
                 }
                 "rust" | "rs" => (
@@ -1224,9 +1231,14 @@ fn lower_statement_only_code_fence(
         _ => return Ok(None),
     };
     let sub_res = match lang {
-        Language::Swift | Language::Php => {
-            super::php_swift::extract(rel_path, &wrapped, String::new(), lang, control)
-        }
+        Language::Swift | Language::Php => super::php_swift::extract(
+            rel_path,
+            &wrapped,
+            String::new(),
+            lang,
+            control,
+            &mut |_| {},
+        ),
         Language::Rust => rust::extract_with_control(rel_path, &wrapped, String::new(), control),
         Language::Go => go::extract_with_control(rel_path, &wrapped, String::new(), control),
         Language::TypeScript => {

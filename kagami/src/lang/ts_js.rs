@@ -593,6 +593,7 @@ pub(crate) fn extract_tsx_with_control(
         line_offset,
         None,
         control,
+        &mut |_| {},
     )
 }
 
@@ -614,11 +615,12 @@ pub(crate) fn extract_with_context(
         line_offset,
         extra_ctx,
         control,
+        &mut |_| {},
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn extract_with_context_inner(
+pub(super) fn extract_with_context_inner(
     rel_path: &str,
     src: &str,
     blake3_hex: String,
@@ -627,6 +629,7 @@ fn extract_with_context_inner(
     line_offset: usize,
     extra_ctx: Option<&TsRefContext>,
     control: ParseControl<'_>,
+    on_tree: super::OnTree<'_>,
 ) -> Result<FileExtract> {
     let mut parser = Parser::new();
     match lang {
@@ -643,6 +646,7 @@ fn extract_with_context_inner(
     }
     let tree = parse_with_control(&mut parser, src, control)
         .map_err(|err| parse_failure_to_anyhow(err, "TS/JS", rel_path, control))?;
+    on_tree(&tree);
 
     let is_sveltekit_route = rel_path.contains("/routes/")
         && (rel_path.ends_with("+page.ts")
