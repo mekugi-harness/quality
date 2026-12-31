@@ -12,7 +12,7 @@ Target repositories (such as `mekugi`) combine thousands of files across Rust, G
 3. **Justfile** is parsed by a dedicated recipe/variable/alias frontend whose recipe bodies are delegated to `tree-sitter-bash`, giving full AST and IR coverage of shell commands inside recipes.
 4. **File discovery** uses the `ignore` crate to honor `.gitignore`, `.ignore`, and skip VCS/meta directories (`.git`, `.svn`, `.hg`, `node_modules`, `target`, `vendor`, `.kagami`) by default, while supporting `--path <glob>` filtering.
 5. **Content-addressed incremental cache** keyed by `blake3(file_content) + parser_version` stored under `.kagami/cache.json` (behind a `CacheStore` abstraction so SQLite can be swapped in if repositories exceed ~50k files).
-6. **Optional Layer 2 precision overlay**: Every graph edge carries a `confidence` (`exact | resolved | heuristic`) and `source` (`scip | scope_graph | bridge`), allowing optional SCIP index ingestion without coupling the core binary to compilers.
+6. **Pure tree-sitter + bridge precision model** *(amended by [Kantei ADR-0004](../../kantei/docs/ADR-0004-read-only-review-cutover.md))*: Every graph edge carries a `confidence` (`exact | resolved | heuristic`) derived strictly from tree-sitter scope resolution and cross-language bridges (`WireContract`, `ExecTarget`, `EnvKey`, Markdown refs, Rust literal includes). The former optional SCIP overlay is removed as a clean break due to zero real usage and mismatch with zero-build offline indexing.
 
 ## Consequences
 - Cold index of ~8,000 files finishes in a few seconds; warm incremental queries finish in milliseconds.

@@ -1,7 +1,7 @@
 # ADR-0001: Critic, Falsifier, and Subtractive Auditor Model Routing & Independence
 
-> **Status:** Proposed
-> **Date:** 2026-11-27
+> **Status:** Accepted (amended by [ADR-0004](ADR-0004-read-only-review-cutover.md); clean-break cutover pending implementation)
+> **Date:** 2026-11-27 (amended 2026-12-31)
 > **Context:** [SPEC-0001](SPEC-0001-product-and-architecture.md), [CLI contract](CONTRACT-cli-and-output.md),
 > [Mekugi Devin findings](INVESTIGATION-mekugi-devin-findings.md) and blind review safeguards.
 
@@ -31,17 +31,18 @@ This ADR defines how the **Scoped Critic**, **Skeptical Falsifier**, and **Subtr
   2. The Falsifier receives an inverted adversarial framing (*"assume the candidate finding is a false positive and attempt to disprove it"*).
   3. Output metadata records `routing.independence = "same_family_degraded"` so offline calibration never pools degraded runs with cross-family runs.
 
-### 2.3 Subtractive Auditor Independence
+### 2.3 Unified Advisory & Bloat Critic (Amended by ADR-0004)
 
-- The **Subtractive Auditor** runs in its own fresh, read-only context after static analysis (`kagami dead --format json` and `kagami similar --format json`).
-- It MAY share the Falsifier's model family (or a cheaper fast-tier model) because its output is strictly non-blocking (`bloat_candidates`) and cannot promote or suppress `blocking_findings`.
+- The former standalone 0-tool **Subtractive Auditor** is removed: across 44 cached runs it produced 0 LLM-originated bloat findings (only echoing deterministic `kagami_dead`), and without file-reading tools or project instructions it could not verify existing helpers or repository rules.
+- Deterministic `kagami dead`, `kagami unchanged_dead`, and newly introduced `kagami similar` candidates emit directly at 0 tokens.
+- Semantic bloat auditing (`redundant_validation`, `speculative_abstraction`, `defensive_wrapper`, `duplicate_helper`, and concrete project-rule violations) is unified into the **Code Mode-equipped Advisory Critic** alongside `doc_and_wording_findings`, `perf_findings`, and `test_quality_findings`.
 
 ### 2.4 Read-Only Capability Boundary
 
 Keep judge inputs separate from the critic:
 
-- **Critic and Subtractive Auditor** run with **zero shell, write, web-search, or delegation tools**. They receive only bounded read-only file access (rejecting symlinks, special files, and out-of-root paths) plus precomputed `kagami` JSON payloads.
-- **Falsifier** also has **zero shell execution tools**. It reads source files and emits either a structured rejection or a structured proof proposal (`repro_test` source + target runner hint, or `reachability_trace`). Actual execution of `repro_test` is performed out-of-band by the deterministic harness runner (see `ADR-0002`).
+- **All LLM stages** (Blocking Critics, Cross-Boundary Critic, Unified Advisory Critic, Falsifier, and Approach Challenger) run with **zero shell, write, web-search, or delegation tools**. They receive bounded read-only Code Mode tools over pinned Git objects and in-memory `kagami` graphs, plus bounded repository project instructions (`AGENTS.md` / `CLAUDE.md` from `head_sha`) in the shared prefix.
+- **Falsifier** emits either a structured rejection or a source-verified `reachability_trace` proof (optionally with a concise non-executed repro sketch for the caller to run on its own workspace). `kantei` never executes project tests or builds (see [ADR-0004](ADR-0004-read-only-review-cutover.md)).
 
 ## 3. Context Partitioning & Information Asymmetry
 
@@ -54,9 +55,9 @@ decisions.
 
 | Stage | Inputs Visible | Explicitly Blinded To | Mandate |
 | --- | --- | --- | --- |
-| **Scoped Critic** | Diff, graph, task | Decisions, peer drafts | Candidates |
-| **Skeptical Falsifier** | `base..head` diff, `kagami blast-radius --format json`, `--pr-context` (intent, non-goals, intentional deprecations, stacked-PR boundaries), `--decision-log`, **one candidate finding at a time** | Critic chain-of-thought, Critic model identity, other candidate findings in the same round | Disprove the candidate first; only if falsification fails, produce a concrete `repro_test` or `reachability_trace`. |
-| **Subtractive Auditor** | `base..head` diff, `kagami dead --format json`, `kagami similar --format json`, `diff_metrics` | Critic candidate findings, Falsifier verdicts | Identify deletable/simplifiable code (`bloat_candidates`) with `estimated_loc_saved`. |
+| **Scoped & Cross-Boundary Critics** | Diff, Kagami boundary map, `AGENTS.md`/`CLAUDE.md`, `--pr-context` task excerpt | Prior decisions, peer drafts | Surface P0/P1 blocking candidates |
+| **Skeptical Falsifier** | `base..head` diff, Kagami graph, `AGENTS.md`/`CLAUDE.md`, full `--pr-context`, `--decision-log`, **one candidate finding at a time** | Critic chain-of-thought, Critic model identity, sibling candidates | Disprove the candidate first; if it survives, produce a corroborated `reachability_trace` |
+| **Unified Advisory Critic** | Diff, Kagami dead/similar/doc evidence, `AGENTS.md`/`CLAUDE.md`, Code Mode tools | Critic candidates, Falsifier verdicts | Emit non-blocking `doc_and_wording_findings`, `perf_findings`, `test_quality_findings`, and semantic `bloat_candidates` / rule violations |
 
 ### Key Asymmetry Rules
 
@@ -101,8 +102,8 @@ signatures to detect repetition:
 ## 5. Round-to-Round Decision-Log Schema (`--decision-log`)
 
 Reuse one `kantei.decision-log.v1` file per change. `rounds` counts
-recorded reviews. The latest review pins enable a follow-up to use
-[external regression evidence](CONTRACT-cli-and-output.md#external-regression-evidence).
+recorded reviews. The latest review pins enable net production growth
+comparisons on follow-up rounds (see [ADR-0004](ADR-0004-read-only-review-cutover.md)).
 For example, after a first review with one trace-backed finding:
 
 ```json
@@ -138,22 +139,15 @@ For example, after a first review with one trace-backed finding:
 1. **Correctness outcomes:** `reported` (written by Kantei), `fixed`,
    `accepted_tradeoff`, `intentional_scope`, `dismissed_fp`, `superseded`.
 2. **Anti-ping-pong enforcement:** If a Round $N+1$ candidate finding targets the same `file` + `symbol` (or behavioral invariant) and reverses a prior `fixed`, `accepted_tradeoff`, or `intentional_scope` entry, the Falsifier MUST reject it with `rejection_reason: "contradicts_prior_round"` unless `--pr-context` explicitly cites a requirement change superseding `decision_id`.
-3. **Circuit-breaker accounting:** Count distinct rounds per file without
-   an executable repro. Three rounds marked `fixed` anywhere in the log
-   or a `reported` entry in each of the last three rounds stops the next
-   review before inference. A gap resets the report streak. The
-   [growth guard](CONTRACT-cli-and-output.md#4-finding--proof-invariants)
-   instead pauses automatic fixes after review. Only the specific
-   finding with matching evidence gains a repro.
+3. **Circuit-breaker accounting (amended by ADR-0004):** Because `kantei` no longer runs repros or imports external `--evidence` receipts, the circuit breaker tracks repeated review rounds on the same file directly: three consecutive rounds reporting findings on the same file stop the next review before inference (`circuit_breaker`). A clean round resets the streak. Significant net production expansion between follow-up rounds triggers `redesign_required` after review.
 
 ## 6. Recommended v0.1 Default Routing Profile & Offline Calibration Plan
 
-### 6.1 v0.1 Default Profile
+### 6.1 Default Routing Profile (Amended by ADR-0004)
 
-- **Scoped Critic:** High-precision reasoning model (default: OpenAI `gpt-5.4` / reasoning tier, medium-high effort) — strong on cross-file contract analysis and subtle state/concurrency defects.
-- **Skeptical Falsifier:** Distinct model family (default: Anthropic `claude-sonnet-4-6`, upgradeable to `claude-opus-4-6` for P0 security/concurrency escalations) — strong adversarial code reading and concise repro authoring.
-- **Subtractive Auditor:** Fast, low-cost tier (default: Anthropic `claude-sonnet-4-6` or OpenAI `gpt-5.4-mini`), anchored on deterministic `kagami dead` / `kagami similar` JSON.
-- **Explicit configuration:** All three roles are configurable via CLI flags / config file (`--critic-model`, `--falsifier-model`, `--auditor-model`) and recorded verbatim in run metadata for reproducibility.
+- **OpenAI default:** `gpt-6.3-astra` (`medium` effort, `fast` tier) across Critics, Unified Advisory Critic, Falsifier, and Approach Challenger. Controlled benchmarks comparing `gpt-6.2-sol` vs `gpt-6.3-astra` on 4 real diffs showed `gpt-6.2-sol` consumed 2.1x-10.7x more total tokens (2.6x-9.2x more Code Mode calls) and 1.4x-4.8x more wall time while dropping genuine blockers on strict trace citation checks; `gpt-6.3-astra` therefore remains the OpenAI default.
+- **Claude default:** `opus` (`high` effort, `default` tier).
+- **Explicit overrides:** Configure backend, primary model, and optional falsifier override via `--backend`, `-p/--profile`, `--model`, `--falsifier-model`, `--thinking-effort`, and `--service-tier` (or `.kantei.toml` `[inference]`). `--auditor-model` is removed alongside the standalone Subtractive Auditor.
 
 ### 6.2 Offline A/B Calibration Plan (Golden Suite)
 
@@ -194,7 +188,7 @@ stability and strict provenance:
 
 1. **Fresh-context isolation:** No stage ever shares conversation history with another stage or with the coding agent that authored the diff.
 2. **Per-finding falsification:** Every candidate blocking finding is falsified in its own isolated call, never in a shared batch.
-3. **No shell in LLM stages:** Critic, Falsifier, and Subtractive Auditor have zero shell execution tools; repros execute strictly out-of-band via `ADR-0002`.
+3. **Zero execution anywhere in kantei:** No LLM stage and no harness step executes project code, builds, tests, containers, or browsers (see [ADR-0004](ADR-0004-read-only-review-cutover.md)).
 4. **Explicit degradation accounting:** Same-family fallback is always labeled `same_family_degraded` and never silently merged with cross-family metrics.
 5. **Fail-closed budgets:** Token, turn, stuck-loop, or timeout exhaustion yields `verdict: "incomplete"` (exit code `3`), never unverified blocking findings.
 6. **Zero ping-pong:** Any candidate contradicting `--decision-log` without a superseding `--pr-context` requirement change is deterministically rejected as `contradicts_prior_round`.

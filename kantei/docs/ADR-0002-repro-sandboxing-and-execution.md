@@ -1,6 +1,6 @@
 # ADR-0002: Executable Proof (Repro Test) Sandboxing & Polyglot Test Discovery
 
-> **Status:** Proposed
+> **Status:** Superseded by [ADR-0004](ADR-0004-read-only-review-cutover.md) (kantei no longer executes builds, tests, or sandboxes; callers and CI own execution)
 > **Date:** 2026-11-27
 > **Context:** [SPEC-0001](SPEC-0001-product-and-architecture.md), [CLI contract](CONTRACT-cli-and-output.md) and host resource limits.
 

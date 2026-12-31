@@ -24,7 +24,6 @@
   For `blast-radius` only the target file's checkout gets a command.
 - `--no-cache`: Bypass externalized zstd-compressed binary caches (`cache.bin`, `manifest.bin`, `graph.bin`, `ir_sig.bin`, `ir_manifest.bin`).
 - `--cache-dir <dir>`: Override the external cache base directory (default: `$KAGAMI_CACHE_DIR`, `$XDG_CACHE_HOME/kagami`, or `$HOME/.cache/kagami`). Per-file extracts are shared across git worktrees under the same `git-common-dir`; working trees are never written to.
-- `--scip <path>`: Repeatable path to SCIP index files (`.scip` protobuf or `.scip.json`) to overlay compiler-exact edges (`Confidence::Exact`).
 - `--format <md|json>`: Output format (command-specific default: `md`). Markdown locations render `file:start-end` for multiline symbols and `file:line` for single-line symbols; JSON output includes `span: { start_line, end_line }` (`span_a`/`span_b` for `similar`).
 
 ## Commands
@@ -63,7 +62,7 @@ Embedded Markdown still links to the document and can keep it live.
 
 When `--path` filters files and the effective analysis root is a Git
 checkout root, `blast-radius` uses shared per-file extracts. It leaves
-the checkout's `cache.bin` and graph snapshot untouched, even with `--scip`.
+the checkout's `cache.bin` and graph snapshot untouched.
 If the analysis root is a subdirectory without its own `.git` or is
 outside Git, scoped queries reuse extracts in `cache.bin`. Selecting an
 entire nested checkout still allows snapshot reuse.

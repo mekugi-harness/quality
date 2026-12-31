@@ -1,6 +1,6 @@
 # SPEC-0002: Approach Challenger Pipeline
 
-> **Status:** Proposed  
+> **Status:** Accepted (revised by [ADR-0004](ADR-0004-read-only-review-cutover.md); generalized gate and standalone `kantei challenge` not yet shipped in runtime code)
 > **Target Crate / Runtime:** `kantei` (Rust core `src/` + embedded QuickJS Code Mode runtime `src/dist/runtime.mjs`)  
 > **Upstream Signals:** `kagami` (`blast-radius`, `dead`, `similar`), `git diff` metrics, `decision_log.rs` (`kantei.decision-log.v1`)  
 > **Calibration Suite:** `investigation/golden-suite-v0.1.json` (extended with Approach Challenger labels)
@@ -32,7 +32,7 @@ Empirical review of `mekugi` PR history demonstrates this gap:
 
 ### 1.3 Hard Non-Goals
 
-1. **Never blocks CI by default.** `approach_findings[]` are strictly advisory (`blocking: false`). They never flip `kantei`'s exit code to failure, never enter the out-of-band differential Repro Gate, and never fail-close an ordinary review run to `Incomplete` (exit `3`) on timeout/budget errors unless the caller explicitly passed `--approach`.
+1. **Always advisory in `kantei run`.** `approach_findings[]` are strictly non-blocking (`blocking: false`). They never flip `kantei run`'s exit code to failure and never fail-close a completed review to `Incomplete` (exit `3`) on Approach timeout, budget, or parse errors, even when `--approach` is passed. In standalone `kantei challenge`, an Approach stage error exits `3` because Approach is the requested output.
 2. **Never emits vague refactoring advice.** Findings such as *"consider breaking this file into smaller modules"*, *"this PR is large"*, or *"consider using a cleaner abstraction"* are contract violations and must be dropped. Every promoted finding must name a concrete, grounded alternative (existing repo primitive, established crate, or different system/OS boundary) and quantify the simplification or eliminated failure class.
 3. **Never duplicates Critic or Subtractive Auditor work.** Bug reports, edge-case fixes, naming nits, and local helper extractions are out of scope and explicitly filtered in Stage B.
 4. **Never penalizes justified scale.** Large PRs (`3,000+` LOC) that implement a genuinely broad feature, platform backend, or architectural migration at the right boundary must produce zero findings.
@@ -41,15 +41,14 @@ Empirical review of `mekugi` PR history demonstrates this gap:
 
 The Approach Challenger must cost **0 tokens and 0 LLM calls** on ordinary PRs. A deterministic Rust-core gate (`src/approach_gate.rs`) runs after `git diff` metric extraction and `kagami` analysis, before spawning any LLM stage in `src/dist/runtime.mjs`.
 
-### 2.1 CLI & Config Overrides
+### 2.1 CLI, Standalone Command & Config Overrides
 
-- `--approach`: Force-enables the Approach Challenger regardless of structural gate thresholds. If the stage encounters an infra/budget/schema error under `--approach`, `kantei` fail-closes to `Incomplete` (exit `3`).
-- `--no-approach`: Unconditionally disables the pipeline (0 tokens).
-- Default (neither flag): The gate below determines whether to run.
-  Unverified growth between rounds also triggers assessment, even if
-  the full patch shrinks. The challenger is normally advisory. For
-  [growth reviews](CONTRACT-cli-and-output.md#4-finding--proof-invariants),
-  at least the auditor or challenger must finish.
+- **Standalone `kantei challenge`:** Runs only Git snapshot, in-memory Kagami boundary analysis, project instructions loading, and the Approach Challenger (Stage A + Stage B), skipping shard critics, cross-boundary critic, advisory critic, and falsifiers (~8-15% of a full `kantei run`'s token cost). Supports the same Git target flags (`--base`, `--head`, `--staged`, `--working-tree`, `--patch`), `--pr-context`, `--format`, and backend/model flags.
+- **Inside `kantei run`:**
+  - `--approach`: Force-enables the Approach Challenger regardless of gate thresholds. Remains strictly advisory (errors are recorded in diagnostics without fail-closing the review).
+  - `--no-approach`: Unconditionally disables the pipeline (0 tokens).
+  - `.kantei.toml` `[approach]`: Optional `mode = "auto" | "always" | "off"` (default `"auto"`). CLI flags override config.
+  - Default (`"auto"`): The structural gate below determines whether to run. Significant follow-up growth between rounds (`redesign_required`) also triggers assessment.
 
 ### 2.2 Pre-Gate Exclusions (Short-Circuit to 0 Tokens)
 
@@ -75,11 +74,8 @@ The gate triggers (`triggered: true`) when **any** of the following deterministi
    - Any single production file with `file_prod_added_loc >= 150` AND `branch_density >= 0.14` (`branch_tokens / file_prod_added_loc`), **OR**
    - Any single production file introducing an `enum` with `>= 6` variants paired with a `match`/`switch` loop over cursor/stream state (`State`, `Mode`, `Token`, `Lexer`, `Parser`, `Phase`).
 
-3. **Signal 3 — Hand-Rolled Parser, Syscall, or Custom-Infra Signatures (`custom_mechanism_pattern`)**
-   - Fires even on smaller PRs (`file_prod_added_loc >= 60`) when added production lines match `>= 2` distinct indicators within any single category:
-     - **Hand-rolled parser/lexer/rewriter:** byte/char cursor indexing (`as_bytes()`, `chars()`, `peek()`, `advance()`, `next_byte`), delimiter/quote/escape/heredoc state tracking, manual shell/SQL/HTML/JS/Python tokenization.
-     - **Low-level OS/FD/path traversal:** `openat`, `O_PATH`, `O_SEARCH`, `O_NOFOLLOW`, `readlink`, `lstat`, `libc::`, manual `..` / symlink component loops in HTTP/file-serving code.
-     - **Bespoke cache/scheduler/protocol machinery:** custom TTL/LRU eviction maps, hand-rolled retry/backoff state machines, or manual wire framing when workspace crates already exist.
+3. **Signal 3: Structural Mechanism Complexity (`structural_mechanism`)**
+   - Generalized, repository-agnostic check (no repo-specific keyword lists or hardcoded paths): fires on medium additions (`file_prod_added_loc >= 80`) when a file combines high control-flow/nesting density with new parser/state-machine loops, low-level `unsafe`/FFI/syscall surfaces, or bespoke cache/retry/framing state alongside existing workspace dependencies.
 
 4. **Signal 4 — Disproportionate New Surface (`surface_expansion`)**
    - PR introduces `>= 3` new stateful `struct`/`enum` definitions (each with `>= 3` fields/variants) inside a new file/module while changing `<= 2` external caller files (indicating a heavy internal engine built behind a narrow problem surface, as in `mekugi#80`).
@@ -96,7 +92,7 @@ Standard code review prompts fail to question whole-PR design because line-level
   deltas from the same production changes as the gate. Test files,
   generated files and `[diff].exclude_globs` matches cannot fill it,
   even when `--approach` forces the review.
-- `repo_primitives`: workspace crates, existing `Cargo.toml`/`package.json` dependencies, and shared module index.
+- `repo_primitives`: dynamically discovered manifests at `head_sha` (`Cargo.toml`, `package.json`, `go.mod`, `pyproject.toml`, and top-level workspace member manifests; never hardcoded repo-specific paths) plus loaded repository project instructions (`AGENTS.md` / `CLAUDE.md`).
 
 ## 4. Two-Stage Challenge + Steelman Falsifier Pipeline
 
