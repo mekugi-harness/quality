@@ -25,9 +25,10 @@ uses the primary model for both stages. See the [inference settings](CONTRACT-cl
 for profile and repository defaults.
 
 Do not switch providers merely because credentials exist. An explicit
-fallback can retry a rate-limited review before a shard finishes, or a
-standalone challenge during its proposal stage. The original deadline
-applies. Report the actual backend and model settings.
+fallback can retry a review only if every shard hit a rate limit and
+there are no other blocking errors or retained candidates. A standalone
+challenge can switch on a rate limit during its proposal stage. The
+original deadline applies. Report the actual backend and model settings.
 
 ## 3. Stage inputs
 

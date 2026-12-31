@@ -202,11 +202,12 @@ service_tier = "default"
 
 All fields are optional. The falsifier uses the primary model unless you
 set `falsifier_model`.
-Set `fallback_backend` (or `--fallback-backend`) to automatically retry on an
-alternate provider with its default model/effort/tier if the primary backend
-returns a `429` rate/usage-limit error before any shard completes. In
-`challenge`, this applies only to the initial proposal. A retry uses
-what remains of the original time budget.
+Set `fallback_backend` (or `--fallback-backend`) to retry on another
+provider with its default model, effort and tier. In `run`, every shard
+must have hit a rate limit (`429`). A partial answer, cross-boundary
+candidate or other blocking error prevents the switch. In `challenge`,
+only a rate limit during the initial proposal can trigger a retry.
+A retry uses what remains of the original time budget.
 CLI flags override config values. If `--backend` switches providers, Kantei
 uses the new backend's defaults for any model settings not passed on the CLI.
 Without a configured backend, Kantei defaults to OpenAI.

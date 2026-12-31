@@ -8,7 +8,7 @@ use crate::git;
 use crate::kagami::{
     ChangedBoundarySummary, DeadFindings, FileStructure, KagamiPreflight, SimilarFindings,
 };
-use crate::pipeline::extract_json_object;
+use crate::pipeline::response_json;
 use crate::prompts;
 use crate::runner::{self, RepoReadContext, StageConfig, ToolProfile};
 use crate::types::{
@@ -227,7 +227,7 @@ struct StageAResponse {
 
 impl StageAResponse {
     fn parse(text: &str) -> Result<Self> {
-        let response: Self = serde_json::from_str(extract_json_object(text))?;
+        let response: Self = serde_json::from_str(response_json(text))?;
         let count = response.candidates.len();
         if count > MAX_APPROACH_CANDIDATES {
             bail!("received {count} proposals, expected at most {MAX_APPROACH_CANDIDATES}");
@@ -283,7 +283,7 @@ pub fn satisfies_reduction_invariant(est: &ApproachEstimatedReduction) -> bool {
 
 impl StageBResponse {
     fn parse(text: &str) -> Result<Self> {
-        let response: Self = serde_json::from_str(extract_json_object(text))?;
+        let response: Self = serde_json::from_str(response_json(text))?;
         let defense = &response.steelman_defense_considered;
         if response.decision == StageBDecision::Uphold
             && (defense.strongest_defense.trim().is_empty()

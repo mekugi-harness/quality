@@ -169,8 +169,9 @@ Check `diagnostic.status` and the process exit code together.
   error disables these checkpoints.
 - `--backend <openai|claude>` selects the provider (default OpenAI).
 - `--fallback-backend <openai|claude>` permits one alternate provider
-  on a `429` before a shard completes in `run`, or before Stage A
-  completes in `challenge`. It uses the time left on the original clock.
+  on a `429` during Stage A in `challenge`. In `run`, every shard must
+  hit a rate limit, with no other blocking stage error or retained
+  candidate. A switch uses the time left on the original clock.
 - `-p` or `--profile <name>` selects a harness profile. OpenAI reads
   `${CODEX_HOME:-~/.codex}/<name>.config.toml`. Claude reads
   `${CLAUDE_CONFIG_DIR:-~/.claude}/<name>.settings.json`.
@@ -457,6 +458,13 @@ statuses include `ok`, `warning`, `skipped` and `error`. Stages include
 `kagami`, `shard_critic_N`, `xbound_critic`, `advisory_critic`,
 `falsifier_N` and `approach`. Cross-boundary step exhaustion alone is a
 warning if all shard critics completed.
+
+Each inference stage expects one complete JSON object. A malformed
+blocking critic reply makes the review incomplete. If the object is
+complete but an individual candidate is malformed, the diagnostic
+identifies the first invalid array index and the retained count.
+Valid candidates still go to the falsifier. Kantei never fills in a
+missing severity, counts the shard as complete or caches that reply.
 
 The `usage` totals include reported turns from interrupted calls.
 `interrupted_calls` counts sidecars that started but returned no result.

@@ -74,20 +74,21 @@ pub(crate) fn compute_stage_deadlines(
     (critic_deadline, run_deadline)
 }
 
-#[derive(Debug, Deserialize)]
-struct CriticCandidate {
-    channel: String,
-    category: String,
-    severity: String,
-    file: String,
-    lines: [usize; 2],
-    summary: String,
-    initial_evidence: String,
+#[derive(Deserialize)]
+struct BlockingCriticResponse {
+    candidates: Vec<serde_json::Value>,
 }
 
-#[derive(Debug, Deserialize)]
-struct BlockingCriticResponse {
-    candidates: Vec<CriticCandidate>,
+fn parse_candidate(value: serde_json::Value) -> Result<ShardCandidate> {
+    let item: ShardCandidate = serde_json::from_value(value)?;
+    for (field, value, allowed) in [
+        ("channel", &item.channel, prompts::CHANNELS),
+        ("category", &item.category, prompts::CATEGORIES),
+        ("severity", &item.severity, prompts::SEVERITIES),
+    ] {
+        anyhow::ensure!(allowed.contains(&value.as_str()), "invalid {field}");
+    }
+    Ok(item)
 }
 
 #[derive(Debug, Deserialize)]
@@ -152,7 +153,7 @@ struct FalsifierResponse {
 
 impl FalsifierResponse {
     fn parse(raw: &str) -> Result<Self> {
-        let response: Self = serde_json::from_str(extract_json_object(raw))?;
+        let response: Self = serde_json::from_str(response_json(raw))?;
         match (response.decision.as_str(), response.proof_type.as_str()) {
             ("rejected", _) => {}
             ("survived", "reachability_trace") => {
@@ -498,249 +499,15 @@ fn build_manifest(files: &[git::ChangedFile], generated_set: &HashSet<String>) -
         .join("\n")
 }
 
-pub(crate) fn extract_json_object(raw: &str) -> &str {
-    let s = raw.trim();
-    if s.starts_with('{')
-        && s.ends_with('}')
-        && serde_json::from_str::<serde_json::Value>(s).is_ok_and(|v| v.is_object())
-    {
-        return s;
+// Some providers wrap the final answer in one Markdown fence. Never
+// choose among examples or recover the first object of a partial reply.
+// Serde must consume the entire remaining response.
+pub(crate) fn response_json(text: &str) -> &str {
+    let text = text.trim();
+    match text.strip_prefix("```").and_then(|s| s.strip_suffix("```")) {
+        Some(body) => body.strip_prefix("json").unwrap_or(body).trim(),
+        None => text,
     }
-
-    struct FenceSpan<'a> {
-        start: usize,
-        end: usize,
-        is_json: bool,
-        inner: &'a str,
-    }
-
-    fn strip_json_fence_tag(s: &str) -> Option<&str> {
-        let bytes = s.as_bytes();
-        if bytes.len() >= 4
-            && bytes[..4].eq_ignore_ascii_case(b"json")
-            && bytes
-                .get(4)
-                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'{')
-        {
-            Some(&s[4..])
-        } else {
-            None
-        }
-    }
-
-    fn find_closing_backticks_outside_json_string(s: &str) -> Option<usize> {
-        let bytes = s.as_bytes();
-        let mut i = 0usize;
-        let mut in_string = false;
-        let mut escape = false;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if in_string {
-                if escape {
-                    escape = false;
-                } else if b == b'\\' {
-                    escape = true;
-                } else if b == b'"' {
-                    in_string = false;
-                }
-                i += 1;
-                continue;
-            }
-            if b == b'"' {
-                in_string = true;
-                i += 1;
-                continue;
-            }
-            if b == b'`' && bytes[i..].starts_with(b"```") {
-                return Some(i);
-            }
-            i += 1;
-        }
-        None
-    }
-
-    let mut fences: Vec<FenceSpan<'_>> = Vec::new();
-    let mut open_fence: Option<(usize, bool, usize)> = None;
-    let mut offset = 0usize;
-    for raw_line in s.split_inclusive('\n') {
-        let line_start = offset;
-        let line_end = offset + raw_line.len();
-        offset = line_end;
-        let trimmed = raw_line.trim();
-        if let Some((f_start, is_json, content_start)) = open_fence {
-            if trimmed == "```" {
-                let inner = s[content_start..line_start].trim();
-                fences.push(FenceSpan {
-                    start: f_start,
-                    end: line_end,
-                    is_json,
-                    inner,
-                });
-                open_fence = None;
-            }
-        } else if trimmed.starts_with("```")
-            && let Some(tick_rel) = raw_line.find("```")
-        {
-            let after_ticks_start = line_start + tick_rel + 3;
-            let after_ticks = s[after_ticks_start..line_end].trim_end_matches(['\r', '\n']);
-            if let Some(close_pos) = find_closing_backticks_outside_json_string(after_ticks) {
-                if after_ticks[close_pos + 3..].trim().is_empty() {
-                    let trimmed_body = after_ticks[..close_pos].trim_start();
-                    let (is_json, rest) =
-                        if let Some(after_tag) = strip_json_fence_tag(trimmed_body) {
-                            (true, after_tag.trim())
-                        } else {
-                            (false, trimmed_body.trim())
-                        };
-                    if rest.starts_with('{') && rest.ends_with('}') {
-                        fences.push(FenceSpan {
-                            start: line_start,
-                            end: line_end,
-                            is_json,
-                            inner: rest,
-                        });
-                    }
-                }
-                continue;
-            }
-
-            let trimmed_after = after_ticks.trim_start();
-            if let Some(after_tag_raw) = strip_json_fence_tag(trimmed_after) {
-                let after_tag = after_tag_raw.trim_start();
-                if after_tag.starts_with('{') {
-                    let content_start = after_ticks_start + (after_ticks.len() - after_tag.len());
-                    open_fence = Some((line_start, true, content_start));
-                    continue;
-                }
-            } else if trimmed_after.starts_with('{') {
-                let content_start = after_ticks_start + (after_ticks.len() - trimmed_after.len());
-                open_fence = Some((line_start, false, content_start));
-                continue;
-            }
-
-            let info = after_ticks.trim();
-            if !info.contains('`') {
-                open_fence = Some((line_start, info.eq_ignore_ascii_case("json"), line_end));
-            }
-        }
-    }
-
-    let is_valid_json_obj = |candidate: &str| {
-        serde_json::from_str::<serde_json::Value>(candidate).is_ok_and(|v| v.is_object())
-    };
-    for fence in fences.iter().rev().filter(|f| f.is_json) {
-        if is_valid_json_obj(fence.inner) {
-            return fence.inner;
-        }
-    }
-    for fence in fences.iter().rev().filter(|f| !f.is_json) {
-        if is_valid_json_obj(fence.inner) {
-            return fence.inner;
-        }
-    }
-
-    // Scan unfenced regions for balanced JSON objects (ignoring braces inside JSON strings).
-    let bytes = s.as_bytes();
-    let mut idx = 0usize;
-    let mut fence_idx = 0usize;
-    let mut failed_parses = 0usize;
-    let mut last_non_empty: Option<&str> = None;
-    let mut last_any: Option<&str> = None;
-
-    while idx < bytes.len() {
-        while fence_idx < fences.len() && idx >= fences[fence_idx].end {
-            fence_idx += 1;
-        }
-        if fence_idx < fences.len() && idx >= fences[fence_idx].start && idx < fences[fence_idx].end
-        {
-            idx = fences[fence_idx].end;
-            continue;
-        }
-        if bytes[idx] != b'{' {
-            idx += 1;
-            continue;
-        }
-        // Skip prose/code blocks such as `{ ends = append(...) }` before running a full scan.
-        let mut probe = idx + 1;
-        while probe < bytes.len() && matches!(bytes[probe], b' ' | b'\t' | b'\r' | b'\n') {
-            probe += 1;
-        }
-        if probe >= bytes.len() || !matches!(bytes[probe], b'"' | b'}') {
-            idx += 1;
-            continue;
-        }
-
-        let mut depth = 0usize;
-        let mut in_string = false;
-        let mut escape = false;
-        let mut end_pos = None;
-        let mut j = idx;
-        while j < bytes.len() {
-            let b = bytes[j];
-            if in_string {
-                if escape {
-                    escape = false;
-                } else if b == b'\\' {
-                    escape = true;
-                } else if b == b'"' {
-                    in_string = false;
-                }
-            } else {
-                match b {
-                    b'"' => in_string = true,
-                    b'{' => depth += 1,
-                    b'}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end_pos = Some(j);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            j += 1;
-        }
-
-        if let Some(end) = end_pos {
-            let candidate = &s[idx..=end];
-            if let Ok(serde_json::Value::Object(map)) =
-                serde_json::from_str::<serde_json::Value>(candidate)
-            {
-                if map.is_empty() {
-                    last_any = Some(candidate);
-                } else {
-                    last_non_empty = Some(candidate);
-                }
-                idx = end + 1;
-                continue;
-            }
-            failed_parses += 1;
-            if failed_parses >= 64 {
-                break;
-            }
-        }
-        idx += 1;
-    }
-
-    if let Some(found) = last_non_empty.or(last_any) {
-        return found;
-    }
-
-    if let Some(fence) = fences
-        .iter()
-        .rev()
-        .find(|f| f.is_json)
-        .or_else(|| fences.last())
-    {
-        return fence.inner;
-    }
-    if let (Some(start), Some(end)) = (s.find('{'), s.rfind('}'))
-        && end > start
-    {
-        return &s[start..=end];
-    }
-    s
 }
 
 pub fn build_routing_info(
@@ -771,17 +538,64 @@ pub fn build_routing_info(
 struct Stage1aOutcome {
     candidates: Vec<ShardCandidate>,
     shards_completed: usize,
+    shards_rate_limited: usize,
     had_stage_error: bool,
     diagnostics: Vec<StageDiagnostic>,
     shard_turn_states: HashMap<usize, String>,
 }
 
-struct Stage1bOutcome {
+#[derive(Default)]
+struct CriticOutcome {
     candidates: Vec<ShardCandidate>,
     had_stage_error: bool,
+    rate_limited: bool,
     budget_exhausted_only: bool,
     diagnostics: Vec<StageDiagnostic>,
     turn_state: Option<String>,
+}
+
+impl CriticOutcome {
+    fn decode(stage: &str, text: &str, exhausted: bool) -> Self {
+        let mut out = Self::default();
+        let mut errors = Vec::new();
+        match serde_json::from_str::<BlockingCriticResponse>(response_json(text)) {
+            Err(err) => errors.push(format!("invalid critic response: {err}")),
+            Ok(batch) => {
+                // A malformed item must neither erase valid evidence nor count
+                // as coverage. Preserve indices from the original response.
+                let total = batch.candidates.len();
+                for (idx, value) in batch.candidates.into_iter().enumerate() {
+                    match parse_candidate(value) {
+                        Ok(mut candidate) => {
+                            candidate.idx = idx;
+                            out.candidates.push(candidate);
+                        }
+                        Err(err) if errors.is_empty() => {
+                            errors.push(format!("invalid candidates[{idx}]: {err}"));
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if !errors.is_empty() {
+                    errors.push(format!(
+                        "retained {} of {total} candidates",
+                        out.candidates.len()
+                    ));
+                }
+            }
+        }
+        if exhausted {
+            out.budget_exhausted_only = errors.is_empty();
+            errors.push("step budget exhausted".into());
+        }
+        out.had_stage_error = !errors.is_empty();
+        out.diagnostics.push(StageDiagnostic::new(
+            stage,
+            if out.had_stage_error { "error" } else { "ok" },
+            errors.join("; "),
+        ));
+        out
+    }
 }
 
 /// Returns true when an inference stage error message indicates a 429 / rate-limit / usage-limit error.
@@ -818,24 +632,9 @@ pub(crate) fn is_rate_limit_error(msg: &str) -> bool {
         || lower.contains("[429]")
 }
 
-fn should_trigger_backend_fallback(
-    fallback_backend: Option<Backend>,
-    shards_total: usize,
-    s1a: &Stage1aOutcome,
-    s1b: &Stage1bOutcome,
-) -> bool {
-    if fallback_backend.is_none() || shards_total == 0 || s1a.shards_completed > 0 {
-        return false;
-    }
-    s1a.diagnostics
-        .iter()
-        .chain(s1b.diagnostics.iter())
-        .any(|d| d.status == "error" && is_rate_limit_error(&d.message))
-}
-
 /// Degrades `xbound_critic` step-budget exhaustion to a non-fatal coverage warning when all
 /// Stage 1a shard critics completed cleanly, avoiding `Incomplete` after a multi-million-token run.
-fn reconcile_xbound_outcome(s1a_all_shards_ok: bool, s1b: &mut Stage1bOutcome) {
+fn reconcile_xbound_outcome(s1a_all_shards_ok: bool, s1b: &mut CriticOutcome) {
     if s1a_all_shards_ok && s1b.budget_exhausted_only {
         s1b.had_stage_error = false;
         for diag in &mut s1b.diagnostics {
@@ -965,43 +764,54 @@ async fn run_critic(
     pr_context: &str,
     provider_key: String,
     deadline: std::time::Instant,
-) -> (String, bool, Result<runner::StageOutput>) {
+) -> CriticOutcome {
     let key = checkpoint_key(&cfg, &ctx, &input, pr_context);
     if let Some(text) = checkpoints.get(&key) {
-        return (
-            key,
-            true,
-            Ok(runner::StageOutput {
-                text,
-                budget_exhausted: false,
-                turn_state: None,
-            }),
-        );
+        let mut cached = CriticOutcome::decode(&cfg.stage, &text, false);
+        if !cached.had_stage_error {
+            cached.diagnostics[0].message = "reused from stage cache".into();
+            return cached;
+        }
     }
     cfg.timeout_ms = deadline
         .saturating_duration_since(std::time::Instant::now())
         .as_millis() as u64;
-    if cfg.timeout_ms < 5_000 {
-        return (
-            key,
-            false,
-            Err(anyhow::anyhow!(
-                "critic stage deadline exhausted before {}",
-                cfg.stage
-            )),
-        );
+    let result = if cfg.timeout_ms < 5_000 {
+        Err(anyhow::anyhow!(
+            "critic stage deadline exhausted before {}",
+            cfg.stage
+        ))
+    } else {
+        runner::run_stage(
+            &cfg,
+            ctx,
+            prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
+            input,
+            prompts::blocking_critic_schema(),
+            runner::ToolProfile::FullReadOnly,
+            provider_key,
+        )
+        .await
+    };
+    match result {
+        Err(e) => {
+            let message = format!("{e:#}");
+            CriticOutcome {
+                had_stage_error: true,
+                rate_limited: is_rate_limit_error(&message),
+                diagnostics: vec![StageDiagnostic::new(cfg.stage, "error", message)],
+                ..Default::default()
+            }
+        }
+        Ok(output) => {
+            let mut out = CriticOutcome::decode(&cfg.stage, &output.text, output.budget_exhausted);
+            out.turn_state = output.turn_state;
+            if !out.had_stage_error {
+                checkpoints.put(&key, &cfg.stage, &output.text);
+            }
+            out
+        }
     }
-    let result = runner::run_stage(
-        &cfg,
-        ctx,
-        prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
-        input,
-        prompts::blocking_critic_schema(),
-        runner::ToolProfile::FullReadOnly,
-        provider_key,
-    )
-    .await;
-    (key, false, result)
 }
 
 const ADVISORY: &str = "advisory_critic";
@@ -1067,7 +877,7 @@ impl AdvisoryStage {
         )
         .await
         .context("stage error")?;
-        let text = extract_json_object(&output.text);
+        let text = response_json(&output.text);
         let value: serde_json::Value = serde_json::from_str(text).context("invalid JSON")?;
         // Accept partial advisory results for this run as before, but do
         // not turn a missing channel into a cached clean bill of health.
@@ -1591,8 +1401,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
 
     // Concurrent fan-out: Stage 1a (N Shard Blocking Critics) + Stage 1b (Cross-Boundary Critic)
     // + Stage 1c (Advisory Critic) + Approach A->B.
-    // Retries once on `fallback_backend` if the primary backend hits a 429 rate/usage limit
-    // before any shard completes (0 shards completed).
+    // Only retry when every shard failed at the provider rate limit.
+    // Never erase a partial reply or cross-boundary evidence.
     let review_start = std::time::Instant::now();
     let (critic_deadline, run_deadline) = compute_stage_deadlines(
         review_start,
@@ -1652,9 +1462,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         prefix_ready: ready,
                         initial_turn_state: None,
                     };
-                    let (key, hit, result) =
+                    let result =
                         run_critic(cfg, rctx, &scache, input, &pr_ctx, ckey, critic_deadline).await;
-                    (shard_id, key, hit, result)
+                    (shard_id, result)
                 });
             }
 
@@ -1662,6 +1472,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 let mut out = Stage1aOutcome {
                     candidates: Vec::new(),
                     shards_completed: 0,
+                    shards_rate_limited: 0,
                     had_stage_error: false,
                     diagnostics: Vec::new(),
                     shard_turn_states: HashMap::new(),
@@ -1676,77 +1487,19 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                 format!("shard task join error: {e}"),
                             ));
                         }
-                        Ok((shard_id, _, _, Err(e))) => {
-                            out.had_stage_error = true;
-                            out.diagnostics.push(StageDiagnostic::new(
-                                format!("shard_critic_{shard_id}"),
-                                "error",
-                                format!("{e:#}"),
-                            ));
-                        }
-                        Ok((shard_id, cache_key, from_cache, Ok(stage_out))) => {
-                            if let Some(ts) = stage_out.turn_state {
+                        Ok((shard_id, mut result)) => {
+                            if let Some(ts) = result.turn_state {
                                 out.shard_turn_states.insert(shard_id, ts);
                             }
-                            match serde_json::from_str::<BlockingCriticResponse>(
-                                extract_json_object(&stage_out.text),
-                            ) {
-                                Ok(parsed) => {
-                                    if stage_out.budget_exhausted {
-                                        out.had_stage_error = true;
-                                        out.diagnostics.push(StageDiagnostic::new(
-                                            format!("shard_critic_{shard_id}"),
-                                            "error",
-                                            "step budget exhausted",
-                                        ));
-                                    } else {
-                                        if !from_cache {
-                                            stage_cache.put(
-                                                &cache_key,
-                                                &format!("shard_critic_{shard_id}"),
-                                                &stage_out.text,
-                                            );
-                                        }
-                                        out.shards_completed += 1;
-                                        out.diagnostics.push(StageDiagnostic::new(
-                                            format!("shard_critic_{shard_id}"),
-                                            "ok",
-                                            if from_cache {
-                                                "reused from stage cache"
-                                            } else {
-                                                ""
-                                            },
-                                        ));
-                                    }
-                                    for (idx, c) in parsed.candidates.into_iter().enumerate() {
-                                        out.candidates.push(ShardCandidate {
-                                            origin_shard_id: Some(shard_id),
-                                            sort_shard_id: shard_id,
-                                            idx,
-                                            channel: c.channel,
-                                            category: c.category,
-                                            severity: c.severity,
-                                            file: c.file,
-                                            lines: c.lines,
-                                            summary: c.summary,
-                                            initial_evidence: c.initial_evidence,
-                                        });
-                                    }
-                                }
-                                Err(e) => {
-                                    out.had_stage_error = true;
-                                    let msg = if stage_out.budget_exhausted {
-                                        format!("step budget exhausted; invalid JSON: {e}")
-                                    } else {
-                                        format!("invalid JSON: {e}")
-                                    };
-                                    out.diagnostics.push(StageDiagnostic::new(
-                                        format!("shard_critic_{shard_id}"),
-                                        "error",
-                                        msg,
-                                    ));
-                                }
+                            for candidate in &mut result.candidates {
+                                candidate.origin_shard_id = Some(shard_id);
+                                candidate.sort_shard_id = shard_id;
                             }
+                            out.candidates.extend(result.candidates);
+                            out.shards_completed += usize::from(!result.had_stage_error);
+                            out.shards_rate_limited += usize::from(result.rate_limited);
+                            out.had_stage_error |= result.had_stage_error;
+                            out.diagnostics.extend(result.diagnostics);
                         }
                     }
                 }
@@ -1774,15 +1527,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             let file_to_shard = file_to_shard.clone();
             let xbound_sort_id = shards_total;
             async move {
-                let mut out = Stage1bOutcome {
-                    candidates: Vec::new(),
-                    had_stage_error: false,
-                    budget_exhausted_only: false,
-                    diagnostics: Vec::new(),
-                    turn_state: None,
-                };
                 let Some((input, _permit)) = input else {
-                    return out;
+                    return CriticOutcome::default();
                 };
                 let cfg = StageConfig {
                     stage: "xbound_critic".into(),
@@ -1795,7 +1541,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     prefix_ready: None,
                     initial_turn_state: None,
                 };
-                let (cache_key, from_cache, stage_res) = run_critic(
+                let mut out = run_critic(
                     cfg,
                     read_ctx,
                     &stage_cache,
@@ -1805,80 +1551,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     critic_deadline,
                 )
                 .await;
-                match stage_res {
-                    Ok(stage_out) => {
-                        out.turn_state = stage_out.turn_state;
-                        match serde_json::from_str::<BlockingCriticResponse>(extract_json_object(
-                            &stage_out.text,
-                        )) {
-                            Ok(parsed) => {
-                                if stage_out.budget_exhausted {
-                                    out.had_stage_error = true;
-                                    out.budget_exhausted_only = true;
-                                    out.diagnostics.push(StageDiagnostic::new(
-                                        "xbound_critic",
-                                        "error",
-                                        "step budget exhausted",
-                                    ));
-                                } else {
-                                    if !from_cache {
-                                        stage_cache.put(
-                                            &cache_key,
-                                            "xbound_critic",
-                                            &stage_out.text,
-                                        );
-                                    }
-                                    out.diagnostics.push(StageDiagnostic::new(
-                                        "xbound_critic",
-                                        "ok",
-                                        if from_cache {
-                                            "reused from stage cache"
-                                        } else {
-                                            ""
-                                        },
-                                    ));
-                                }
-                                for (idx, c) in parsed.candidates.into_iter().enumerate() {
-                                    let norm_f = shard::normalize_repo_path(&c.file);
-                                    let origin_shard_id = file_to_shard.get(&norm_f).copied();
-                                    out.candidates.push(ShardCandidate {
-                                        origin_shard_id,
-                                        sort_shard_id: xbound_sort_id,
-                                        idx,
-                                        channel: c.channel,
-                                        category: c.category,
-                                        severity: c.severity,
-                                        file: c.file,
-                                        lines: c.lines,
-                                        summary: c.summary,
-                                        initial_evidence: c.initial_evidence,
-                                    });
-                                }
-                            }
-                            Err(e) => {
-                                out.had_stage_error = true;
-                                out.budget_exhausted_only = stage_out.budget_exhausted;
-                                let msg = if stage_out.budget_exhausted {
-                                    format!("step budget exhausted; invalid JSON: {e}")
-                                } else {
-                                    format!("invalid JSON: {e}")
-                                };
-                                out.diagnostics.push(StageDiagnostic::new(
-                                    "xbound_critic",
-                                    "error",
-                                    msg,
-                                ));
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        out.had_stage_error = true;
-                        out.diagnostics.push(StageDiagnostic::new(
-                            "xbound_critic",
-                            "error",
-                            format!("{e:#}"),
-                        ));
-                    }
+                for candidate in &mut out.candidates {
+                    let file = shard::normalize_repo_path(&candidate.file);
+                    candidate.origin_shard_id = file_to_shard.get(&file).copied();
+                    candidate.sort_shard_id = xbound_sort_id;
                 }
                 out
             }
@@ -1945,7 +1621,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let adv_handle = tokio::spawn(advisory_fut);
         let (s1a, s1b) = tokio::join!(stage1a_fut, stage1b_fut);
 
-        if should_trigger_backend_fallback(provider.fallback_backend, shards_total, &s1a, &s1b)
+        if shards_total > 0
+            && s1a.shards_rate_limited == shards_total
+            && s1b.candidates.is_empty()
+            && (!s1b.had_stage_error || s1b.rate_limited)
             && provider.switch_backend(&mut stage_diagnostics)
         {
             adv_handle.abort();
@@ -2471,8 +2150,7 @@ mod tests {
             ]
         }"#;
 
-        let parsed: AdvisoryCriticResponse =
-            serde_json::from_str(extract_json_object(raw)).unwrap();
+        let parsed: AdvisoryCriticResponse = serde_json::from_str(response_json(raw)).unwrap();
         let filtered = filter_perf_findings(parsed.perf_findings, |f| {
             f == "src/stream.rs" || f == "src/render.ts"
         });
@@ -2517,8 +2195,7 @@ mod tests {
                 }
             ]
         }"#;
-        let parsed: AdvisoryCriticResponse =
-            serde_json::from_str(extract_json_object(raw)).unwrap();
+        let parsed: AdvisoryCriticResponse = serde_json::from_str(response_json(raw)).unwrap();
         let filtered = filter_perf_findings(parsed.perf_findings, |f| f == "src/stream.rs");
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].id, "P-001");
@@ -2574,8 +2251,7 @@ mod tests {
             ]
         }"#;
 
-        let parsed: AdvisoryCriticResponse =
-            serde_json::from_str(extract_json_object(raw)).unwrap();
+        let parsed: AdvisoryCriticResponse = serde_json::from_str(response_json(raw)).unwrap();
         let filtered = filter_test_quality_findings(parsed.test_quality_findings, |f| {
             f == "src/auth_test.rs" || f == "src/router.rs"
         });
@@ -2612,8 +2288,7 @@ mod tests {
                 }
             ]
         }"#;
-        let parsed: AdvisoryCriticResponse =
-            serde_json::from_str(extract_json_object(raw)).unwrap();
+        let parsed: AdvisoryCriticResponse = serde_json::from_str(response_json(raw)).unwrap();
         let filtered =
             filter_test_quality_findings(parsed.test_quality_findings, |f| f == "src/router.rs");
         assert_eq!(filtered.len(), 1);
@@ -2907,59 +2582,8 @@ mod tests {
     }
 
     #[test]
-    fn test_should_trigger_backend_fallback_only_on_zero_completed_429() {
-        let make_s1a = |completed: usize, diag_msg: &str| Stage1aOutcome {
-            candidates: Vec::new(),
-            shards_completed: completed,
-            had_stage_error: true,
-            diagnostics: vec![StageDiagnostic::new("shard_critic_0", "error", diag_msg)],
-            shard_turn_states: HashMap::new(),
-        };
-        let empty_s1b = Stage1bOutcome {
-            candidates: Vec::new(),
-            had_stage_error: false,
-            budget_exhausted_only: false,
-            diagnostics: Vec::new(),
-            turn_state: None,
-        };
-
-        let s1a_429 = make_s1a(0, "inference runtime error: 429 Too Many Requests");
-        assert!(should_trigger_backend_fallback(
-            Some(Backend::Claude),
-            2,
-            &s1a_429,
-            &empty_s1b
-        ));
-        assert!(!should_trigger_backend_fallback(
-            None, 2, &s1a_429, &empty_s1b
-        ));
-        assert!(!should_trigger_backend_fallback(
-            Some(Backend::Claude),
-            0,
-            &s1a_429,
-            &empty_s1b
-        ));
-
-        let s1a_partial = make_s1a(1, "inference runtime error: 429 Too Many Requests");
-        assert!(!should_trigger_backend_fallback(
-            Some(Backend::Claude),
-            2,
-            &s1a_partial,
-            &empty_s1b
-        ));
-
-        let s1a_other = make_s1a(0, "invalid JSON: expected value");
-        assert!(!should_trigger_backend_fallback(
-            Some(Backend::Claude),
-            2,
-            &s1a_other,
-            &empty_s1b
-        ));
-    }
-
-    #[test]
     fn test_reconcile_xbound_outcome_degrades_budget_exhaustion_when_shards_ok() {
-        let mut s1b = Stage1bOutcome {
+        let mut s1b = CriticOutcome {
             candidates: Vec::new(),
             had_stage_error: true,
             budget_exhausted_only: true,
@@ -2968,7 +2592,7 @@ mod tests {
                 "error",
                 "step budget exhausted",
             )],
-            turn_state: None,
+            ..Default::default()
         };
         reconcile_xbound_outcome(true, &mut s1b);
         assert!(!s1b.had_stage_error);
@@ -2980,7 +2604,7 @@ mod tests {
         );
 
         // When a shard critic failed, xbound budget exhaustion must stay fail-closed.
-        let mut s1b_with_shard_err = Stage1bOutcome {
+        let mut s1b_with_shard_err = CriticOutcome {
             candidates: Vec::new(),
             had_stage_error: true,
             budget_exhausted_only: true,
@@ -2989,14 +2613,14 @@ mod tests {
                 "error",
                 "step budget exhausted",
             )],
-            turn_state: None,
+            ..Default::default()
         };
         reconcile_xbound_outcome(false, &mut s1b_with_shard_err);
         assert!(s1b_with_shard_err.had_stage_error);
         assert_eq!(s1b_with_shard_err.diagnostics[0].status, "error");
 
         // Non-budget errors must stay fail-closed even when all shard critics completed.
-        let mut s1b_net_err = Stage1bOutcome {
+        let mut s1b_net_err = CriticOutcome {
             candidates: Vec::new(),
             had_stage_error: true,
             budget_exhausted_only: false,
@@ -3005,7 +2629,7 @@ mod tests {
                 "error",
                 "connection reset by peer",
             )],
-            turn_state: None,
+            ..Default::default()
         };
         reconcile_xbound_outcome(true, &mut s1b_net_err);
         assert!(s1b_net_err.had_stage_error);
@@ -3090,104 +2714,6 @@ mod tests {
             evaluate_diff_preflight_guard(&overflow_plan, &files, None, true)
                 .unwrap()
                 .is_none()
-        );
-    }
-
-    #[test]
-    fn test_extract_json_object_handles_prose_braces_and_fences() {
-        // 1. Go loop braces in leading prose before a ```json fence
-        let go_prose_fenced = concat!(
-            "The `for x := b.start; x < b.end; x += b.interval { ends = append(ends, x+b.interval) }` loop is clean.\n\n",
-            "```json\n",
-            "{\"bloat_candidates\":[]}\n",
-            "```\n",
-        );
-        assert_eq!(
-            extract_json_object(go_prose_fenced),
-            "{\"bloat_candidates\":[]}"
-        );
-
-        // 2. Multiple fences: ```go followed by ```json
-        let multi_fence = concat!(
-            "Checked this snippet:\n```go\nfunc foo() { return }\n```\n",
-            "Result:\n```json\n{\"candidates\":[{\"id\":\"1\"}]}\n```\n",
-            "Trailing note with struct{}.\n",
-        );
-        assert_eq!(
-            extract_json_object(multi_fence),
-            "{\"candidates\":[{\"id\":\"1\"}]}"
-        );
-
-        // 3. Unfenced prose with unclosed '{' and trailing '}' around valid JSON object
-        let unfenced = "Note: `{ unclosed` and `x` before {\"decision\":\"survived\",\"notes\":\"a } b\"} and trailing }.";
-        assert_eq!(
-            extract_json_object(unfenced),
-            "{\"decision\":\"survived\",\"notes\":\"a } b\"}"
-        );
-
-        // 4. JSON string containing escaped newlines and triple backticks inside a fenced block
-        let escaped_backticks = concat!(
-            "Summary first:\n```json\n",
-            "{\"evidence\":\"line1\\n```\\nline2\"}\n",
-            "```\n",
-        );
-        assert_eq!(
-            extract_json_object(escaped_backticks),
-            "{\"evidence\":\"line1\\n```\\nline2\"}"
-        );
-
-        // 5. Malformed JSON inside ```json fence preceded by prose with `{x}` returns fenced body
-        let malformed_fenced = concat!(
-            "Prose mentioning `{x}` before broken block:\n",
-            "```json\n",
-            "{broken: true}\n",
-            "```\n",
-        );
-        assert_eq!(extract_json_object(malformed_fenced), "{broken: true}");
-
-        // 6. Opening-line JSON payload after ```json with separate or same-line closing fence
-        let same_line_open = "```json {\"candidates\":[]}\n```\n";
-        assert_eq!(extract_json_object(same_line_open), "{\"candidates\":[]}");
-
-        let prose_then_same_line = "Done.\n```json {\"bloat_candidates\":[]}\n```\n";
-        assert_eq!(
-            extract_json_object(prose_then_same_line),
-            "{\"bloat_candidates\":[]}"
-        );
-
-        let single_line_fence = "Result: ```json {\"candidates\":[]}```";
-        assert_eq!(
-            extract_json_object(single_line_fence),
-            "{\"candidates\":[]}"
-        );
-
-        // 7. Unicode fence info strings (both multiline and inline) do not panic
-        let unicode_fences = concat!(
-            "```日本語テスト\nhello\n```\n",
-            "```日本語 {\"x\":1}```\n",
-            "```json\n{\"candidates\":[{\"id\":\"u1\"}]}\n```\n",
-        );
-        assert_eq!(
-            extract_json_object(unicode_fences),
-            "{\"candidates\":[{\"id\":\"u1\"}]}"
-        );
-
-        // 8. Inline JSON examples with trailing prose do not swallow the final fenced JSON
-        let inline_example_then_final = concat!(
-            "```json {\"candidates\":[]}``` is the empty example.\n",
-            "```{\"candidates\":[]}``` is also an example.\n",
-            "```json\n{\"candidates\":[{\"id\":\"real\"}]}\n```\n",
-        );
-        assert_eq!(
-            extract_json_object(inline_example_then_final),
-            "{\"candidates\":[{\"id\":\"real\"}]}"
-        );
-
-        // 9. Opening-line JSON containing triple backticks inside a string literal
-        let opening_line_with_string_ticks = "```json {\"evidence\":\"a```b\"}\n```\n";
-        assert_eq!(
-            extract_json_object(opening_line_with_string_ticks),
-            "{\"evidence\":\"a```b\"}"
         );
     }
 }

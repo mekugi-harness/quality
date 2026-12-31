@@ -2,7 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const CACHE_SCHEMA_VERSION: u32 = 1;
+// Earlier entries may contain a substring salvaged from a malformed answer.
+const CACHE_SCHEMA_VERSION: u32 = 2;
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 const MAX_BYTES: u64 = 64 * 1024 * 1024;

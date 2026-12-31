@@ -46,7 +46,7 @@ pub(super) struct Provider {
     pub auth: ResolvedAuth,
     pub routing: RoutingInfo,
     pub service_tier: ServiceTier,
-    pub fallback_backend: Option<Backend>,
+    fallback_backend: Option<Backend>,
     claude_bin: Option<String>,
 }
 

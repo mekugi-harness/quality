@@ -24,6 +24,15 @@ The OpenAI Agents SDK uses a configured client for API keys or Codex
 OAuth. The Claude Agent SDK uses the Claude CLI with its built-in tools
 disabled. Only the review tool is enabled.
 
+Each stage passes its response schema to the provider, not just in
+the prompt. OpenAI uses strict Structured Outputs. Claude requests
+schema output without counting submission as an evidence lookup.
+Compatible endpoints must support the requested format. Rust checks
+the whole final answer, including when an endpoint returns text.
+It accepts a single surrounding JSON fence, not examples mixed with
+prose or a truncated answer after a complete object. A change in
+schema between roles can limit provider prefix reuse.
+
 ### Read-only Code Mode
 
 Each [`exec` call](../prompts/exec.md) runs JavaScript in a fresh QuickJS context.

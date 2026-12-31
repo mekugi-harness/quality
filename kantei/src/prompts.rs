@@ -13,6 +13,23 @@ pub const GROWTH_REVIEW: &str = include_str!("../prompts/growth.md");
 pub const EXEC_DESCRIPTION: &str = include_str!("../prompts/exec.md");
 pub const FINAL_PROMPT: &str = include_str!("../prompts/final.md");
 
+pub const CHANNELS: &[&str] = &[
+    "cross_file_contract",
+    "concurrency_lifecycle",
+    "security",
+    "local_control_flow",
+    "ci_build_or_config",
+];
+pub const CATEGORIES: &[&str] = &[
+    "correctness",
+    "concurrency",
+    "data_loss",
+    "security",
+    "contract_regression",
+    "performance_cliff",
+];
+pub const SEVERITIES: &[&str] = &["P0", "P1"];
+
 pub fn blocking_critic_schema() -> Value {
     json!({
         "type": "object", "additionalProperties": false,
@@ -24,12 +41,12 @@ pub fn blocking_critic_schema() -> Value {
                     "type": "object", "additionalProperties": false,
                     "required": ["channel", "category", "severity", "file", "lines", "summary", "initial_evidence"],
                     "properties": {
-                        "channel": { "type": "string", "enum": ["cross_file_contract", "concurrency_lifecycle", "security", "local_control_flow", "ci_build_or_config"] },
+                        "channel": { "type": "string", "enum": CHANNELS },
                         "category": {
                             "type": "string",
-                            "enum": ["correctness", "concurrency", "data_loss", "security", "contract_regression", "performance_cliff"]
+                            "enum": CATEGORIES
                         },
-                        "severity": { "type": "string", "enum": ["P0", "P1"] },
+                        "severity": { "type": "string", "enum": SEVERITIES },
                         "file": { "type": "string" },
                         "lines": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
                         "summary": { "type": "string" },

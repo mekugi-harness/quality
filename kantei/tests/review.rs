@@ -431,6 +431,7 @@ fn approach_failures_are_advisory_in_run_but_fail_a_standalone_challenge() {
         json!({"type":"result","text":too_many.to_string(),"tool_calls":0}),
         json!({"type":"result","text":ungrounded.to_string(),"tool_calls":0}),
         json!({"type":"result","text":"not JSON","tool_calls":0}),
+        json!({"type":"result","text":r#"{"candidates":[]} {"candidates":["#, "tool_calls":0}),
         json!({"type":"result","text":"{\"candidates\":[]}","tool_calls":0,"budget_exhausted":true}),
         json!({"type":"error","message":"provider timeout"}),
     ] {
@@ -1795,12 +1796,19 @@ esac
     repo
 }
 
+fn candidate(lines: [usize; 2]) -> Value {
+    json!({
+        "file":"one.rs", "lines":lines, "channel":"cross_file_contract", "category":"correctness",
+        "severity":"P1", "summary":"wrong result", "initial_evidence":"caller"
+    })
+}
+
 fn set_candidate(repo: &TempRepo, lines: [usize; 2]) {
-    let response = json!({"candidates":[{
-        "file":"one.rs", "lines":lines, "channel":"cross_file_contract", "category":"logic",
-        "severity":"high", "summary":"wrong result", "initial_evidence":"caller"
-    }]});
-    let event = json!({"type":"result","text":response.to_string(),"tool_calls":0});
+    reply_with_candidates(repo, &json!({"candidates":[candidate(lines)]}).to_string());
+}
+
+fn reply_with_candidates(repo: &TempRepo, text: &str) {
+    let event = json!({"type":"result","text":text,"tool_calls":0});
     fs::write(repo.path().join("candidates"), format!("{event}\n")).unwrap();
 }
 
@@ -1815,6 +1823,143 @@ fn trace_proof() -> Value {
         "decision":"survived", "proof_type":"reachability_trace", "rejection_reason":null,
         "evidence":"driver.rs:2 (main) -> one.rs:1 (total) -> failing_state: wrong result"
     })
+}
+
+#[test]
+fn malformed_candidate_keeps_valid_siblings_without_completing_or_caching_the_shard() {
+    let repo = candidate_fixture();
+    let mut missing = candidate([1, 1]);
+    missing.as_object_mut().unwrap().remove("severity");
+    let mut invalid = candidate([1, 1]);
+    invalid["severity"] = json!("high");
+    for bad in [missing, invalid] {
+        let response = json!({"candidates":[bad, candidate([1, 1])]});
+        reply_with_candidates(&repo, &response.to_string());
+        let report = decide(&repo, trace_proof(), &["--decision-log", "log"], 3);
+        assert_eq!(report["verdict"], "incomplete");
+        assert_eq!(report["coverage"]["shards_completed"], 0);
+        let diags = report["coverage"]["stage_diagnostics"].as_array().unwrap();
+        let diag = diags
+            .iter()
+            .find(|d| d["stage"] == "shard_critic_0")
+            .unwrap();
+        let msg = diag["message"].as_str().unwrap();
+        assert!(
+            msg.contains("candidates[0]") && msg.contains("severity"),
+            "{msg}"
+        );
+        assert_eq!(report["blocking_findings"].as_array().unwrap().len(), 1);
+        assert_eq!(report["blocking_findings"][0]["severity"], "P1");
+        assert_eq!(report["blocking_findings"][0]["proof"]["verified"], true);
+        assert!(!repo.path().join("log").exists());
+    }
+    reply_with_candidates(&repo, r#"{"candidates":[]}"#);
+    let final_report = review(&repo, &[], 0);
+    assert_eq!(final_report["coverage"]["shards_completed"], 1);
+    assert_eq!(final_report["usage"]["stage_calls"], 1);
+}
+
+fn two_shard_fixture() -> TempRepo {
+    let repo = fixture(280);
+    fs::write(
+        repo.path().join("bun"),
+        r#"#!/bin/sh
+IFS= read -r request
+case "$request" in
+  *'"backend":"claude"'*) ;;
+  *Candidate\ \#*) cat "$HOME/decision"; exit;;
+  *'-s0"'*) cat "$HOME/shard"; exit;;
+  *'-s1"'*) cat "$HOME/second"; exit;;
+  *'-xbound"'*) cat "$HOME/cross"; exit;;
+esac
+printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[],\"doc_and_wording_findings\":[],\"perf_findings\":[],\"test_quality_findings\":[]}","tool_calls":0}'
+"#,
+    )
+    .unwrap();
+    repo
+}
+
+fn critic_reply(candidates: Value) -> String {
+    let text = json!({"candidates": candidates}).to_string();
+    format!("{}\n", json!({"type":"result","text":text,"tool_calls":0}))
+}
+
+#[test]
+fn rate_limit_cannot_erase_another_critics_evidence_or_failure() {
+    let repo = two_shard_fixture();
+    let limited = r#"{"type":"error","message":"HTTP 429"}"#;
+    let valid = candidate([1, 1]);
+    let partial = critic_reply(json!([valid, {}]));
+    let invalid = critic_reply(json!([{}]));
+    let complete = critic_reply(json!([valid]));
+    let empty = critic_reply(json!([]));
+    let flags = [
+        "--no-cache",
+        "--fallback-backend",
+        "claude",
+        "--claude-bin",
+        "bun",
+    ];
+    for (shard, cross, blockers) in [
+        (partial.as_str(), limited, 1),
+        (limited, &partial, 1),
+        (limited, &complete, 1),
+        (invalid.as_str(), &empty, 0),
+    ] {
+        write_files(
+            repo.path(),
+            &[("shard", shard), ("second", limited), ("cross", cross)],
+        );
+        let report = decide(&repo, trace_proof(), &flags, 3);
+        assert_eq!(report["routing"]["backend"], "openai");
+        assert_eq!(report["coverage"]["shards_completed"], 0);
+        assert_eq!(
+            report["blocking_findings"].as_array().unwrap().len(),
+            blockers
+        );
+    }
+    write_files(repo.path(), &[("shard", &empty), ("cross", limited)]);
+    assert_eq!(review(&repo, &flags, 3)["coverage"]["shards_completed"], 1);
+}
+
+#[test]
+fn only_one_complete_answer_can_clear_a_shard() {
+    let repo = candidate_fixture();
+    for text in [
+        r#"{"candidates":[]} {"candidates":["#,
+        r#"{"candidates":[]} {"candidates":[]}"#,
+        "Example: {\"candidates\":[]}\nActual answer:",
+    ] {
+        reply_with_candidates(&repo, text);
+        let report = review(&repo, &["--no-cache"], 3);
+        assert_eq!(report["coverage"]["shards_completed"], 0);
+    }
+    let mut valid = candidate([1, 1]);
+    valid["summary"] = json!("expected \"}\" before ```");
+    let response = json!({"candidates":[valid]});
+    reply_with_candidates(&repo, &format!("```json\n{response}\n```\n"));
+    let report = decide(&repo, trace_proof(), &[], 1);
+    assert_eq!(report["blocking_findings"][0]["summary"], valid["summary"]);
+}
+
+#[test]
+fn malformed_cross_boundary_reply_is_not_a_budget_only_warning() {
+    let repo = fixture(280);
+    fs::write(repo.path().join("bun"), r#"#!/bin/sh
+IFS= read -r request
+case "$request" in
+  *-xbound*) echo '{"type":"result","text":"{}","tool_calls":1,"budget_exhausted":true}';;
+  *) printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[],\"doc_and_wording_findings\":[],\"perf_findings\":[],\"test_quality_findings\":[]}","tool_calls":0}';;
+esac
+"#).unwrap();
+    let report = review(&repo, &[], 3);
+    assert_eq!(report["coverage"]["shards_completed"], 2);
+    let stages = report["coverage"]["stage_diagnostics"].as_array().unwrap();
+    assert!(
+        stages
+            .iter()
+            .any(|d| d["stage"] == "xbound_critic" && d["status"] == "error")
+    );
 }
 
 #[test]
