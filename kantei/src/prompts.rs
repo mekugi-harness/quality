@@ -13,6 +13,16 @@ pub const GROWTH_REVIEW: &str = include_str!("../prompts/growth.md");
 pub const EXEC_DESCRIPTION: &str = include_str!("../prompts/exec.md");
 pub const FINAL_PROMPT: &str = include_str!("../prompts/final.md");
 
+/// Stable snapshot evidence comes first; stage-specific evidence and the
+/// trusted reviewer role are separate messages. The schema is provider data.
+#[derive(serde::Serialize)]
+pub struct StagePrompt {
+    pub user_input: String,
+    pub stage_input: String,
+    pub role_instructions: String,
+    pub response_schema: Value,
+}
+
 pub const CHANNELS: &[&str] = &[
     "cross_file_contract",
     "concurrency_lifecycle",

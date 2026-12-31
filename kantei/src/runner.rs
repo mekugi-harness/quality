@@ -155,9 +155,9 @@ struct RuntimeToolDef {
 #[derive(Serialize)]
 struct StartPayload {
     config: RuntimeProviderConfig,
-    instructions: String,
-    user_input: String,
-    response_schema: Value,
+    instructions: &'static str,
+    #[serde(flatten)]
+    prompt: prompts::StagePrompt,
     tools: Vec<RuntimeToolDef>,
     cache_key: String,
     max_steps: usize,
@@ -370,9 +370,7 @@ pub async fn acquire_stage_slot(
 pub async fn run_stage(
     cfg: &StageConfig,
     ctx: Arc<RepoReadContext>,
-    instructions: String,
-    mut user_input: String,
-    response_schema: Value,
+    mut prompt: prompts::StagePrompt,
     profile: ToolProfile,
     cache_key: String,
 ) -> Result<StageOutput> {
@@ -408,15 +406,13 @@ pub async fn run_stage(
     let stderr = child.stderr.take().context("take child stderr")?;
     let mut guard = SidecarGuard::new(child);
 
-    // Keep tool schema consistent per profile so (instructions + tools) prefix stays cache-identical across stages
-    // Repository text is user evidence. Never give it the authority of a
-    // system message, even in stages with a dedicated system prompt.
-    user_input.insert_str(0, &ctx.review_prefix);
+    // Keep the shared prefix stable. Repository rules always have user
+    // authority, never the authority of the reviewer role.
+    prompt.user_input.insert_str(0, &ctx.review_prefix);
     let start = StartPayload {
         config: build_runtime_provider_config(cfg),
-        instructions,
-        user_input,
-        response_schema,
+        instructions: prompts::SHARED_SYSTEM_INSTRUCTIONS,
+        prompt,
         tools: tool_defs_for_profile(profile),
         cache_key,
         max_steps: cfg.max_steps,

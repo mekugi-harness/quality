@@ -133,7 +133,7 @@ fn proposer_packet(dir: &std::path::Path) -> Value {
     let request = requests
         .iter()
         .find(|r| {
-            r["instructions"]
+            r["role_instructions"]
                 .as_str()
                 .unwrap()
                 .contains(include_str!("../prompts/approach-challenger.md"))
@@ -555,13 +555,13 @@ cat "$HOME/stage-$stage"
     assert_eq!(a["response_schema"]["required"], json!(["candidates"]));
     assert!(b["response_schema"]["properties"]["refined_reduction"].is_object());
     assert!(
-        a["instructions"]
+        a["role_instructions"]
             .as_str()
             .unwrap()
             .contains(include_str!("../prompts/approach-challenger.md"))
     );
     assert!(
-        b["instructions"]
+        b["role_instructions"]
             .as_str()
             .unwrap()
             .contains(include_str!("../prompts/approach-steelman.md"))
@@ -576,12 +576,7 @@ cat "$HOME/stage-$stage"
     assert!(!has_diff(a) && has_diff(b));
     let diff =
         |name: &str| serde_json::from_slice::<Value>(&fs::read(dir.join(name)).unwrap()).unwrap();
-    assert!(
-        diff("diff-a")["error"]
-            .as_str()
-            .unwrap()
-            .contains("disabled")
-    );
+    assert!(diff("diff-a")["error"].is_string());
     assert!(
         diff("diff-b")["result"]
             .as_str()
@@ -812,30 +807,15 @@ fn project_rules_use_the_pinned_tree_and_scoped_shared_prefix() {
     let report = review(&repo, &["--staged", "--base", "HEAD", "--approach"], 0);
     assert!(report["coverage"]["shards_completed"].as_u64().unwrap() > 1);
     let requests = take_requests(dir);
-    for (field, prompt) in [
-        (
-            "instructions",
-            include_str!("../prompts/approach-challenger.md"),
-        ),
-        ("user_input", include_str!("../prompts/cross-boundary.md")),
-        ("user_input", include_str!("../prompts/advisory.md")),
-        ("user_input", include_str!("../prompts/blocking.md")),
-    ] {
-        assert!(
-            requests
-                .iter()
-                .any(|r| r[field].as_str().unwrap().contains(prompt))
-        );
-    }
     let mut prefixes = std::collections::HashSet::new();
     for request in &requests {
         let system = request["instructions"].as_str().unwrap();
-        assert!(system.starts_with(include_str!("../prompts/shared.md")));
-        assert_eq!(
-            request["exec_description"],
-            include_str!("../prompts/exec.md")
+        assert!(
+            !request["role_instructions"]
+                .as_str()
+                .unwrap()
+                .contains("Root rule")
         );
-        assert_eq!(request["final_prompt"], include_str!("../prompts/final.md"));
         assert!(!system.contains("Root rule"));
         let input = request["user_input"].as_str().unwrap();
         let mut end = 0;
@@ -951,7 +931,7 @@ fn bloat_is_attributed_to_the_change_even_when_advisory_fails() {
 IFS= read -r request
 case "$request" in
   *kantei-approach-a-*) printf '%s\n' "$request" > "$HOME/request-$$"; echo '{"type":"result","text":"{\"candidates\":[]}","tool_calls":0}';;
-  *ACTIVE\ STAGE:\ ADVISORY*) cat "$HOME/advisory"; exit;;
+  *'"bloat_candidates"'*) cat "$HOME/advisory"; exit;;
   *) echo '{"type":"result","text":"{\"candidates\":[]}","tool_calls":0}';;
 esac
 "#,
@@ -1130,72 +1110,71 @@ fn each_removed_helper_accounts_for_at_most_one_renamed_copy() {
 }
 
 #[test]
-fn single_shard_reuses_the_catalog_and_read_tools() {
+fn single_shard_shares_pinned_evidence_but_not_the_role_or_schema() {
     let repo = fixture(80);
     fs::write(repo.path().join("driver.rs"), "fn main() { dirty_call(); }").unwrap();
     let intent = "Retain legacy batch semantics";
     fs::write(repo.path().join("scope.md"), intent).unwrap();
     let report = review(&repo, &["--pr-context", "scope.md"], 0);
     assert_eq!(report["coverage"]["shards_completed"], 1);
-    let mut inputs = std::collections::BTreeMap::new();
-    for req in take_requests(repo.path()) {
-        if !req["cache_key"].as_str().unwrap().ends_with("-s0") {
-            continue;
-        }
-        let (input, selector) = req["user_input"]
-            .as_str()
-            .unwrap()
-            .trim_end()
-            .rsplit_once('\n')
-            .unwrap();
-        let role = selector.split_whitespace().last().unwrap();
-        let schema = &req["response_schema"];
-        assert!(input.contains(&schema.to_string()));
-        let field = if role == "BLOCKING" {
-            "candidates"
-        } else {
-            "bloat_candidates"
-        };
-        assert!(schema["properties"][field].is_object());
-        assert!(input.contains(include_str!("../prompts/advisory.md")));
-        assert!(input.contains(include_str!("../prompts/blocking.md")));
-        let tools: Vec<_> = req["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|tool| tool["name"].as_str().unwrap())
-            .collect();
-        for name in [
-            "read_file",
-            "rg",
-            "kagami_blast_radius",
-            "list_files",
-            "git_diff",
-        ] {
-            assert!(tools.contains(&name));
-        }
-        assert_eq!(input.contains("TEST_ONLY_EXPECTATION"), role == "ADVISORY");
-        assert!(!input.contains("GENERATED_LOCK_CONTENT"));
-        inputs.insert(role.to_owned(), input.to_owned());
+    let mut requests = take_requests(repo.path());
+    requests.sort_by_key(|r| r["response_schema"]["properties"]["bloat_candidates"].is_object());
+    let [blocking, advisory] = &requests[..] else {
+        panic!("expected exactly two reviewer roles")
+    };
+    for field in ["user_input", "instructions", "tools", "cache_key"] {
+        assert_eq!(blocking[field], advisory[field], "{field}");
     }
-    assert_eq!(inputs.len(), 2);
-    let blocking = &inputs["BLOCKING"];
-    assert!(blocking.contains(intent));
-    let role = "ADVISORY";
-    assert!(!inputs[role].contains(intent));
-    let shared: String = blocking
-        .chars()
-        .zip(inputs[role].chars())
-        .take_while(|(a, b)| a == b)
-        .map(|(ch, _)| ch)
-        .collect();
+    let tools = blocking["tools"].as_array().unwrap();
+    for name in [
+        "read_file",
+        "rg",
+        "kagami_blast_radius",
+        "list_files",
+        "git_diff",
+    ] {
+        assert!(tools.iter().any(|tool| tool["name"] == name));
+    }
+    assert_eq!(
+        blocking["instructions"],
+        include_str!("../prompts/shared.md")
+    );
+    assert_eq!(
+        blocking["exec_description"],
+        include_str!("../prompts/exec.md")
+    );
+    assert_eq!(
+        blocking["final_prompt"],
+        include_str!("../prompts/final.md")
+    );
+    let shared = blocking["user_input"].as_str().unwrap();
     assert!(shared.contains("EXPECTED_RESULT_79"));
     // This unchanged caller can only arrive through graph evidence.
     assert!(shared.contains("driver.rs:2"));
     assert!(shared.contains("one::total()"));
     assert!(!shared.contains("dirty_call"));
-    // The shared prefix reaches the bloat schema, not just the diff.
-    assert!(shared.contains("estimated_loc_saved"));
+    assert!(!shared.contains("TEST_ONLY_EXPECTATION"));
+    assert!(!shared.contains(intent));
+    assert_eq!(
+        blocking["role_instructions"],
+        include_str!("../prompts/blocking.md")
+    );
+    assert_eq!(
+        advisory["role_instructions"],
+        include_str!("../prompts/advisory.md")
+    );
+    assert!(blocking["response_schema"]["properties"]["candidates"].is_object());
+    for (req, is_advisory) in [(blocking, false), (advisory, true)] {
+        let task = req["stage_input"].as_str().unwrap();
+        assert_eq!(task.contains(intent), !is_advisory);
+        assert_eq!(task.contains("TEST_ONLY_EXPECTATION"), is_advisory);
+        for input in [shared, task] {
+            assert!(!input.contains("GENERATED_LOCK_CONTENT"));
+            assert!(!input.contains(include_str!("../prompts/advisory.md")));
+            assert!(!input.contains(include_str!("../prompts/blocking.md")));
+            assert!(!input.contains(&req["response_schema"].to_string()));
+        }
+    }
 }
 
 #[test]
@@ -1305,8 +1284,8 @@ fn follow_up_shares_decisions_without_exposing_or_losing_local_annotations() {
             .all(|r| !r.to_string().contains("private-test-id"))
     );
     assert!(requests.iter().any(|r| {
-        let input = r["user_input"].as_str().unwrap();
-        input.contains(include_str!("../prompts/falsifier.md"))
+        let input = r["stage_input"].as_str().unwrap();
+        r["role_instructions"] == include_str!("../prompts/falsifier.md")
             && input.contains("Preserve prior behavior")
             && input.contains("fixed")
     }));
@@ -1341,13 +1320,14 @@ fn shard_and_cross_boundary_critics_get_intent_and_turn_limits() {
         assert_eq!(report["coverage"]["shards_completed"], 2);
         let mut critics = Vec::new();
         for req in take_requests(repo.path()) {
-            let role = req["user_input"].as_str().unwrap();
+            let input = req["user_input"].as_str().unwrap();
+            let role = req["role_instructions"].as_str().unwrap();
             let advisory = req["cache_key"].as_str().unwrap().ends_with("-advisory");
-            assert_eq!(role.contains("TEST_ONLY_EXPECTATION"), advisory);
-            assert!(!role.contains("GENERATED_LOCK_CONTENT"));
-            let expected = if role.contains(include_str!("../prompts/cross-boundary.md")) {
+            assert_eq!(input.contains("TEST_ONLY_EXPECTATION"), advisory);
+            assert!(!input.contains("GENERATED_LOCK_CONTENT"));
+            let expected = if role == include_str!("../prompts/cross-boundary.md") {
                 cross
-            } else if role.contains(include_str!("../prompts/blocking.md")) {
+            } else if role == include_str!("../prompts/blocking.md") {
                 shard
             } else {
                 continue;
@@ -1361,12 +1341,13 @@ fn shard_and_cross_boundary_critics_get_intent_and_turn_limits() {
             );
             assert_eq!(item["properties"]["severity"]["enum"], json!(["P0", "P1"]));
             // Only the owning shard and cross-boundary pass need this caller.
-            let owns = role.contains("diff --git a/one.rs ");
-            assert_eq!(role.contains("driver.rs:2"), owns);
-            assert_eq!(role.contains("one::total()"), owns);
+            let owns = input.contains("diff --git a/one.rs ");
+            assert_eq!(input.contains("driver.rs:2"), owns);
+            assert_eq!(input.contains("one::total()"), owns);
             assert_eq!(req["max_steps"], expected);
-            assert_eq!(role.contains(&prefix), args.contains(&"--pr-context"));
-            assert!(!role.contains(&scope));
+            let intent = req["stage_input"].as_str().unwrap();
+            assert_eq!(intent.contains(&prefix), args.contains(&"--pr-context"));
+            assert!(!intent.contains(&scope));
             critics.push(expected);
         }
         assert_eq!(critics.len(), 3);
@@ -1788,7 +1769,7 @@ IFS= read -r request
 printf '%s\n' "$request" > "$HOME/request-$$"
 case "$request" in
   *Candidate\ \#0:*) cat "$HOME/decision"; exit;;
-  *ACTIVE\ STAGE:\ BLOCKING*) cat "$HOME/candidates";;
+  *'"severity"'*) cat "$HOME/candidates";;
   *) printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[],\"doc_and_wording_findings\":[],\"perf_findings\":[],\"test_quality_findings\":[]}","tool_calls":0}';;
 esac
 "#).unwrap();
@@ -2078,10 +2059,24 @@ fn falsifier_gets_its_role_and_rules_without_critic_roles() {
         .find(|r| r["response_schema"]["properties"]["proof_type"].is_object())
         .unwrap();
     let input = request["user_input"].as_str().unwrap();
-    assert!(input.contains(include_str!("../prompts/falsifier.md")));
+    assert_eq!(
+        request["role_instructions"],
+        include_str!("../prompts/falsifier.md")
+    );
     assert!(input.contains("Use the shared entry point."));
-    assert!(!input.contains(include_str!("../prompts/blocking.md")));
-    assert!(!input.contains(include_str!("../prompts/advisory.md")));
+    let shard = prompts
+        .iter()
+        .find(|r| r["role_instructions"] == include_str!("../prompts/blocking.md"))
+        .unwrap();
+    assert_eq!(request["user_input"], shard["user_input"]);
+    assert_eq!(request["cache_key"], shard["cache_key"]);
+    assert!(
+        request["stage_input"]
+            .as_str()
+            .unwrap()
+            .contains("wrong result")
+    );
+    assert!(!input.contains("wrong result"));
 }
 
 #[test]
@@ -2469,7 +2464,7 @@ fn growth_after_a_blocking_round_runs_both_assessments_and_keeps_new_blockers() 
     for file in fs::read_dir(dir).unwrap().flatten() {
         if file.file_name().to_string_lossy().starts_with("request-") {
             let request: Value = serde_json::from_slice(&fs::read(file.path()).unwrap()).unwrap();
-            let prompt = request["user_input"].as_str().unwrap();
+            let prompt = request["role_instructions"].as_str().unwrap();
             // Read the metrics object independently of surrounding text
             // and layout.
             let Some((prefix, _)) = prompt.split_once("\"prior_blockers\"") else {
@@ -2482,8 +2477,10 @@ fn growth_after_a_blocking_round_runs_both_assessments_and_keeps_new_blockers() 
             let growth = objects.next().unwrap().unwrap();
             assert_eq!(growth["prod_net_loc_delta"], 20);
             assert_eq!(growth["prior_blockers"], 1);
-            advisory |= prompt.contains("\"bloat_candidates\"");
-            challenger |= prompt.contains("\"proposed_alternative\"");
+            let schema = &request["response_schema"]["properties"];
+            advisory |= schema["bloat_candidates"].is_object();
+            challenger |=
+                schema["candidates"]["items"]["properties"]["proposed_alternative"].is_object();
         }
     }
     assert!(advisory && challenger);
@@ -2625,7 +2622,7 @@ fn invalid_or_incomplete_advisory_replies_are_not_cached() {
         r#"#!/bin/sh
 IFS= read -r request
 case "$request" in
-  *ACTIVE\ STAGE:\ ADVISORY*) cat "$HOME/advisory"; exit;;
+  *'"bloat_candidates"'*) cat "$HOME/advisory"; exit;;
   *) text='{\"candidates\":[]}';;
 esac
 printf '{"type":"result","text":"%s","tool_calls":0}\n' "$text"

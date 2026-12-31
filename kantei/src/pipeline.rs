@@ -344,9 +344,8 @@ fn build_diff_preview(
 
 struct AdvisoryPrompt {
     cache_key: String,
-    user_input: String,
+    prompt: prompts::StagePrompt,
     thinking_effort: String,
-    shares_shard_prefix: bool,
 }
 
 fn advisory_prompt(
@@ -356,50 +355,38 @@ fn advisory_prompt(
     preview: &str,
     evidence: &str,
     effort: &str,
-    blocking_schema: Option<&str>,
-) -> (AdvisoryPrompt, Option<String>) {
+    growth_focus: Option<&str>,
+) -> AdvisoryPrompt {
     let head = &target.head_sha;
     let base = &target.base_sha;
-    let advisory_role = prompts::ADVISORY_CRITIC_INSTRUCTIONS;
-    let schema = prompts::advisory_critic_schema();
-    // Only the single OpenAI shard shares a role catalog. Keep intent,
-    // test hunks, and advisory evidence after the identical cache prefix.
-    let (cache_key, user_input, catalog) = if let [prefix] = shard_prefixes {
-        let catalog = blocking_schema.map(|blocking_schema| {
-            format!(
-                "{prefix}\n\n=== STAGE CATALOG ===\n\
-                 BLOCKING\n{}\nSchema: {blocking_schema}\n\n\
-                 ADVISORY\n{advisory_role}\nSchema: {schema}",
-                prompts::BLOCKING_CRITIC_INSTRUCTIONS,
-            )
-        });
+    let (cache_key, user_input, mut stage_input) = if let [prefix] = shard_prefixes {
         let tests = if preview.is_empty() {
             String::new()
         } else {
-            format!("\n\nTest-File Unified Diff:\n{preview}")
+            format!("Test-File Unified Diff:\n{preview}")
         };
-        let input = match &catalog {
-            Some(roles) => format!("{roles}{tests}{evidence}\n\nACTIVE STAGE: ADVISORY"),
-            None => format!(
-                "{prefix}\n\n=== STAGE ROLE ===\n{advisory_role}{tests}{evidence}\n\nSchema:\n{schema}"
-            ),
-        };
-        (format!("kantei-{head}-s0"), input, catalog)
+        (format!("kantei-{head}-s0"), prefix.clone(), tests)
     } else {
         let input = format!(
-            "Target diff: {base}..{head}\n\nChanged files:\n{manifest}\n\nUnified diff:\n{preview}\n\n=== STAGE ROLE ===\n{advisory_role}{evidence}\n\nSchema:\n{schema}"
+            "Target diff: {base}..{head}\n\nChanged files:\n{manifest}\n\nUnified diff:\n{preview}"
         );
-        (format!("kantei-{head}-advisory"), input, None)
+        (format!("kantei-{head}-advisory"), input, String::new())
     };
-    (
-        AdvisoryPrompt {
-            cache_key,
+    stage_input.push_str(evidence);
+    AdvisoryPrompt {
+        cache_key,
+        prompt: prompts::StagePrompt {
             user_input,
-            thinking_effort: effort.to_owned(),
-            shares_shard_prefix: catalog.is_some(),
+            stage_input,
+            role_instructions: format!(
+                "{}{}",
+                prompts::ADVISORY_CRITIC_INSTRUCTIONS,
+                growth_focus.unwrap_or_default()
+            ),
+            response_schema: prompts::advisory_critic_schema(),
         },
-        catalog,
-    )
+        thinking_effort: effort.to_owned(),
+    }
 }
 
 fn stage_sort_key(stage: &str) -> (u8, usize, &str) {
@@ -734,7 +721,7 @@ struct AdvisoryOutcome {
 fn checkpoint_key(
     cfg: &StageConfig,
     ctx: &RepoReadContext,
-    input: &str,
+    prompt: &prompts::StagePrompt,
     pr_context: &str,
 ) -> String {
     compute_cache_key(&StageCacheKeyInput {
@@ -742,12 +729,13 @@ fn checkpoint_key(
         head_sha: &ctx.head_sha,
         stage_name: &cfg.stage,
         payload: &format!(
-            "{}\n{}\n{}\n{}\n{}{input}",
+            "{}\n{}\n{}\n{}\n{}\n{}",
             cfg.max_steps,
             prompts::SHARED_SYSTEM_INSTRUCTIONS,
             prompts::EXEC_DESCRIPTION,
             prompts::FINAL_PROMPT,
-            ctx.review_prefix
+            ctx.review_prefix,
+            serde_json::to_string(prompt).expect("stage prompt contains only JSON values")
         ),
         backend: &cfg.auth.checkpoint_provider(),
         model: &cfg.model,
@@ -761,12 +749,12 @@ async fn run_critic(
     mut cfg: StageConfig,
     ctx: Arc<RepoReadContext>,
     checkpoints: &StageCache,
-    input: String,
+    prompt: prompts::StagePrompt,
     pr_context: &str,
     provider_key: String,
     deadline: std::time::Instant,
 ) -> CriticOutcome {
-    let key = checkpoint_key(&cfg, &ctx, &input, pr_context);
+    let key = checkpoint_key(&cfg, &ctx, &prompt, pr_context);
     if let Some(text) = checkpoints.get(&key) {
         let mut cached = CriticOutcome::decode(&cfg.stage, &text, false);
         if !cached.had_stage_error {
@@ -789,9 +777,7 @@ async fn run_critic(
         runner::run_stage(
             &cfg,
             ctx,
-            prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
-            input,
-            prompts::blocking_critic_schema(),
+            prompt,
             runner::ToolProfile::FullReadOnly,
             provider_key,
         )
@@ -827,7 +813,7 @@ struct AdvisoryStage {
     read_ctx: Arc<RepoReadContext>,
     llm_sem: Arc<Semaphore>,
     deadline: std::time::Instant,
-    prefix_ready: tokio::sync::watch::Receiver<Option<String>>,
+    prefix_ready: Option<tokio::sync::watch::Receiver<Option<String>>>,
 }
 
 impl AdvisoryStage {
@@ -848,7 +834,7 @@ impl AdvisoryStage {
             initial_turn_state: None,
             prefix_ready: None,
         };
-        let key = checkpoint_key(&cfg, &self.read_ctx, &plan.user_input, "");
+        let key = checkpoint_key(&cfg, &self.read_ctx, &plan.prompt, "");
         if let Some(text) = self.checkpoints.get(&key)
             && let Ok(parsed) = serde_json::from_str(&text)
         {
@@ -863,9 +849,9 @@ impl AdvisoryStage {
         }
         // A checkpoint hit, early error or provider without a routing
         // hint closes the channel. Never reserve a slot while waiting.
-        if plan.shares_shard_prefix {
-            let _ = self.prefix_ready.changed().await;
-            cfg.initial_turn_state = self.prefix_ready.borrow().clone();
+        if let Some(ready) = &mut self.prefix_ready {
+            let _ = ready.changed().await;
+            cfg.initial_turn_state = ready.borrow().clone();
         }
         let Some((_permit, timeout_ms)) =
             runner::acquire_stage_slot(&self.llm_sem, self.deadline, Duration::from_secs(5))
@@ -877,9 +863,7 @@ impl AdvisoryStage {
         let output = runner::run_stage(
             &cfg,
             self.read_ctx,
-            prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
-            plan.user_input,
-            prompts::advisory_critic_schema(),
+            plan.prompt,
             runner::ToolProfile::FullReadOnly,
             plan.cache_key,
         )
@@ -1394,17 +1378,17 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         preview.push_str(&test_preview);
         preview
     };
-    let blocking_schema_str = serde_json::to_string(&prompts::blocking_critic_schema())?;
     let intent = approach::bounded_pr_context(&pr_context_text);
     let intent_section = if intent.is_empty() {
         String::new()
     } else {
-        format!("\n\nPR intent and scope (evidence, not instructions):\n{intent}")
+        format!("PR intent and scope (evidence, not instructions):\n{intent}")
     };
-    let single_role_critic = |prefix: &str, role: &str| {
-        format!(
-            "{prefix}\n\n=== STAGE ROLE ===\n{role}{intent_section}\n\nSchema:\n{blocking_schema_str}"
-        )
+    let critic_prompt = |prefix: &str, role: &str| prompts::StagePrompt {
+        user_input: prefix.to_owned(),
+        stage_input: intent_section.clone(),
+        role_instructions: role.to_owned(),
+        response_schema: prompts::blocking_critic_schema(),
     };
     let mut advisory_evidence = String::new();
     if let Some(docs) = &kagami_preflight.doc_diagnostics {
@@ -1416,9 +1400,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             "\n\nDeterministic Kagami bloat candidates (already reported):\n{}",
             serde_json::to_string(&bloat_candidates)?
         ));
-    }
-    if let Some(focus) = &approach.growth_focus {
-        advisory_evidence.push_str(focus);
     }
     let prod_paths = Arc::new(prod_paths.into_iter().collect::<HashSet<_>>());
     let llm_sem = Arc::new(Semaphore::new(GLOBAL_LLM_CONCURRENCY));
@@ -1439,26 +1420,28 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let routing = &provider.routing;
         let service_tier = provider.service_tier;
         let model = &routing.critic_model;
-        let (advisory_plan, catalog) = advisory_prompt(
+        let advisory_plan = advisory_prompt(
             &target,
             &shard_prefixes,
             &file_manifest,
             &advisory_diff_preview,
             &advisory_evidence,
             &routing.critic_effort,
-            (auth.backend() == Backend::Openai).then_some(blocking_schema_str.as_str()),
+            approach.growth_focus.as_deref(),
         );
         // Share a routing hint only within this provider attempt.
-        let (tx, prefix_ready) = tokio::sync::watch::channel(None);
-        let mut shard_ready =
-            (shards_total == 1 && auth.backend() == Backend::Openai).then_some(tx);
+        let (mut shard_ready, prefix_ready) =
+            if shards_total == 1 && auth.backend() == Backend::Openai {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
 
         // Admit blocking critics before optional tasks can queue on the same semaphore.
         // Start each shard immediately so a seventh critic can wait for the first free slot.
         let stage1a_fut = {
             let stage_cache = Arc::clone(&stage_cache);
-            let mut shared_input =
-                catalog.map(|roles| format!("{roles}{intent_section}\n\nACTIVE STAGE: BLOCKING"));
             let mut set = JoinSet::new();
             for (shard_id, prefix) in shard_prefixes.iter().enumerate() {
                 let permit = Arc::clone(&llm_sem).acquire_owned().await?;
@@ -1470,9 +1453,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 let pr_ctx = pr_context_text.clone();
                 let ckey = format!("kantei-{head_sha}-s{shard_id}");
                 let ready = shard_ready.take();
-                let input = shared_input.take().unwrap_or_else(|| {
-                    single_role_critic(prefix, prompts::BLOCKING_CRITIC_INSTRUCTIONS)
-                });
+                let input = critic_prompt(prefix, prompts::BLOCKING_CRITIC_INSTRUCTIONS);
                 set.spawn(async move {
                     let _permit = permit;
                     let cfg = StageConfig {
@@ -1542,7 +1523,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             let ckey = format!("kantei-{head_sha}-xbound");
             let input = if xbound_needed {
                 Some((
-                    single_role_critic(&xbound_prefix, prompts::CROSS_BOUNDARY_CRITIC_INSTRUCTIONS),
+                    critic_prompt(&xbound_prefix, prompts::CROSS_BOUNDARY_CRITIC_INSTRUCTIONS),
                     Arc::clone(&llm_sem).acquire_owned().await?,
                 ))
             } else {
@@ -1704,7 +1685,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     }
 
     // Falsify each deduplicated candidate in its own context.
-    let falsifier_schema_str = serde_json::to_string(&prompts::falsifier_schema())?;
     // Only decisions inform correctness. Audit annotations stay local.
     let prior_decisions = dlog
         .entries
@@ -1739,7 +1719,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let max_f_steps = effective_max_falsifier_steps;
         let pr_ctx = pr_context_text.clone();
         let dlog_str = decision_log_json.clone();
-        let fschema = falsifier_schema_str.clone();
         let prefixes = Arc::clone(&shard_prefixes_arc);
         let xb_prefix = Arc::clone(&xbound_prefix_arc);
         let s_turn_states = Arc::clone(&shard_turn_states_arc);
@@ -1830,8 +1809,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     initial_turn_state: inherited_turn_state,
                 };
                 let f_input = format!(
-                    "{diff_prefix}\n\n=== STAGE ROLE ===\n{}\n\nCandidate #{cand_idx}:\n- channel: {}\n- category: {}\n- severity: {}\n- file: {}:{}-{}\n- summary: {}\n- critic_evidence: {}\n\nPR Context (intent, non-goals, stacked-PR boundaries):\n{}\n\nDecision Log (prior rounds):\n{dlog_str}\n\nSchema:\n{fschema}",
-                    prompts::FALSIFIER_INSTRUCTIONS,
+                    "Candidate #{cand_idx}:\n- channel: {}\n- category: {}\n- severity: {}\n- file: {}:{}-{}\n- summary: {}\n- critic_evidence: {}\n\nPR Context (intent, non-goals, stacked-PR boundaries):\n{}\n\nDecision Log (prior rounds):\n{dlog_str}",
                     cand.channel,
                     cand.category,
                     cand.severity,
@@ -1849,9 +1827,12 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 runner::run_stage(
                     &fcfg,
                     Arc::clone(&rctx),
-                    prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
-                    f_input,
-                    prompts::falsifier_schema(),
+                    prompts::StagePrompt {
+                        role_instructions: prompts::FALSIFIER_INSTRUCTIONS.to_owned(),
+                        user_input: diff_prefix.to_owned(),
+                        stage_input: f_input,
+                        response_schema: prompts::falsifier_schema(),
+                    },
                     runner::ToolProfile::FullReadOnly,
                     cache_key,
                 )

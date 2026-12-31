@@ -905,10 +905,8 @@ impl ApproachPlan {
             initial_turn_state: None,
         };
         let minimum = Duration::from_secs(5);
-        let schema_a_str = serde_json::to_string(&stage_a_schema())?;
-        let focus = self.growth_focus.as_deref().unwrap_or_default();
         let stage_a_input = format!(
-            "Gate Reasons: {:?}{focus}\n\nZoom-Out Context Packet (JSON, raw unified diffs intentionally omitted):\n{packet_json}\n\nSchema:\n{schema_a_str}",
+            "Gate Reasons: {:?}\n\nZoom-Out Context Packet (JSON, raw unified diffs intentionally omitted):\n{packet_json}",
             self.gate.reasons
         );
         let stage_a_out = {
@@ -920,13 +918,16 @@ impl ApproachPlan {
             match runner::run_stage(
                 &stage_a_cfg,
                 Arc::clone(read_ctx),
-                format!(
-                    "{}\n{}",
-                    prompts::SHARED_SYSTEM_INSTRUCTIONS,
-                    prompts::APPROACH_CHALLENGER
-                ),
-                stage_a_input,
-                stage_a_schema(),
+                prompts::StagePrompt {
+                    role_instructions: format!(
+                        "{}{}",
+                        prompts::APPROACH_CHALLENGER,
+                        self.growth_focus.as_deref().unwrap_or_default()
+                    ),
+                    user_input: stage_a_input,
+                    stage_input: String::new(),
+                    response_schema: stage_a_schema(),
+                },
                 ToolProfile::ApproachStageA,
                 format!("kantei-approach-a-{}", read_ctx.head_sha),
             )
@@ -956,7 +957,6 @@ impl ApproachPlan {
         let candidates_proposed = stage_a_parsed.candidates.len();
 
         // Stage B: Parallel per-candidate Steelman / Falsifier with FULL read-only Code Mode (including git_diff)
-        let schema_b_str = serde_json::to_string(&stage_b_schema())?;
         let mut handles = tokio::task::JoinSet::new();
         for (idx, cand) in stage_a_parsed.candidates.into_iter().enumerate() {
             let Some((permit, remaining)) =
@@ -970,26 +970,19 @@ impl ApproachPlan {
             let cfg_b = stage_config(budget.stage_b_max_steps, remaining);
             let rctx = Arc::clone(read_ctx);
             let cand_json = serde_json::to_string_pretty(&cand)?;
-            let input = format!(
-                "Zoom-Out Context Packet:\n{packet_json}\n\nStage A Candidate #{idx} to Steelman / Falsify:\n{cand_json}\n\nSchema:\n{schema_b_str}"
-            );
+            let prompt = prompts::StagePrompt {
+                role_instructions: prompts::APPROACH_STEELMAN.to_owned(),
+                user_input: format!("Zoom-Out Context Packet:\n{packet_json}"),
+                stage_input: format!(
+                    "Stage A Candidate #{idx} to Steelman / Falsify:\n{cand_json}"
+                ),
+                response_schema: stage_b_schema(),
+            };
             let key = format!("kantei-approach-b-{}-{idx}", read_ctx.head_sha);
             handles.spawn(async move {
                 let _permit = permit;
-                let out = runner::run_stage(
-                    &cfg_b,
-                    rctx,
-                    format!(
-                        "{}\n{}",
-                        prompts::SHARED_SYSTEM_INSTRUCTIONS,
-                        prompts::APPROACH_STEELMAN
-                    ),
-                    input,
-                    stage_b_schema(),
-                    ToolProfile::FullReadOnly,
-                    key,
-                )
-                .await;
+                let out =
+                    runner::run_stage(&cfg_b, rctx, prompt, ToolProfile::FullReadOnly, key).await;
                 (idx, cand, out)
             });
         }
