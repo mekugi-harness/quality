@@ -175,3 +175,26 @@ pub(super) fn reason(root: &Path, findings: Vec<Finding>) -> String {
     );
     lines.join("\n")
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn visual_matches_git_paths_but_displays_togi_line_locations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tool = tmp.path().join("togi");
+        fs::write(&tool,r#"#!/bin/sh
+echo '{"coverage":{"rendered":1},"findings":[
+  {"source":"Header.tsx:42 (+2 more)","rule":"overlap","state":"default","element":"nav","message":"overlap"},
+  {"source":"page.css:9","rule":"overflow","state":"default","element":"form","message":"overflow"}
+]}'
+"#).unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        let items = visual(&tool, tmp.path(), "dist").unwrap();
+        assert_eq!(items[0].sites[0].0, "src/Header.tsx");
+        assert!(items[0].detail.contains("Header.tsx:42 (+2 more)"));
+        assert_eq!(items[1].sites[0].0, "src/page.css");
+    }
+}
