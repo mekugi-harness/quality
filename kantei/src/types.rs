@@ -99,7 +99,7 @@ pub struct TestQualityFinding {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BloatCandidate {
     pub id: String,
-    pub source: String, // "kagami_dead" | "kagami_similar" | "subtractive_auditor"
+    pub source: String, // "kagami_dead" | "kagami_similar" | "advisory_critic"
     pub file: String,
     pub lines: [usize; 2],
     pub kind: String,
@@ -235,8 +235,6 @@ pub struct RoutingInfo {
     pub critic_effort: String,
     pub falsifier_model: String,
     pub falsifier_effort: String,
-    pub auditor_model: String,
-    pub auditor_effort: String,
     pub service_tier: String,
 }
 

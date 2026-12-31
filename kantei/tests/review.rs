@@ -51,7 +51,7 @@ fn fixture(lines: usize) -> TempRepo {
             r#"#!/bin/sh
 IFS= read -r request
 printf '%s\n' "$request" > "$HOME/request-$$"
-printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[]}","tool_calls":0}'
+printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[],\"doc_and_wording_findings\":[],\"perf_findings\":[],\"test_quality_findings\":[]}","tool_calls":0}'
 "#,
         )],
     );
@@ -223,7 +223,217 @@ fn project_rule_config_bounds_content_and_invalidates_checkpoints() {
 }
 
 #[test]
-fn single_shard_reuses_the_catalog_without_granting_auditor_tools() {
+fn bloat_is_attributed_to_the_change_even_when_advisory_fails() {
+    let repo = fixture(8);
+    let dir = repo.path();
+    let helper = include_str!("common/score.rs");
+    let legacy = helper.replace("score", "legacy");
+    write_files(
+        dir,
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = 'demo'\nversion = '1.0.0'\n",
+            ),
+            (
+                "src/main.rs",
+                "mod math;\nmod older;\nmod orphan;\nfn main() { orphan::run(); }\n",
+            ),
+            ("src/math.rs", helper),
+            ("src/older.rs", &legacy),
+            ("src/orphan.rs", "pub fn run() {}\n"),
+            ("src/copy.rs", "fn preexisting() {}\n"),
+        ],
+    );
+    run_git(dir, &["add", "Cargo.toml", "src"]);
+    run_git(dir, &["commit", "-m", "existing duplicates and dead code"]);
+    write_files(
+        dir,
+        &[
+            (
+                "src/main.rs",
+                "mod math;\nmod older;\nmod orphan;\nfn main() {}\nfn unused() {}\n",
+            ),
+            (
+                "src/older.rs",
+                &legacy.replace("    let", "    // comment\n    let"),
+            ),
+            (
+                "src/copy.rs",
+                &format!(
+                    "fn preexisting() {{}}\n{}",
+                    helper.replace("score", "new_copy")
+                ),
+            ),
+            (
+                "bun",
+                r#"#!/bin/sh
+IFS= read -r request
+case "$request" in
+  *ACTIVE\ STAGE:\ ADVISORY*) cat "$HOME/advisory"; exit;;
+  *) echo '{"type":"result","text":"{\"candidates\":[]}","tool_calls":0}';;
+esac
+"#,
+            ),
+        ],
+    );
+    run_git(dir, &["commit", "-am", "copy and orphan helpers"]);
+    fs::write(
+        dir.join("advisory"),
+        "{\"type\":\"error\",\"message\":\"interrupted\"}\n",
+    )
+    .unwrap();
+    let report = review(&repo, &[], 0);
+    assert_eq!(report["usage"]["interrupted_calls"], 1);
+    let rows = report["bloat_candidates"].as_array().unwrap();
+    let dead = rows
+        .iter()
+        .filter(|r| r["source"] == "kagami_dead")
+        .map(|r| r["rationale"].as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        dead.contains("unused") && dead.contains("run") && dead.contains("src/main.rs"),
+        "{rows:?}"
+    );
+    assert!(!dead.contains("preexisting"));
+    let copies: Vec<_> = rows
+        .iter()
+        .filter(|r| r["source"] == "kagami_similar")
+        .collect();
+    assert_eq!(copies.len(), 1, "{rows:?}");
+    assert_eq!(copies[0]["file"], "src/copy.rs");
+    assert_eq!(copies[0]["lines"], json!([2, 12]));
+    assert!(
+        copies[0]["rationale"]
+            .as_str()
+            .unwrap()
+            .contains("new_copy")
+    );
+
+    let note = json!({"file":"src/main.rs", "lines":[4,4],"kind":"project_rule",
+        "rationale":"Use the existing entry point", "estimated_loc_saved":1, "source":"kagami_dead"});
+    let mut ghost = note.clone();
+    ghost["file"] = json!("absent.rs");
+    let reply = json!({"bloat_candidates":[null, copies[0], note, ghost], "doc_and_wording_findings":[],
+        "perf_findings":[], "test_quality_findings":[]});
+    let event = json!({"type":"result","text":reply.to_string(),"tool_calls":0});
+    fs::write(dir.join("advisory"), format!("{event}\n")).unwrap();
+    let warm = review(&repo, &[], 0);
+    let combined = warm["bloat_candidates"].as_array().unwrap();
+    assert_eq!(&combined[..rows.len()], rows);
+    assert_eq!(combined.len(), rows.len() + 1);
+    assert_eq!(combined.last().unwrap()["source"], "advisory_critic");
+    assert_eq!(warm["verdict"], "clean");
+    assert_eq!(review(&repo, &[], 0)["usage"]["stage_calls"], 0);
+}
+
+#[test]
+fn structural_matches_identify_rewrites_not_comments_or_renames() {
+    let repo = fixture(1);
+    let dir = repo.path();
+    let original = include_str!("common/score.rs");
+    write_files(
+        dir,
+        &[
+            ("a.rs", original),
+            ("m.rs", &original.replace("score", "legacy")),
+            ("z.rs", "pub fn compute(x: i32, y: i32) -> i32 { x + y }\n"),
+        ],
+    );
+    run_git(dir, &["add", "a.rs", "m.rs", "z.rs"]);
+    run_git(dir, &["commit", "-m", "existing equivalent helpers"]);
+    write_files(
+        dir,
+        &[
+            (
+                "a.rs",
+                &original.replace("    let", "    // existing logic\n    let"),
+            ),
+            ("m.rs", &original.replace("score", "renamed")),
+            ("z.rs", &original.replace("score", "compute")),
+        ],
+    );
+    run_git(
+        dir,
+        &[
+            "commit",
+            "-am",
+            "rewrite compute, comment score, rename legacy",
+        ],
+    );
+    let report = review(&repo, &[], 0);
+    let copies: Vec<_> = report["bloat_candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["source"] == "kagami_similar")
+        .collect();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!(copies[0]["file"], "z.rs");
+    assert!(
+        copies[0]["rationale"]
+            .as_str()
+            .unwrap()
+            .starts_with("compute ")
+    );
+
+    // An additional copy is not a rename if the old function still exists.
+    let second = original.replace("score", "second");
+    write_files(
+        dir,
+        &[(
+            "m.rs",
+            &format!("{}{second}", original.replace("score", "renamed")),
+        )],
+    );
+    run_git(dir, &["commit", "-am", "keep both names"]);
+    let report = review(&repo, &[], 0);
+    assert!(
+        report["bloat_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["source"] == "kagami_similar"
+                && row["file"] == "m.rs"
+                && row["lines"] == json!([12, 22])),
+        "{report}"
+    );
+}
+
+#[test]
+fn each_removed_helper_accounts_for_at_most_one_renamed_copy() {
+    let repo = fixture(1);
+    let dir = repo.path();
+    let write = |names: &[&str]| {
+        let source = names
+            .iter()
+            .map(|name| include_str!("common/score.rs").replace("score", name))
+            .collect::<String>();
+        fs::write(dir.join("helpers.rs"), source).unwrap();
+        run_git(dir, &["add", "helpers.rs"]);
+        run_git(dir, &["commit", "-m", "replace equivalent helpers"]);
+    };
+    write(&["old"]);
+    for (names, expected) in [
+        (vec!["first", "second"], 1),
+        (vec!["left", "right"], 0),
+        (vec!["alpha", "beta", "gamma"], 1),
+    ] {
+        write(&names);
+        let report = review(&repo, &[], 0);
+        let copies: Vec<_> = report["bloat_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["source"] == "kagami_similar")
+            .collect();
+        assert_eq!(copies.len(), expected, "{names:?}: {copies:?}");
+    }
+}
+
+#[test]
+fn single_shard_reuses_the_catalog_and_read_tools() {
     let repo = fixture(80);
     fs::write(repo.path().join("driver.rs"), "fn main() { dirty_call(); }").unwrap();
     let intent = "Retain legacy batch semantics";
@@ -231,11 +441,7 @@ fn single_shard_reuses_the_catalog_without_granting_auditor_tools() {
     let report = review(&repo, &["--pr-context", "scope.md"], 0);
     assert_eq!(report["coverage"]["shards_completed"], 1);
     let mut inputs = std::collections::BTreeMap::new();
-    for entry in fs::read_dir(repo.path()).unwrap().flatten() {
-        if !entry.file_name().to_string_lossy().starts_with("request-") {
-            continue;
-        }
-        let req: Value = serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
+    for req in take_requests(repo.path()) {
         if !req["cache_key"].as_str().unwrap().ends_with("-s0") {
             continue;
         }
@@ -246,61 +452,67 @@ fn single_shard_reuses_the_catalog_without_granting_auditor_tools() {
             .rsplit_once('\n')
             .unwrap();
         let role = selector.split_whitespace().last().unwrap();
-        assert_eq!(req["allow_tool_calls"], role != "AUDITOR");
+        let tools: Vec<_> = req["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        for name in [
+            "read_file",
+            "rg",
+            "kagami_blast_radius",
+            "list_files",
+            "git_diff",
+        ] {
+            assert!(tools.contains(&name));
+        }
         assert_eq!(input.contains("TEST_ONLY_EXPECTATION"), role == "ADVISORY");
         assert!(!input.contains("GENERATED_LOCK_CONTENT"));
         inputs.insert(role.to_owned(), input.to_owned());
     }
-    assert_eq!(inputs.len(), 3);
+    assert_eq!(inputs.len(), 2);
     let blocking = &inputs["BLOCKING"];
     assert!(blocking.contains(intent));
-    for role in ["ADVISORY", "AUDITOR"] {
-        assert!(!inputs[role].contains(intent));
-        let shared: String = blocking
-            .chars()
-            .zip(inputs[role].chars())
-            .take_while(|(a, b)| a == b)
-            .map(|(ch, _)| ch)
-            .collect();
-        assert!(shared.contains("EXPECTED_RESULT_79"));
-        // This unchanged caller can only arrive through graph evidence.
-        assert!(shared.contains("driver.rs:2"));
-        assert!(shared.contains("one::total()"));
-        assert!(!shared.contains("dirty_call"));
-        // The shared prefix must reach the auditor schema, not just the diff.
-        assert!(shared.contains("estimated_loc_saved"));
-    }
+    let role = "ADVISORY";
+    assert!(!inputs[role].contains(intent));
+    let shared: String = blocking
+        .chars()
+        .zip(inputs[role].chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(ch, _)| ch)
+        .collect();
+    assert!(shared.contains("EXPECTED_RESULT_79"));
+    // This unchanged caller can only arrive through graph evidence.
+    assert!(shared.contains("driver.rs:2"));
+    assert!(shared.contains("one::total()"));
+    assert!(!shared.contains("dirty_call"));
+    // The shared prefix reaches the bloat schema, not just the diff.
+    assert!(shared.contains("estimated_loc_saved"));
 }
 
 #[test]
-fn auxiliary_calls_start_on_the_warm_prefix_not_the_final_verdict() {
+fn advisory_starts_on_the_warm_prefix_not_the_final_verdict() {
     let repo = fixture(8);
-    // Make the critic wait for both peers. Neither can get the routing
-    // hint from the final result, and no success depends on wall time.
+    // The critic cannot finish until the advisory request uses its routing hint.
     fs::write(repo.path().join("bun"), r#"#!/bin/sh
 IFS= read -r request
 case "$request" in
-  *'"initial_turn_state":"first-turn"'*)
-    case "$request" in
-      *'"allow_tool_calls":true'*) touch "$HOME/advisory";;
-      *'"allow_tool_calls":false'*) touch "$HOME/auditor";;
-      *) exit 1;;
-    esac;;
+  *'"initial_turn_state":"first-turn"'*) touch "$HOME/advisory";;
   *)
     echo '{"type":"prefix_ready","turn_state":"first-turn"}'
     count=0
-    until test -f "$HOME/advisory" && test -f "$HOME/auditor"; do
+    until test -f "$HOME/advisory"; do
         count=$((count + 1))
         test "$count" -lt 300 || exit 1
         sleep 0.01
     done;;
 esac
-printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[]}","tool_calls":0}'
+printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[],\"doc_and_wording_findings\":[],\"perf_findings\":[],\"test_quality_findings\":[]}","tool_calls":0}'
 "#).unwrap();
     let report = review(&repo, &[], 0);
-    assert_eq!(report["usage"]["stage_calls"], 3);
+    assert_eq!(report["usage"]["stage_calls"], 2);
     assert!(repo.path().join("advisory").is_file());
-    assert!(repo.path().join("auditor").is_file());
 }
 
 #[test]
@@ -416,7 +628,7 @@ fn wide_previews_keep_both_sides_of_the_change_and_advisory_tests() {
         let input = request["user_input"].as_str().unwrap();
         assert_eq!(input.contains("TEST_ONLY_EXPECTATION"), stage == "advisory");
         assert!(!input.contains("GENERATED_LOCK_CONTENT"));
-        if matches!(stage, "advisory" | "auditor" | "xbound") {
+        if matches!(stage, "advisory" | "xbound") {
             for path in ["one.rs", "two.rs", "zzz.rs"] {
                 assert!(
                     input.contains(&format!("diff --git a/{path} ")),
@@ -431,7 +643,7 @@ fn wide_previews_keep_both_sides_of_the_change_and_advisory_tests() {
             seen += 1;
         }
     }
-    assert_eq!(seen, 3);
+    assert_eq!(seen, 2);
 }
 
 #[test]
@@ -536,7 +748,7 @@ case "$request" in *Shard\ Blocking\ Critic*)
   if kill -0 "$pid" 2>/dev/null; then touch "$HOME/still-running"; fi
   search 3 two;;
 esac
-printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[]}","tool_calls":3}'
+printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[],\"doc_and_wording_findings\":[],\"perf_findings\":[],\"test_quality_findings\":[]}","tool_calls":3}'
 "#).unwrap();
     review(&repo, &[], 0);
     let read: Value = serde_json::from_slice(&fs::read(dir.join("read")).unwrap()).unwrap();
@@ -582,7 +794,7 @@ case "$request" in *Shard\ Blocking\ Critic*'-s0"'*)
   IFS= read -r reply || exit 1
   printf '%s\n' "$reply" >> "$HOME/replies";;
 esac
-printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[]}","tool_calls":7}'
+printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[],\"doc_and_wording_findings\":[],\"perf_findings\":[],\"test_quality_findings\":[]}","tool_calls":7}'
 "#).unwrap();
     review(&repo, &[], 0);
     let mut replies = std::collections::BTreeMap::new();
@@ -649,7 +861,7 @@ case "$request" in
       printf '%s\n' "$request" >> "$HOME/pages"
     done;;
 esac
-printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[]}","tool_calls":0}'
+printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[],\"doc_and_wording_findings\":[],\"perf_findings\":[],\"test_quality_findings\":[]}","tool_calls":0}'
 "#).unwrap();
     review(&repo, &[], 0);
     let first: Value = serde_json::from_slice(&fs::read(dir.join("first")).unwrap()).unwrap();
@@ -721,7 +933,7 @@ PATH="${PATH#*:}" exec git "$@"
                 .unwrap();
             let budget = match stage {
                 "s0" | "s1" | "xbound" => 26_000,
-                "advisory" | "auditor" => 40_000,
+                "advisory" => 40_000,
                 _ => continue,
             };
             // Allow all time since prep, including scheduling delays, plus clock granularity.
@@ -741,7 +953,7 @@ PATH="${PATH#*:}" exec git "$@"
         }
     }
     assert!(seen.contains("s0") && seen.contains("s1") && seen.contains("xbound"));
-    assert!(seen.contains("advisory") || seen.contains("auditor"));
+    assert!(seen.contains("advisory"));
 }
 
 #[test]
@@ -766,7 +978,7 @@ while [ "$(wc -l < "$HOME/starts")" -lt 6 ]; do
     [ "$n" -lt 300 ] || exit 1
     sleep 0.01
 done
-printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[]}","tool_calls":0}'
+printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[],\"doc_and_wording_findings\":[],\"perf_findings\":[],\"test_quality_findings\":[]}","tool_calls":0}'
 "#).unwrap();
     let report = review(&repo, &[], 0);
     assert_eq!(report["coverage"]["shards_completed"], 5);
@@ -810,7 +1022,7 @@ case "$request" in
   *Candidate\ \#0:*) cat "$HOME/decision"; exit;;
   *ACTIVE\ STAGE:\ BLOCKING*)
     printf '%s\n' '{"type":"result","text":"{\"candidates\":[{\"file\":\"one.rs\",\"lines\":[1,1],\"channel\":\"cross_file_contract\",\"category\":\"logic\",\"severity\":\"high\",\"summary\":\"wrong result\",\"initial_evidence\":\"caller\"}]}","tool_calls":0}';;
-  *) printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[]}","tool_calls":0}';;
+  *) printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[],\"doc_and_wording_findings\":[],\"perf_findings\":[],\"test_quality_findings\":[]}","tool_calls":0}';;
 esac
 "#).unwrap();
     repo
@@ -984,13 +1196,13 @@ fn unverified_expansion_still_runs_both_assessments_and_keeps_new_blockers() {
         report["approach_meta"]["gate"]["reasons"],
         json!(["unverified_growth"])
     );
-    let (mut auditor, mut challenger) = (false, false);
+    let (mut advisory, mut challenger) = (false, false);
     for file in fs::read_dir(dir).unwrap().flatten() {
         if file.file_name().to_string_lossy().starts_with("request-") {
             let request: Value = serde_json::from_slice(&fs::read(file.path()).unwrap()).unwrap();
             let prompt = request["user_input"].as_str().unwrap();
             // Read the metrics object independently of surrounding text
-            // and layout. The auditor shares a schema catalog but has no tools.
+            // and layout.
             let Some((prefix, _)) = prompt.split_once("\"unverified_blockers\"") else {
                 continue;
             };
@@ -1000,12 +1212,11 @@ fn unverified_expansion_still_runs_both_assessments_and_keeps_new_blockers() {
             let growth = objects.next().unwrap().unwrap();
             assert_eq!(growth["prod_net_loc_delta"], 20);
             assert_eq!(growth["unverified_blockers"], 1);
-            auditor |=
-                prompt.contains("\"bloat_candidates\"") && request["allow_tool_calls"] == false;
+            advisory |= prompt.contains("\"bloat_candidates\"");
             challenger |= prompt.contains("\"proposed_alternative\"");
         }
     }
-    assert!(auditor && challenger);
+    assert!(advisory && challenger);
 
     // An interrupted review must not advance the log.
     fs::write(dir.join("log"), &log).unwrap();
@@ -1089,10 +1300,10 @@ printf '{"type":"result","text":"{\\"candidates\\":[],\\"bloat_candidates\\":[],
         assert_eq!(report["doc_and_wording_findings"][0]["summary"], expected);
         assert_eq!(report["usage"]["stage_calls"], calls);
     };
-    run("first", "0", "first", 3);
+    run("first", "0", "first", 2);
     run("first", "0", "first", 0);
-    run("second", "0", "second", 3);
-    run("second", "1", "vertex", 3);
+    run("second", "0", "second", 2);
+    run("second", "1", "vertex", 2);
 }
 
 #[test]
@@ -1108,12 +1319,8 @@ fn test_only_diff_needs_a_completed_advisory_review() {
         dir.join("bun"),
         r#"#!/bin/sh
 IFS= read -r request
-case "$request" in
-  *Advisory\ Critic*) reply=advisory;;
-  *) reply=audit;;
-esac
-if test -f "$HOME/$reply"; then
-  cat "$HOME/$reply"
+if test -f "$HOME/advisory"; then
+  cat "$HOME/advisory"
 else
   echo '{"type":"error","message":"HTTP 403 Forbidden"}'
   exit 1
@@ -1125,38 +1332,36 @@ fi
     let failed = review(&repo, &[], 3);
     assert_eq!(failed["verdict"], "incomplete");
     assert_eq!(failed["coverage"]["shards_total"], 0);
-    assert_eq!(failed["usage"]["interrupted_calls"], 2);
+    assert_eq!(failed["usage"]["interrupted_calls"], 1);
 
-    // An auditor never sees the test hunks.
-    let reply = |name: &str, text: &str| {
+    let reply = |text: &str| {
         let msg = serde_json::json!({"type":"result", "text":text, "tool_calls":0});
-        fs::write(dir.join(name), format!("{msg}\n")).unwrap();
+        fs::write(dir.join("advisory"), format!("{msg}\n")).unwrap();
     };
-    reply("audit", r#"{"bloat_candidates":[]}"#);
-    assert_eq!(review(&repo, &[], 3)["usage"]["interrupted_calls"], 1);
-
-    reply("advisory", "{}");
+    reply(r#"{"doc_and_wording_findings":[],"perf_findings":[],"test_quality_findings":[]}"#);
     assert_eq!(review(&repo, &[], 3)["verdict"], "incomplete");
     reply(
-        "advisory",
-        r#"{"doc_and_wording_findings":[],"perf_findings":[],"test_quality_findings":[]}"#,
+        r#"{"doc_and_wording_findings":[],"perf_findings":[],"test_quality_findings":[],"bloat_candidates":[]}"#,
     );
     assert_eq!(review(&repo, &[], 0)["verdict"], "clean");
     assert_eq!(review(&repo, &[], 0)["usage"]["stage_calls"], 0);
 }
 
 #[test]
-fn invalid_advisory_reply_keeps_the_completed_audit() {
+fn invalid_or_incomplete_advisory_replies_are_not_cached() {
     let repo = fixture(20);
-    fs::write(repo.path().join("bun"), r#"#!/bin/sh
+    fs::write(
+        repo.path().join("bun"),
+        r#"#!/bin/sh
 IFS= read -r request
 case "$request" in
   *ACTIVE\ STAGE:\ ADVISORY*) cat "$HOME/advisory"; exit;;
-  *ACTIVE\ STAGE:\ AUDITOR*) text='{\"bloat_candidates\":[{\"file\":\"two.rs\",\"lines\":[1,1],\"source\":\"subtractive_auditor\",\"kind\":\"duplicate\",\"rationale\":\"unused copy\",\"estimated_loc_saved\":20}]}';;
   *) text='{\"candidates\":[]}';;
 esac
 printf '{"type":"result","text":"%s","tool_calls":0}\n' "$text"
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let reply = |text: &str, exhausted: bool| {
         let msg = serde_json::json!({
             "type": "result", "text": text, "tool_calls": 0, "budget_exhausted": exhausted
@@ -1165,7 +1370,6 @@ printf '{"type":"result","text":"%s","tool_calls":0}\n' "$text"
     };
     reply("not JSON", false);
     let report = review(&repo, &[], 0);
-    assert_eq!(report["bloat_candidates"][0]["file"], "two.rs");
     let rows = report["coverage"]["stage_diagnostics"].as_array().unwrap();
     assert!(
         rows.iter()
@@ -1176,7 +1380,7 @@ printf '{"type":"result","text":"%s","tool_calls":0}\n' "$text"
     // exhausted output. The tolerant parser accepts a missing channel.
     reply(r#"{"perf_findings":[]}"#, false);
     assert_eq!(review(&repo, &[], 0)["usage"]["stage_calls"], 1);
-    let complete = r#"{"doc_and_wording_findings":[{"file":"guide.md","lines":[1,1],"summary":"stale"}],"perf_findings":[],"test_quality_findings":[]}"#;
+    let complete = r#"{"doc_and_wording_findings":[{"file":"guide.md","lines":[1,1],"summary":"stale"}],"perf_findings":[],"test_quality_findings":[],"bloat_candidates":[]}"#;
     for exhausted in [true, false] {
         reply(complete, exhausted);
         let retry = review(&repo, &[], 0);
@@ -1193,14 +1397,14 @@ printf '{"type":"result","text":"%s","tool_calls":0}\n' "$text"
             .iter()
             .filter(|d| d["message"] == "reused from stage cache")
             .count(),
-        3
+        2
     );
 
     assert_eq!(
         review(&repo, &["--max-critic-steps", "4"], 0)["usage"]["stage_calls"],
         1
     );
-    assert_eq!(review(&repo, &["--no-cache"], 0)["usage"]["stage_calls"], 3);
+    assert_eq!(review(&repo, &["--no-cache"], 0)["usage"]["stage_calls"], 2);
 }
 
 #[test]
@@ -1213,31 +1417,23 @@ case "$request" in
     echo '{"type":"usage","usage":{"inputTokens":100,"inputTokensDetails":{"cachedTokens":50}}}'
     echo '{"type":"error","message":"interrupted"}'
     exit 1;;
-  *Subtractive\ Auditor*)
-    echo '{"type":"usage","usage":{"input_tokens":50}}';;
   *Advisory\ Critic*)
     echo '{"type":"usage","usage":{"input_tokens":25,"input_tokens_details":{"cached_tokens":0}}}';;
   *)
     echo '{"type":"usage","usage":{"input_tokens":10}}'
     echo '{"type":"usage","cumulative":true,"usage":{"input_tokens":80,"input_tokens_details":{"cached_tokens":30}}}';;
 esac
-printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[]}","tool_calls":0}'
+printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[],\"doc_and_wording_findings\":[],\"perf_findings\":[],\"test_quality_findings\":[]}","tool_calls":0}'
 "#).unwrap();
     let report = review(&repo, &[], 3);
     let usage = &report["usage"];
     assert_eq!(usage["interrupted_calls"], 2);
-    assert_eq!(usage["input_tokens"], 355);
+    assert_eq!(usage["input_tokens"], 305);
     assert_eq!(usage["cached_input_tokens"], 130);
-    assert_eq!(usage["cache_unreported_input_tokens"], 50);
+    assert_eq!(usage["cache_unreported_input_tokens"], 0);
     let rows = report["coverage"]["stage_diagnostics"].as_array().unwrap();
     let stage = |name: &str| rows.iter().find(|d| d["stage"] == name).unwrap();
     assert_eq!(stage("shard_critic_0")["status"], "error");
     assert_eq!(stage("shard_critic_0")["cache_hit_pct"], 50.0);
     assert_eq!(stage("advisory_critic")["cache_hit_pct"], 0.0);
-    assert!(
-        stage("subtractive_auditor")
-            .get("cached_input_tokens")
-            .is_none()
-    );
-    assert!(stage("subtractive_auditor").get("cache_hit_pct").is_none());
 }

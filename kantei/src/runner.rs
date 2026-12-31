@@ -153,7 +153,6 @@ struct StartPayload {
     instructions: String,
     user_input: String,
     tools: Vec<RuntimeToolDef>,
-    allow_tool_calls: bool,
     cache_key: String,
     max_steps: usize,
     final_prompt: String,
@@ -366,7 +365,6 @@ pub async fn run_stage(
     ctx: Arc<RepoReadContext>,
     instructions: String,
     mut user_input: String,
-    enable_code_mode: bool,
     profile: ToolProfile,
     cache_key: String,
 ) -> Result<StageOutput> {
@@ -410,7 +408,7 @@ pub async fn run_stage(
         config: build_runtime_provider_config(cfg),
         instructions: format!("{}\n\n{instructions}", crate::instructions::POLICY),
         user_input, tools: tool_defs_for_profile(profile),
-        allow_tool_calls: enable_code_mode, cache_key, max_steps: cfg.max_steps,
+        cache_key, max_steps: cfg.max_steps,
         final_prompt: "Turn budget reached. Emit your final strict JSON output now using only the evidence already gathered.".to_string(),
     };
     let start_line = serde_json::to_string(&start)? + "\n";

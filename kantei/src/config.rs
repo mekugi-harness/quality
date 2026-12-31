@@ -68,7 +68,6 @@ pub struct InferenceConfig {
     pub profile: Option<String>,
     pub model: Option<String>,
     pub falsifier_model: Option<String>,
-    pub auditor_model: Option<String>,
     pub thinking_effort: Option<String>,
     pub service_tier: Option<ServiceTier>,
 }
@@ -328,7 +327,6 @@ backend = "claude"
 fallback_backend = "openai"
 model = "opus"
 falsifier_model = "sonnet"
-auditor_model = "haiku"
 thinking_effort = "high"
 service_tier = "default"
 
@@ -353,7 +351,6 @@ exclude_globs = ["vendor/**", "*.generated.rs"]
                 profile: None,
                 model: Some("opus".to_string()),
                 falsifier_model: Some("sonnet".to_string()),
-                auditor_model: Some("haiku".to_string()),
                 thinking_effort: Some("high".to_string()),
                 service_tier: Some(ServiceTier::Default),
             }

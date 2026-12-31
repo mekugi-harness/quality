@@ -37,7 +37,6 @@ export interface StartMessage {
   instructions: string;
   user_input: string;
   tools: ToolDef[];
-  allow_tool_calls?: boolean;
   cache_key: string;
   max_steps: number;
   final_prompt: string;

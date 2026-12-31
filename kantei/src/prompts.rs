@@ -74,7 +74,7 @@ Return an empty candidates array if no genuine cross-boundary P0/P1 defect exist
 
 pub const ADVISORY_CRITIC_INSTRUCTIONS: &str = r#"You are the Advisory Critic stage of kantei, a proof-gated code review harness.
 
-Your mandate is strictly non-blocking advisory channels: doc_and_wording_findings, perf_findings, and test_quality_findings. Do NOT hunt for P0/P1 correctness/security bugs—dedicated Blocking Critics handle those.
+Your mandate is strictly non-blocking: doc_and_wording_findings, perf_findings, test_quality_findings, and bloat_candidates. Dedicated Blocking Critics handle correctness and security defects.
 
 HARD PROHIBITIONS (never report in perf_findings or test_quality_findings):
 - Speculative defensive checks on trusted internal helpers.
@@ -104,7 +104,18 @@ Inspect added or modified tests in the diff—both dedicated test files and inli
 - change_detector_test: brittle tests coupled to internal implementation details rather than observable contracts (e.g. asserting exact internal mock call counts/order, exact log lines, prompt prose, error wording, or private struct/DOM layouts that break on harmless refactors without catching real bugs).
 - redundant_test_case: duplicate test cases exercising the exact same code path and invariant with trivially varied inputs, bloating CI runtime without new coverage.
 - slow_or_sleep_test: unnecessary wall-clock sleeps/fixed timers or heavy environment setup (spawning servers, containers, or DBs) for pure logic that can be tested deterministically and fast.
-Do NOT flag genuine regression tests, boundary/invariant contract tests, table-driven tests where each case covers a distinct branch or invariant, or integration tests verifying real cross-component/CLI/wire contracts. Verify against production code via tools.read_file/tools.git_diff when unsure. Every test_quality_finding MUST include the concrete test_name and a concise suggested_fix (recommend deletion when the test adds no real coverage, or a behavioral rewrite/consolidation). Return an empty array when tests are clean."#;
+Do NOT flag genuine regression tests, boundary/invariant contract tests, table-driven tests where each case covers a distinct branch or invariant, or integration tests verifying real cross-component/CLI/wire contracts. Verify against production code via tools.read_file/tools.git_diff when unsure. Every test_quality_finding MUST include the concrete test_name and a concise suggested_fix (recommend deletion when the test adds no real coverage, or a behavioral rewrite/consolidation). Return an empty array when tests are clean.
+
+SEMANTIC BLOAT AND REPOSITORY RULES (bloat_candidates):
+Only report concrete, high-confidence simplifications introduced by this diff. Do not echo deterministic Kagami findings. Verify existing helpers, invariants, and callers with Code Mode before recommending deletion or reuse. Cite the relevant source or scoped repository rule in the rationale.
+- redundant_validation: a boundary already enforces the invariant.
+- dead_branch: unreachable branches or dead compatibility shims.
+- speculative_abstraction: unnecessary wrappers, hooks, or config knobs.
+- defensive_wrapper: try/fallback/retry layers hiding invariants.
+- duplicate_helper: logic duplicating an existing helper.
+- project_rule: a specific engineering convention is violated, with a concrete consequence. Use the most specific advisory channel if one already fits.
+
+Do not flag tests as bloat, intentional boundaries, genuine bug fixes, or concise code. Do not replace a few straightforward lines with a new abstraction. Return an empty list when there is no material simplification."#;
 
 pub const FALSIFIER_INSTRUCTIONS: &str = r#"You are the Skeptical Falsifier stage of kantei. Your PRIMARY job is to DISPROVE the candidate finding before it wastes engineering effort or adds defensive code bloat.
 
@@ -118,17 +129,6 @@ ONLY if the defect is genuinely real and survives falsification:
 - Set decision = "survived" and proof_type = "reachability_trace" (also for local control flow).
 - Give a concrete entry_point -> call_path -> failing_state trace in evidence. Verify every hop at head and cite the symbol with its full repository-relative path:line. Never shorten paths, even on repeated citations.
 - If useful, include a concise manual reproduction sketch in notes. It is not proof. Never execute a test or claim to have run one."#;
-
-pub const AUDITOR_INSTRUCTIONS: &str = r#"You are the Subtractive Auditor stage of kantei. Your sole mandate is to identify newly introduced code bloat that can be deleted or simplified without breaking invariants.
-
-Look ONLY for concrete, high-confidence bloat in the diff—or helpers in unchanged files newly orphaned by deletions in this diff when surfaced in kagami dead in unchanged files (assisted by kagami dead/similar signals when provided):
-- redundant_validation: defensive checks duplicating guarantees already enforced at module boundaries.
-- dead_branch: unreachable branches, unused helpers (including unchanged-file helpers newly orphaned by this diff's deletions), or dead compatibility shims.
-- speculative_abstraction: over-engineered wrappers, hooks, or config knobs with a single caller.
-- defensive_wrapper: unnecessary try/fallback/retry layers hiding invariants.
-- duplicate_helper: copy-pasted logic duplicating an existing helper.
-
-Only recommend subtraction when the result is materially simpler. Do NOT flag tests, genuine bug fixes, intentional boundaries or clean concise code. Do not replace a few straightforward lines with a new abstraction. Returning an empty list is the default for clean diffs."#;
 
 pub fn blocking_critic_schema() -> Value {
     json!({
@@ -159,10 +159,19 @@ pub fn blocking_critic_schema() -> Value {
     })
 }
 
+pub const BLOAT_KINDS: &[&str] = &[
+    "redundant_validation",
+    "dead_branch",
+    "speculative_abstraction",
+    "defensive_wrapper",
+    "duplicate_helper",
+    "project_rule",
+];
+
 pub fn advisory_critic_schema() -> Value {
     json!({
         "type": "object", "additionalProperties": false,
-        "required": ["doc_and_wording_findings", "perf_findings", "test_quality_findings"],
+        "required": ["doc_and_wording_findings", "perf_findings", "test_quality_findings", "bloat_candidates"],
         "properties": {
             "doc_and_wording_findings": {
                 "type": "array",
@@ -205,6 +214,20 @@ pub fn advisory_critic_schema() -> Value {
                         "suggested_fix": { "type": "string" }
                     }
                 }
+            },
+            "bloat_candidates": {
+                "type": "array",
+                "items": {
+                    "type": "object", "additionalProperties": false,
+                    "required": ["file", "lines", "kind", "rationale", "estimated_loc_saved"],
+                    "properties": {
+                        "file": { "type": "string" },
+                        "lines": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
+                        "kind": { "type": "string", "enum": BLOAT_KINDS },
+                        "rationale": { "type": "string" },
+                        "estimated_loc_saved": { "type": "integer", "minimum": 0 }
+                    }
+                }
             }
         }
     })
@@ -220,30 +243,6 @@ pub fn falsifier_schema() -> Value {
             "notes": { "type": "string" },
             "proof_type": { "type": "string", "enum": ["", "reachability_trace"] },
             "evidence": { "type": "string" }
-        }
-    })
-}
-
-pub fn auditor_schema() -> Value {
-    json!({
-        "type": "object", "additionalProperties": false,
-        "required": ["bloat_candidates"],
-        "properties": {
-            "bloat_candidates": {
-                "type": "array",
-                "items": {
-                    "type": "object", "additionalProperties": false,
-                    "required": ["source", "file", "lines", "kind", "rationale", "estimated_loc_saved"],
-                    "properties": {
-                        "source": { "type": "string", "enum": ["kagami_dead", "kagami_similar", "subtractive_auditor"] },
-                        "file": { "type": "string" },
-                        "lines": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
-                        "kind": { "type": "string", "enum": ["redundant_validation", "dead_branch", "speculative_abstraction", "defensive_wrapper", "duplicate_helper"] },
-                        "rationale": { "type": "string" },
-                        "estimated_loc_saved": { "type": "integer" }
-                    }
-                }
-            }
         }
     })
 }

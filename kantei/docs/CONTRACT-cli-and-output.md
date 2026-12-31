@@ -320,7 +320,7 @@ This schema and its verdict rules apply to `kantei run` under [ADR-0004](ADR-000
       "source": "kagami_dead | kagami_similar | advisory_critic",
       "file": "path/to/file",
       "lines": [40, 62],
-      "kind": "redundant_validation | dead_branch | speculative_abstraction | defensive_wrapper | duplicate_helper",
+      "kind": "redundant_validation | dead_branch | speculative_abstraction | defensive_wrapper | duplicate_helper | project_rule",
       "rationale": "Why this code is unnecessary given existing invariants",
       "estimated_loc_saved": 18
     }
@@ -377,6 +377,21 @@ reviews test hunks. A complete cached review counts. Advisory findings
 remain non-blocking.
 
 ## 4. Finding & Proof Invariants
+
+The `bloat_candidates` list includes newly dead symbols in changed
+and unchanged files (`kagami_dead`) and new structural matches
+(`kagami_similar`). Among the bounded head pairs shown by `evidence`,
+Kantei looks for a new function or a pair that did not meet the
+configured threshold at the base. Kantei follows Git renames and
+matches by function name. A removed helper with an identical normalized
+body can explain a rename within its file. If both helpers were edited,
+Kantei prefers the new or structurally changed one over a comment-only
+edit. It reports a changed span once. These estimates are not proof
+that code is safe to delete.
+
+The advisory critic adds semantic simplifications and concrete project
+rule violations (`advisory_critic`). Its response cannot relabel
+deterministic rows. Failed or missing responses leave them intact.
 
 - **No proof, no block:** Any finding lacking a corroborated `reachability_trace` against the pinned `head_sha` tree and Kagami graph is forbidden from appearing in `blocking_findings`.
 - **Non-blocking channel isolation:** `doc_and_wording_findings`, `perf_findings`, `test_quality_findings`, and `bloat_candidates` are non-blocking channels and must not flip `verdict` to `blocking`. Severe algorithmic/OOM/blocking cliffs remain in `blocking_findings` (`category: "performance_cliff"`); moderate hot-path inefficiencies go to `perf_findings` (entries whose `file` does not exist at `head_sha` or `base_sha` or whose `hot_path` is empty are dropped); tautological, change-detector, redundant, or unnecessarily slow tests go to `test_quality_findings` (entries whose `file` does not exist at `head_sha` or `base_sha`, whose `test_name` or `summary` is empty, or whose `kind` is unrecognized are dropped). Cold-path micro-optimizations and bloat-inducing hacks are prohibited.

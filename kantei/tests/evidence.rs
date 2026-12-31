@@ -8,7 +8,7 @@ use std::fs;
 use std::path::Path;
 
 const CARGO: &str = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
-const HELPER: &str = "pub fn score(x: i32, y: i32) -> i32 {\n    let mut sum = x * 2;\n    for i in 0..y {\n        if i % 3 == 0 {\n            sum += i + 7;\n        } else {\n            sum -= i * 2;\n        }\n    }\n    sum * 5\n}\n";
+const HELPER: &str = include_str!("common/score.rs");
 
 fn commit(root: &Path, message: &str) {
     run_git(root, &["add", "."]);

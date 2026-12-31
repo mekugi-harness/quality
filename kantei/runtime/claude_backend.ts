@@ -125,7 +125,6 @@ export function buildClaudeQueryOptions(
   preToolUseHook?: HookCallback,
 ): Options {
   const hasTools = start.tools.length > 0;
-  const allowTools = (start.allow_tool_calls ?? true) && hasTools;
   const includeMcpTools = hasTools && Boolean(mcpServer);
   const maxSteps = Math.max(1, start.max_steps);
 
@@ -158,9 +157,7 @@ export function buildClaudeQueryOptions(
     env,
     // Allow up to maxSteps evidence turns plus a final answer turn (and 1 extra turn if a
     // tool call on turn maxSteps+1 is denied by PreToolUse to elicit final JSON cleanly).
-    // When tools are registered only for prompt-cache prefix parity (allowTools=false), keep
-    // at least 2 turns so a denied tool attempt still has a turn to emit final JSON.
-    maxTurns: allowTools ? maxSteps + 2 : hasTools ? Math.max(2, maxSteps) : maxSteps,
+    maxTurns: hasTools ? maxSteps + 2 : maxSteps,
     abortController,
   };
 }
@@ -183,7 +180,6 @@ export async function runClaudeBackend(
   ctx: BackendContext,
 ): Promise<BackendRunResult> {
   const hasTools = start.tools.length > 0;
-  const allowTools = (start.allow_tool_calls ?? true) && hasTools;
   const maxSteps = Math.max(1, start.max_steps);
   const budgetGuard = createClaudeTurnBudgetGuard(maxSteps, start.final_prompt);
   let calls = 0;
@@ -202,17 +198,6 @@ export async function runClaudeBackend(
     EXEC_TOOL_DESCRIPTION,
     { code: z.string() },
     async ({ code }) => {
-      if (!allowTools) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: 'Tool calls are disabled for this stage. Emit your final strict JSON output directly.',
-            },
-          ],
-          isError: true,
-        };
-      }
       try {
         const step = Math.max(1, budgetGuard.assistantTurnCount());
         const text = await executeJavaScript(
@@ -236,8 +221,6 @@ export async function runClaudeBackend(
     },
   );
 
-  // Register the MCP server whenever tools are configured so stages with allow_tool_calls=false
-  // (e.g. subtractive_auditor) keep the exact same Anthropic prompt-cache prefix as critic stages.
   const mcpServer = hasTools
     ? createSdkMcpServer({
         name: 'kantei',
@@ -248,16 +231,6 @@ export async function runClaudeBackend(
 
   const preToolUseHook: HookCallback | undefined = hasTools
     ? async input => {
-        if (!allowTools) {
-          return {
-            hookSpecificOutput: {
-              hookEventName: 'PreToolUse' as const,
-              permissionDecision: 'deny' as const,
-              permissionDecisionReason:
-                'Tool calls are disabled for this stage. Emit your final strict JSON output directly.',
-            },
-          };
-        }
         // Yield a macrotask so any already-buffered assistant message in the SDK stream
         // is consumed by the for-await loop before evaluating per-turn tool budgets.
         await new Promise<void>(resolve => setImmediate(resolve));

@@ -112,9 +112,6 @@ struct RunArgs {
     /// Falsifier model (overrides [inference].falsifier_model; falls back to the primary model)
     #[arg(long)]
     falsifier_model: Option<String>,
-    /// Subtractive Auditor model (overrides [inference].auditor_model; falls back to the primary model)
-    #[arg(long)]
-    auditor_model: Option<String>,
     /// Reasoning effort (overrides [inference].thinking_effort; built-in fallback: medium on openai, high on claude)
     #[arg(long)]
     thinking_effort: Option<String>,
@@ -225,7 +222,6 @@ async fn main() -> ExitCode {
                 profile,
                 model,
                 falsifier_model,
-                auditor_model,
                 thinking_effort,
                 service_tier,
                 max_critic_steps,
@@ -259,7 +255,6 @@ async fn main() -> ExitCode {
                     profile,
                     model,
                     falsifier_model,
-                    auditor_model,
                     thinking_effort,
                     service_tier,
                 },
@@ -310,7 +305,7 @@ fn render_markdown(r: &ReviewReport) -> String {
         None => format!("{} cached", r.usage.cached_input_tokens),
     };
     out.push_str(&format!(
-        "# kantei verdict: {:?}\n\n- Target: {}..{} ({}..{})\n- Routing: backend={}, critic={} ({}), falsifier={} ({}), auditor={} ({}), tier={}\n- Diff: {} files, prod +{} -{} (net {}), test +{} -{}, branch delta {}\n- Coverage: {}/{} shards, {} prod files ({} truncated, {} generated excluded)\n- Usage: {} tokens ({}), {} stages, {} code-mode calls\n",
+        "# kantei verdict: {:?}\n\n- Target: {}..{} ({}..{})\n- Routing: backend={}, critic={} ({}), falsifier={} ({}), tier={}\n- Diff: {} files, prod +{} -{} (net {}), test +{} -{}, branch delta {}\n- Coverage: {}/{} shards, {} prod files ({} truncated, {} generated excluded)\n- Usage: {} tokens ({}), {} stages, {} code-mode calls\n",
         r.verdict,
         r.target.base_ref,
         r.target.head_ref,
@@ -321,8 +316,6 @@ fn render_markdown(r: &ReviewReport) -> String {
         r.routing.critic_effort,
         r.routing.falsifier_model,
         r.routing.falsifier_effort,
-        r.routing.auditor_model,
-        r.routing.auditor_effort,
         r.routing.service_tier,
         r.diff_metrics.files_changed,
         r.diff_metrics.prod_lines_added,
@@ -434,8 +427,15 @@ fn render_markdown(r: &ReviewReport) -> String {
         out.push_str("## Bloat Candidates (Non-Blocking)\n\n");
         for b in &r.bloat_candidates {
             out.push_str(&format!(
-                "- **{} [{}]** {}:{}-{} (~{} LoC) — {}\n",
-                b.id, b.kind, b.file, b.lines[0], b.lines[1], b.estimated_loc_saved, b.rationale
+                "- **{} [{} / {}]** {}:{}-{} (~{} LoC) — {}\n",
+                b.id,
+                b.source,
+                b.kind,
+                b.file,
+                b.lines[0],
+                b.lines[1],
+                b.estimated_loc_saved,
+                b.rationale
             ));
         }
         out.push('\n');
@@ -673,8 +673,6 @@ mod tests {
                 critic_effort: "xhigh".to_string(),
                 falsifier_model: "gpt-6.1-terra".to_string(),
                 falsifier_effort: "xhigh".to_string(),
-                auditor_model: "gpt-6.1-terra".to_string(),
-                auditor_effort: "low".to_string(),
                 service_tier: "fast".to_string(),
             },
             verdict: Verdict::Clean,
@@ -732,14 +730,12 @@ mod tests {
                     backend,
                     &model,
                     args.falsifier_model.as_deref().unwrap_or(&model),
-                    args.auditor_model.as_deref().unwrap_or(&model),
                     effort.as_deref(),
                     tier,
                 );
                 assert_eq!(routing.backend, "openai");
                 assert_eq!(routing.critic_effort, "medium");
                 assert_eq!(routing.falsifier_effort, "medium");
-                assert_eq!(routing.auditor_effort, "medium");
                 assert_eq!(routing.service_tier, "fast");
             }
             _ => panic!("expected Run command"),
@@ -765,7 +761,6 @@ mod tests {
                     backend,
                     &model,
                     args.falsifier_model.as_deref().unwrap_or(&model),
-                    args.auditor_model.as_deref().unwrap_or(&model),
                     effort.as_deref(),
                     tier,
                 );
@@ -773,7 +768,6 @@ mod tests {
                 assert_eq!(routing.critic_model, "opus");
                 assert_eq!(routing.critic_effort, "high");
                 assert_eq!(routing.falsifier_effort, "high");
-                assert_eq!(routing.auditor_effort, "high");
                 assert_eq!(routing.service_tier, "default");
             }
             _ => panic!("expected Run command"),
@@ -789,8 +783,6 @@ mod tests {
             "sonnet",
             "--falsifier-model",
             "opus",
-            "--auditor-model",
-            "haiku",
             "--thinking-effort",
             "max",
             "--service-tier",
@@ -814,14 +806,12 @@ mod tests {
                     backend,
                     &model,
                     args.falsifier_model.as_deref().unwrap_or(&model),
-                    args.auditor_model.as_deref().unwrap_or(&model),
                     effort.as_deref(),
                     tier,
                 );
                 assert_eq!(routing.backend, "claude");
                 assert_eq!(routing.critic_model, "sonnet");
                 assert_eq!(routing.falsifier_model, "opus");
-                assert_eq!(routing.auditor_model, "haiku");
                 assert_eq!(routing.critic_effort, "max");
                 assert_eq!(routing.service_tier, "fast");
             }
@@ -861,18 +851,15 @@ mod tests {
             Backend::Openai,
             "gpt-6.3-astra",
             "gpt-5",
-            "gpt-6.3-astra",
             None,
             ServiceTier::Fast,
         );
         assert_eq!(r_default.critic_effort, "medium");
         assert_eq!(r_default.falsifier_effort, "medium");
-        assert_eq!(r_default.auditor_effort, "medium");
 
-        // Explicit --thinking-effort overrides Critic, Falsifier, and Auditor uniformly
+        // Explicit --thinking-effort overrides both stages.
         let r_explicit = pipeline::build_routing_info(
             Backend::Openai,
-            "gpt-5",
             "gpt-5",
             "gpt-5",
             Some("high"),
@@ -880,7 +867,6 @@ mod tests {
         );
         assert_eq!(r_explicit.critic_effort, "high");
         assert_eq!(r_explicit.falsifier_effort, "high");
-        assert_eq!(r_explicit.auditor_effort, "high");
     }
 
     #[test]
@@ -896,7 +882,6 @@ mod tests {
             },
             routing: pipeline::build_routing_info(
                 Backend::Claude,
-                "opus",
                 "opus",
                 "opus",
                 None,
@@ -952,7 +937,6 @@ mod tests {
         assert_eq!(json["routing"]["critic_model"], "opus");
         assert_eq!(json["routing"]["critic_effort"], "high");
         assert_eq!(json["routing"]["falsifier_effort"], "high");
-        assert_eq!(json["routing"]["auditor_effort"], "high");
         assert_eq!(json["routing"]["service_tier"], "default");
         assert_eq!(json["coverage"]["shards_total"], 2);
         assert_eq!(json["coverage"]["shards_completed"], 2);
@@ -993,7 +977,9 @@ mod tests {
                 .is_none()
         );
         let md = render_markdown(&report);
-        assert!(md.contains("- Routing: backend=claude, critic=opus (high), falsifier=opus (high), auditor=opus (high), tier=default"));
+        assert!(md.contains(
+            "- Routing: backend=claude, critic=opus (high), falsifier=opus (high), tier=default"
+        ));
         assert!(
             md.contains("- Coverage: 2/2 shards, 5 prod files (0 truncated, 1 generated excluded)")
         );
@@ -1019,7 +1005,6 @@ mod tests {
             },
             routing: pipeline::build_routing_info(
                 Backend::Openai,
-                "gpt-6.1-terra",
                 "gpt-6.1-terra",
                 "gpt-6.1-terra",
                 None,

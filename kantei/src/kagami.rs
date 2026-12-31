@@ -1,3 +1,5 @@
+mod bloat;
+
 use crate::config::KagamiConfig as KanteiKagamiConfig;
 use crate::git::{self, ChangedFile};
 use crate::types::StageDiagnostic;
@@ -410,6 +412,14 @@ impl KagamiDiffScope {
         scope
     }
 
+    fn base_path<'a>(&'a self, file: &'a str) -> Option<&'a str> {
+        if self.all_changed_paths.contains(file) {
+            self.head_to_base.get(file).map(String::as_str)
+        } else {
+            Some(file)
+        }
+    }
+
     #[cfg(test)]
     pub fn from_paths(paths: &[String]) -> Self {
         let mut scope = Self::default();
@@ -522,21 +532,14 @@ pub enum UnchangedDeadOutcome {
     Report(UnchangedDeadReport),
 }
 
-impl UnchangedDeadOutcome {
-    pub fn into_report(self) -> Option<UnchangedDeadReport> {
-        match self {
-            Self::Report(report) => Some(report),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct SimilarFindings {
     pub total_pairs: usize,
     pub pairs: Vec<SimilarPair>,
     #[serde(skip_serializing_if = "is_false")]
     pub truncated: bool,
+    #[serde(skip)]
+    matched: HashMap<String, bloat::MatchedFile>,
 }
 
 const REMOVED_INTERFACE_NAME_LIMIT: usize = 24;
@@ -1419,17 +1422,23 @@ fn build_indexed_ref(
         };
         Ok((index, funcs))
     })
-    .map(|(index, funcs)| {
+    .map(|(index, mut funcs)| {
         if let Some((scope, passes)) = head
             && !scope.code_prod_paths.is_empty()
         {
             let budget = post_index_pass_budget(timeout, t0.elapsed());
             let start = Instant::now();
-            match KagamiIndex::similar_for_scope(options, scope, funcs, budget) {
+            match KagamiIndex::similar_for_scope(options, scope, &mut funcs, budget) {
                 Ok(mut pairs) => {
                     let total_pairs = pairs.len();
                     pairs.truncate(SIMILAR_LIMIT);
+                    let matched = if scope.review_excludes.is_some() {
+                        bloat::matched_functions(scope, &pairs, funcs)
+                    } else {
+                        HashMap::new()
+                    };
                     passes.similar = Some(SimilarFindings {
+                        matched,
                         total_pairs,
                         pairs,
                         truncated: total_pairs > SIMILAR_LIMIT,
@@ -1605,20 +1614,6 @@ fn docs_referencing_changed_files(
         }
     }
     docs
-}
-
-fn base_path_for_doc<'a>(
-    doc_file: &'a str,
-    scope: &'a KagamiDiffScope,
-    changed_md_set: &HashSet<&str>,
-) -> Option<&'a str> {
-    if let Some(base) = scope.head_to_base.get(doc_file) {
-        Some(base.as_str())
-    } else if changed_md_set.contains(doc_file) {
-        None
-    } else {
-        Some(doc_file)
-    }
 }
 
 impl KagamiIndex {
@@ -2360,7 +2355,7 @@ impl KagamiIndex {
         let final_symbols = if is_diff {
             let base_doc_paths: HashSet<String> = relevant
                 .iter()
-                .filter_map(|d| base_path_for_doc(&d.file, scope, &changed_md_set))
+                .filter_map(|d| scope.base_path(&d.file))
                 .map(str::to_string)
                 .collect();
             if base_doc_paths.is_empty() {
@@ -2390,8 +2385,7 @@ impl KagamiIndex {
                 relevant
                     .into_iter()
                     .filter(|d| {
-                        let Some(base_file) = base_path_for_doc(&d.file, scope, &changed_md_set)
-                        else {
+                        let Some(base_file) = scope.base_path(&d.file) else {
                             return true;
                         };
                         let expected_base_sym = if d.symbol == d.file {
@@ -2744,7 +2738,7 @@ impl KagamiIndex {
     fn similar_for_scope(
         options: &KanteiKagamiConfig,
         scope: &KagamiDiffScope,
-        mut all_funcs: Vec<IrFunc>,
+        all_funcs: &mut [IrFunc],
         timeout: Duration,
     ) -> Result<Vec<SimilarPair>, String> {
         let focus_paths: HashSet<_> = scope.changed_lines_by_file.keys().cloned().collect();
@@ -2770,7 +2764,7 @@ impl KagamiIndex {
             ..SimilarOptions::default()
         };
         let mut pairs = run_with_cancel_timeout(timeout, |cancel| {
-            find_similar_all_cancellable(&all_funcs, &[], &opts, Some(cancel.flag()))
+            find_similar_all_cancellable(all_funcs, &[], &opts, Some(cancel.flag()))
         })
         .map_err(|e| e.into_message("similar"))?;
         pairs.retain(|pair| {
@@ -6140,10 +6134,9 @@ struct PreexistingDeadType {
             "{blast}"
         );
 
-        let report = preflight
-            .unchanged_dead
-            .into_report()
-            .expect("orphaned method");
+        let UnchangedDeadOutcome::Report(report) = preflight.unchanged_dead else {
+            panic!("expected orphaned method");
+        };
         let method = report
             .symbols
             .iter()
@@ -6217,10 +6210,9 @@ struct PreexistingDeadType {
             );
         }
 
-        let unchanged = preflight
-            .unchanged_dead
-            .into_report()
-            .expect("unchanged_dead must surface newly orphaned helpers");
+        let UnchangedDeadOutcome::Report(unchanged) = preflight.unchanged_dead else {
+            panic!("expected newly orphaned helpers");
+        };
         let syms = unchanged.symbols;
         let by_name: HashMap<&str, &UnchangedDeadSymbol> =
             syms.iter().map(|s| (s.dead.symbol.as_str(), s)).collect();
@@ -6299,7 +6291,10 @@ struct PreexistingDeadType {
             KanteiKagamiConfig::default(),
             Duration::from_secs(15),
         );
-        assert!(add_preflight.unchanged_dead.into_report().is_none());
+        assert!(!matches!(
+            add_preflight.unchanged_dead,
+            UnchangedDeadOutcome::Report(_)
+        ));
         assert!(
             add_idx.inner.base.get().is_none(),
             "additive PR must not eagerly build base graph"
@@ -6323,7 +6318,10 @@ struct PreexistingDeadType {
             Duration::from_secs(15),
         );
         assert!(
-            cfg_preflight.unchanged_dead.into_report().is_none(),
+            !matches!(
+                cfg_preflight.unchanged_dead,
+                UnchangedDeadOutcome::Report(_)
+            ),
             "config drift (.kagami.toml) must suppress unchanged_dead pass"
         );
 
@@ -6497,10 +6495,9 @@ struct PreexistingDeadType {
             KanteiKagamiConfig::default(),
             Duration::from_secs(15),
         );
-        let unchanged = preflight
-            .unchanged_dead
-            .into_report()
-            .expect("leaf must be surfaced");
+        let UnchangedDeadOutcome::Report(unchanged) = preflight.unchanged_dead else {
+            panic!("expected orphaned leaf");
+        };
         let leaf_sym = unchanged
             .symbols
             .iter()
@@ -6612,10 +6609,9 @@ struct PreexistingDeadType {
             KanteiKagamiConfig::default(),
             Duration::from_secs(15),
         );
-        let ep_unchanged = ep_preflight
-            .unchanged_dead
-            .into_report()
-            .expect("demoted entrypoint must surface orphaned leaf_ep");
+        let UnchangedDeadOutcome::Report(ep_unchanged) = ep_preflight.unchanged_dead else {
+            panic!("expected orphaned leaf_ep");
+        };
         let ep_leaf = ep_unchanged
             .symbols
             .iter()

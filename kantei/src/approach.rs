@@ -1046,7 +1046,6 @@ async fn run_approach_inner(
             Arc::clone(&read_ctx),
             STAGE_A_SYSTEM_INSTRUCTIONS.to_string(),
             stage_a_input,
-            true,
             ToolProfile::ApproachStageA,
             format!("kantei-approach-a-{}", read_ctx.head_sha),
         )
@@ -1108,7 +1107,6 @@ async fn run_approach_inner(
                 rctx,
                 STAGE_B_SYSTEM_INSTRUCTIONS.to_string(),
                 input_b,
-                true,
                 ToolProfile::FullReadOnly,
                 format!("kantei-approach-b-{head_sha}-{idx}"),
             )

@@ -29,7 +29,7 @@ export async function runOpenAIBackend(
   setTracingDisabled(true);
   const { client, getTurnState } = createClient(config, start.cache_key);
   const session = new MemorySession();
-  const allowTools = (start.allow_tool_calls ?? true) && start.tools.length > 0;
+  const hasTools = start.tools.length > 0;
   const maxSteps = Math.max(1, start.max_steps);
   const finalPrompt: AgentInputItem = { type: 'message', role: 'user', content: start.final_prompt };
   let calls = 0;
@@ -44,7 +44,7 @@ export async function runOpenAIBackend(
     errorFunction: (_context, error) => ctx.sanitize(error instanceof Error ? error.message : error),
     execute: async ({ code }) => {
       // The reserved answer turn may consume the last lookup, not run another.
-      if (!allowTools || step > maxSteps) return start.final_prompt;
+      if (step > maxSteps) return start.final_prompt;
       return executeJavaScript(
         code,
         start.tools.map(t => t.name),
@@ -62,11 +62,11 @@ export async function runOpenAIBackend(
       name: 'kantei',
       model: config.model,
       instructions: start.instructions,
-      tools: start.tools.length > 0 ? [execTool] : [],
+      tools: hasTools ? [execTool] : [],
       modelSettings: {
         store: false,
         parallelToolCalls: false,
-        ...(!withTools && start.tools.length > 0 ? { toolChoice: 'none' as const } : {}),
+        ...(!withTools && hasTools ? { toolChoice: 'none' as const } : {}),
         reasoning: config.thinking_effort
           ? { effort: config.thinking_effort as any, summary: 'auto' }
           : undefined,
@@ -124,7 +124,7 @@ export async function runOpenAIBackend(
   }
 
   const initial: AgentInputItem[] = [{ type: 'message', role: 'user', content: start.user_input }];
-  const text = await generate(initial, allowTools, allowTools ? maxSteps + 1 : maxSteps);
+  const text = await generate(initial, hasTools, hasTools ? maxSteps + 1 : maxSteps);
   const turnState = getTurnState();
   return {
     text,

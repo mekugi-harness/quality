@@ -16,10 +16,13 @@ asking reviewers to prove and challenge findings:
   Git revisions for caller tracing, reachability and similarity checks.
 - **Evidence:** A blocking finding needs a source trace corroborated by
   Kagami against the pinned head. A test suggestion is not proof.
-- **Review stages:** A scoped critic, parallel falsifiers and a
-  subtractive auditor challenge each change. An optional approach
-  challenger looks for simpler designs. A decision log tracks earlier
-  rounds and a circuit breaker limits repeated findings.
+- **Review stages:** Critics look for defects. Falsifiers try to
+  disprove them. Advisory review covers docs, performance, tests,
+  simplifications and project rules. An optional approach challenger
+  looks for simpler designs. A decision log tracks earlier rounds.
+- **Bloat candidates:** Kagami also reports newly dead symbols and
+  duplicates without asking a model. These suggestions do not block
+  a review. Check for dynamic callers before removing code.
 
 ## Installation
 
@@ -169,8 +172,8 @@ thinking_effort = "high"
 service_tier = "default"
 ```
 
-All fields are optional. Without an override, the Falsifier and Auditor use
-the primary model. Set `falsifier_model` or `auditor_model` to change them.
+All fields are optional. The falsifier uses the primary model unless you
+set `falsifier_model`.
 Set `fallback_backend` (or `--fallback-backend`) to automatically retry on an
 alternate provider with its default model/effort/tier if the primary backend
 returns a `429` rate/usage-limit error before any shard completes.
