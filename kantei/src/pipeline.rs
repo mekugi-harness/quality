@@ -1,11 +1,12 @@
 pub mod evidence;
+pub mod inference;
 pub mod plan;
 
 use crate::approach::{self, ApproachBudget, ApproachOutcome, ApproachPlan};
 use crate::approach_gate;
 use crate::auth::{self, ServiceTier};
-use crate::backend::{Backend, resolve_run_settings};
-use crate::config::{self, InferenceConfig};
+use crate::backend::Backend;
+use crate::config;
 use crate::decision_log;
 use crate::git;
 use crate::kagami::{
@@ -21,6 +22,7 @@ use crate::types::{
     RoutingInfo, StageDiagnostic, TargetInfo, TestQualityFinding, UsageSummary, Verdict,
 };
 use anyhow::{Context, Result};
+use inference::{Provider, ReviewArgs};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -48,16 +50,13 @@ impl std::error::Error for PreflightError {}
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub diff: plan::DiffOptions,
-    pub pr_context_path: Option<PathBuf>,
+    pub review: ReviewArgs,
     pub decision_log_path: Option<PathBuf>,
     pub approach_mode: Option<ApproachMode>,
-    pub inference: InferenceConfig,
-    pub base_url: Option<String>,
-    pub claude_bin: Option<String>,
+    pub falsifier_model: Option<String>,
     pub max_critic_steps: Option<usize>,
     pub max_xbound_steps: Option<usize>,
     pub max_falsifier_steps: Option<usize>,
-    pub timeout_secs: Option<u64>,
     pub no_cache: bool,
 }
 
@@ -1287,82 +1286,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let (target, mut kantei_cfg) = opts.diff.resolve()?;
     let base_sha = target.base_sha.clone();
     let head_sha = target.head_sha.clone();
-    let configured_backend = kantei_cfg.inference.backend.unwrap_or(Backend::Openai);
-    let backend = opts.inference.backend.unwrap_or(configured_backend);
-    let mut fallback_backend = opts
-        .inference
-        .fallback_backend
-        .or(kantei_cfg.inference.fallback_backend)
-        .filter(|fb| *fb != backend);
-    // Settings for one provider cannot serve as defaults for another.
-    let configured = if backend == configured_backend {
-        std::mem::take(&mut kantei_cfg.inference)
-    } else {
-        InferenceConfig::default()
-    };
-    let cli_profile = opts.inference.profile.clone();
-    let effective_profile = cli_profile.clone().or(configured.profile);
-    let profile_defaults = match effective_profile.as_deref() {
-        Some(name) => auth::load_harness_profile_defaults(backend, name)
-            .map_err(|err| PreflightError(format!("kantei config error: {err}")))?,
-        None => auth::HarnessProfileDefaults::default(),
-    };
-    let (raw_model, raw_effort, raw_tier) = if cli_profile.is_some() {
-        (
-            opts.inference
-                .model
-                .or(profile_defaults.model)
-                .or(configured.model),
-            opts.inference
-                .thinking_effort
-                .or(profile_defaults.thinking_effort)
-                .or(configured.thinking_effort),
-            opts.inference
-                .service_tier
-                .or(profile_defaults.service_tier)
-                .or(configured.service_tier),
-        )
-    } else {
-        (
-            opts.inference
-                .model
-                .or(configured.model)
-                .or(profile_defaults.model),
-            opts.inference
-                .thinking_effort
-                .or(configured.thinking_effort)
-                .or(profile_defaults.thinking_effort),
-            opts.inference
-                .service_tier
-                .or(configured.service_tier)
-                .or(profile_defaults.service_tier),
-        )
-    };
-    let effective_tier = raw_tier.or(profile_defaults
-        .uses_custom_provider
-        .then_some(crate::auth::ServiceTier::Default));
-    let (mut model, thinking_effort, mut service_tier) =
-        resolve_run_settings(backend, raw_model, raw_effort, effective_tier)
-            .map_err(|err| PreflightError(format!("kantei config error: {err}")))?;
-    let mut falsifier_model = opts
-        .inference
-        .falsifier_model
-        .or(configured.falsifier_model)
-        .unwrap_or_else(|| model.clone());
-    let mut auth = auth::resolve_auth(
-        backend,
-        opts.base_url.as_deref(),
-        opts.claude_bin.as_deref(),
-        effective_profile.as_deref(),
-    )
-    .map_err(|err| PreflightError(format!("kantei config error: {err}")))?;
-    let mut routing = build_routing_info(
-        auth.backend(),
-        &model,
-        &falsifier_model,
-        thinking_effort.as_deref(),
-        service_tier,
-    );
+    let mut provider = opts.review.resolve(
+        std::mem::take(&mut kantei_cfg.inference),
+        opts.falsifier_model,
+    )?;
 
     let repo = opts.diff.target.repo;
     let mut snapshots = git::Snapshots::new(&repo);
@@ -1401,7 +1328,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let report = ReviewReport {
             schema_version: SCHEMA_VERSION.to_string(),
             target,
-            routing,
+            routing: provider.routing,
             verdict,
             diff_metrics: metrics,
             blocking_findings: Vec::new(),
@@ -1458,11 +1385,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         .or(kantei_cfg.budgets.max_falsifier_steps)
         .unwrap_or(config::DEFAULT_MAX_FALSIFIER_STEPS)
         .max(1);
-    let effective_timeout_secs = opts
-        .timeout_secs
-        .or(kantei_cfg.budgets.timeout_secs)
-        .unwrap_or(config::DEFAULT_TIMEOUT_SECS)
-        .max(30);
+    let effective_timeout_secs = opts.review.timeout(&kantei_cfg.budgets);
     let critic_fraction = kantei_cfg
         .budgets
         .critic_budget_fraction
@@ -1496,7 +1419,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         config: kantei_cfg,
         files,
         diffs,
-        pr_context_path: opts.pr_context_path,
+        pr_context_path: opts.review.pr_context,
     };
     let generated = shard_plan.generated_files.iter().cloned().collect();
     let PreparedReview {
@@ -1656,8 +1579,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         advisory_evidence.push_str(focus);
     }
     let prod_paths = Arc::new(prod_paths.into_iter().collect::<HashSet<_>>());
-    let base_had_stage_error = had_stage_error;
-    let base_stage_diagnostics = stage_diagnostics.clone();
     let llm_sem = Arc::new(Semaphore::new(GLOBAL_LLM_CONCURRENCY));
 
     // Concurrent fan-out: Stage 1a (N Shard Blocking Critics) + Stage 1b (Cross-Boundary Critic)
@@ -1665,6 +1586,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     // Retries once on `fallback_backend` if the primary backend hits a 429 rate/usage limit
     // before any shard completes (0 shards completed).
     let (adv_handle, approach_handle, s1a, mut s1b, run_deadline) = loop {
+        let auth = &provider.auth;
+        let routing = &provider.routing;
+        let service_tier = provider.service_tier;
+        let model = &routing.critic_model;
         let (advisory_plan, catalog) = advisory_prompt(
             &target,
             &shard_prefixes,
@@ -2012,67 +1937,23 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let adv_handle = tokio::spawn(advisory_fut);
         let (s1a, s1b) = tokio::join!(stage1a_fut, stage1b_fut);
 
-        if should_trigger_backend_fallback(fallback_backend, shards_total, &s1a, &s1b) {
-            let fb = fallback_backend.take().unwrap();
-            let primary_name = auth.backend().as_str().to_string();
+        if should_trigger_backend_fallback(provider.fallback_backend, shards_total, &s1a, &s1b)
+            && provider.switch_backend(&mut stage_diagnostics)
+        {
             adv_handle.abort();
             approach_handle.abort();
-            match auth::resolve_auth(fb, None, opts.claude_bin.as_deref(), None) {
-                Ok(fb_auth) => match resolve_run_settings(fb, None, None, None) {
-                    Ok((fb_model, fb_effort, fb_tier)) => {
-                        let msg = format!(
-                            "primary backend '{primary_name}' hit 429 rate/usage limit (0/{shards_total} shards completed); switched to fallback backend '{}' (model={fb_model}, tier={})",
-                            fb.as_str(),
-                            fb_tier.as_cli_str()
-                        );
-                        eprintln!("kantei: {msg}");
-                        auth = fb_auth;
-                        model = fb_model.clone();
-                        falsifier_model = fb_model;
-                        service_tier = fb_tier;
-                        routing = build_routing_info(
-                            auth.backend(),
-                            &model,
-                            &falsifier_model,
-                            fb_effort.as_deref(),
-                            service_tier,
-                        );
-                        had_stage_error = base_had_stage_error;
-                        stage_diagnostics = base_stage_diagnostics.clone();
-                        stage_diagnostics.push(StageDiagnostic::new(
-                            "backend_fallback",
-                            "warning",
-                            msg,
-                        ));
-                        let _ = tokio::join!(adv_handle, approach_handle);
-                        continue;
-                    }
-                    Err(err) => {
-                        stage_diagnostics.push(StageDiagnostic::new(
-                            "backend_fallback",
-                            "error",
-                            format!(
-                                "primary backend '{primary_name}' hit 429 rate/usage limit; failed to resolve fallback backend '{}' defaults: {err}",
-                                fb.as_str()
-                        ),
-                        ));
-                    }
-                },
-                Err(err) => {
-                    stage_diagnostics.push(StageDiagnostic::new(
-                    "backend_fallback",
-                    "error",
-                    format!(
-                        "primary backend '{primary_name}' hit 429 rate/usage limit; fallback backend '{}' auth unavailable: {err}",
-                        fb.as_str()
-                ),
-                ));
-                }
-            }
+            let _ = tokio::join!(adv_handle, approach_handle);
+            continue;
         }
 
         break (adv_handle, approach_handle, s1a, s1b, run_deadline);
     };
+    let Provider {
+        auth,
+        routing,
+        service_tier,
+        ..
+    } = provider;
 
     reconcile_xbound_outcome(
         !s1a.had_stage_error && s1a.shards_completed == shards_total,
@@ -2136,7 +2017,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let l_sem = Arc::clone(&llm_sem);
         let rctx = Arc::clone(&read_ctx);
         let auth = auth.clone();
-        let f_model = falsifier_model.clone();
+        let f_model = routing.falsifier_model.clone();
         let f_effort = routing.falsifier_effort.clone();
         let max_f_steps = effective_max_falsifier_steps;
         let pr_ctx = pr_context_text.clone();

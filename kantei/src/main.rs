@@ -15,10 +15,9 @@ mod shard;
 mod stage_cache;
 mod types;
 
-use crate::auth::ServiceTier;
 use crate::backend::Backend;
-use crate::config::InferenceConfig;
 use crate::pipeline::evidence::Evidence;
+use crate::pipeline::inference::ReviewArgs;
 use crate::pipeline::plan::{DiffOptions, ReviewPlan, TargetOptions};
 use crate::pipeline::{PreflightError, RunOptions};
 use crate::types::{ApproachMode, ReviewReport, Verdict};
@@ -81,9 +80,8 @@ enum Commands {
 struct RunArgs {
     #[command(flatten)]
     diff: DiffOptions,
-    /// Task and scope file in JSON or Markdown (blocking critics read up to 4 KiB)
-    #[arg(long)]
-    pr_context: Option<PathBuf>,
+    #[command(flatten)]
+    review: ReviewArgs,
     /// JSON decision log for this change (keep outside the repository)
     #[arg(long)]
     decision_log: Option<PathBuf>,
@@ -96,27 +94,9 @@ struct RunArgs {
     /// Disable architectural review (overrides [approach].mode)
     #[arg(long, conflicts_with = "approach")]
     no_approach: bool,
-    /// Inference backend (overrides .kantei.toml [inference]; built-in default: openai)
-    #[arg(long, value_enum)]
-    backend: Option<Backend>,
-    /// Fallback inference backend when the primary backend hits a 429 rate/usage limit before any shard completes (overrides [inference].fallback_backend)
-    #[arg(long, value_enum)]
-    fallback_backend: Option<Backend>,
-    /// Harness profile name (reads ${CODEX_HOME:-~/.codex}/<profile>.config.toml on openai or ${CLAUDE_CONFIG_DIR:-~/.claude}/<profile>.settings.json on claude)
-    #[arg(short = 'p', long)]
-    profile: Option<String>,
-    /// Primary model (overrides [inference].model; defaults to harness config or built-in fallback: gpt-6.3-astra or opus)
-    #[arg(long)]
-    model: Option<String>,
     /// Falsifier model (overrides [inference].falsifier_model; falls back to the primary model)
     #[arg(long)]
     falsifier_model: Option<String>,
-    /// Reasoning effort (overrides [inference].thinking_effort; built-in fallback: medium on openai, high on claude)
-    #[arg(long)]
-    thinking_effort: Option<String>,
-    /// Provider tier (overrides [inference].service_tier; built-in fallback: fast on openai, default on claude)
-    #[arg(long, value_enum)]
-    service_tier: Option<ServiceTier>,
     /// Maximum evidence turns for the Critic before the final answer (overrides .kantei.toml [budgets]; default: 24)
     #[arg(long)]
     max_critic_steps: Option<usize>,
@@ -126,15 +106,6 @@ struct RunArgs {
     /// Maximum evidence turns per Falsifier before the final answer (overrides .kantei.toml [budgets]; default: 14)
     #[arg(long)]
     max_falsifier_steps: Option<usize>,
-    /// Post-preflight review budget in seconds (minimum 30; overrides [budgets].timeout_secs; default: 420)
-    #[arg(long)]
-    timeout_secs: Option<u64>,
-    /// Override the LLM API base URL (OpenAI/Codex base URL on openai, or ANTHROPIC_BASE_URL on claude)
-    #[arg(long)]
-    base_url: Option<String>,
-    /// Explicit path to the claude CLI executable when using the Claude backend (overrides CLAUDE_CODE_EXECUTABLE and PATH)
-    #[arg(long)]
-    claude_bin: Option<String>,
     /// Disable per-stage checkpoint cache (do not read or write cached stage outputs)
     #[arg(long)]
     no_cache: bool,
@@ -211,24 +182,15 @@ async fn main() -> ExitCode {
         Commands::Run(args) => {
             let RunArgs {
                 diff,
-                pr_context,
                 decision_log,
+                review,
                 format,
                 approach,
                 no_approach,
-                backend,
-                fallback_backend,
-                profile,
-                model,
                 falsifier_model,
-                thinking_effort,
-                service_tier,
                 max_critic_steps,
                 max_xbound_steps,
                 max_falsifier_steps,
-                timeout_secs,
-                base_url,
-                claude_bin,
                 no_cache,
             } = *args;
             let approach_mode = if approach {
@@ -240,25 +202,14 @@ async fn main() -> ExitCode {
             };
             let opts = RunOptions {
                 diff,
-                pr_context_path: pr_context,
+                review,
                 decision_log_path: decision_log,
                 approach_mode,
                 max_critic_steps,
                 max_xbound_steps,
                 max_falsifier_steps,
-                timeout_secs,
                 no_cache,
-                inference: InferenceConfig {
-                    backend,
-                    fallback_backend,
-                    profile,
-                    model,
-                    falsifier_model,
-                    thinking_effort,
-                    service_tier,
-                },
-                base_url,
-                claude_bin,
+                falsifier_model,
             };
             match pipeline::run_review(opts).await {
                 Ok(report) => {
@@ -524,6 +475,7 @@ fn render_markdown(r: &ReviewReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::ServiceTier;
     use crate::backend::resolve_run_settings;
     use crate::types::{DecisionEntry, DecisionLog, DiffMetrics};
 
@@ -562,7 +514,7 @@ mod tests {
     fn test_profile_short_and_long_flags() {
         let cli = Cli::try_parse_from(["kantei", "run", "-p", "gemini-web"]).unwrap();
         match cli.command {
-            Commands::Run(args) => assert_eq!(args.profile.as_deref(), Some("gemini-web")),
+            Commands::Run(args) => assert_eq!(args.review.profile.as_deref(), Some("gemini-web")),
             _ => panic!("expected run command"),
         }
         let doc = Cli::try_parse_from(["kantei", "doctor", "--profile", "gemini-web"]).unwrap();
@@ -712,13 +664,13 @@ mod tests {
         let cli_openai = Cli::try_parse_from(["kantei", "run"]).unwrap();
         match cli_openai.command {
             Commands::Run(args) => {
-                assert_eq!(args.backend, None);
-                let backend = args.backend.unwrap_or(Backend::Openai);
+                assert_eq!(args.review.backend, None);
+                let backend = args.review.backend.unwrap_or(Backend::Openai);
                 let (model, effort, tier) = backend::resolve_run_settings_with_default(
                     backend,
-                    args.model,
-                    args.thinking_effort,
-                    args.service_tier,
+                    args.review.model,
+                    args.review.thinking_effort,
+                    args.review.service_tier,
                     || backend.default_model().to_string(),
                 )
                 .unwrap();
@@ -743,13 +695,13 @@ mod tests {
         let cli_claude = Cli::try_parse_from(["kantei", "run", "--backend", "claude"]).unwrap();
         match cli_claude.command {
             Commands::Run(args) => {
-                assert_eq!(args.backend, Some(Backend::Claude));
-                let backend = args.backend.unwrap_or(Backend::Openai);
+                assert_eq!(args.review.backend, Some(Backend::Claude));
+                let backend = args.review.backend.unwrap_or(Backend::Openai);
                 let (model, effort, tier) = backend::resolve_run_settings_with_default(
                     backend,
-                    args.model,
-                    args.thinking_effort,
-                    args.service_tier,
+                    args.review.model,
+                    args.review.thinking_effort,
+                    args.review.service_tier,
                     || backend.default_model().to_string(),
                 )
                 .unwrap();
@@ -790,12 +742,12 @@ mod tests {
         .unwrap();
         match cli_claude_override.command {
             Commands::Run(args) => {
-                let backend = args.backend.unwrap_or(Backend::Openai);
+                let backend = args.review.backend.unwrap_or(Backend::Openai);
                 let (model, effort, tier) = resolve_run_settings(
                     backend,
-                    args.model,
-                    args.thinking_effort,
-                    args.service_tier,
+                    args.review.model,
+                    args.review.thinking_effort,
+                    args.review.service_tier,
                 )
                 .unwrap();
                 assert_eq!(model, "sonnet");
