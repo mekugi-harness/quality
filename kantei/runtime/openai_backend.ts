@@ -16,6 +16,7 @@ import {
   type OpenAIProviderConfig,
   type StartMessage,
 } from './provider.ts';
+import { ReviewContext } from './context.ts';
 import { executeJavaScript } from './sandbox.ts';
 
 // The Agents SDK's portable message types do not include developer.
@@ -32,6 +33,7 @@ export async function runOpenAIBackend(
   setTracingDisabled(true);
   const { client, getTurnState } = createClient(config, start.cache_key);
   const session = new MemorySession();
+  const context = new ReviewContext();
   const hasTools = start.tools.length > 0;
   const maxSteps = Math.max(1, start.max_steps);
   const finalPrompt = developer(start.final_prompt);
@@ -48,7 +50,7 @@ export async function runOpenAIBackend(
     execute: async ({ code }) => {
       // The reserved answer turn may consume the last lookup, not run another.
       if (step > maxSteps) return start.final_prompt;
-      return executeJavaScript(
+      const result = await executeJavaScript(
         code,
         start.tools.map(t => t.name),
         async (name, args, signal) => {
@@ -57,6 +59,8 @@ export async function runOpenAIBackend(
         },
         ctx.signal,
       );
+      context.record(code, result);
+      return result;
     },
   });
 
@@ -95,9 +99,10 @@ export async function runOpenAIBackend(
       const result = await runner.run(makeAgent(withTools), input, {
         session,
         stream: true,
-        maxTurns: withTools ? maxSteps : 1,
+        maxTurns: withTools ? maxSteps - step : 1,
         signal: ctx.signal,
         callModelInputFilter: async ({ modelData }) => {
+          context.beforeTurn();
           step++;
           return modelData;
         },
@@ -114,7 +119,9 @@ export async function runOpenAIBackend(
           ctx.emit({ type: 'prefix_ready', turn_state: getTurnState() || undefined });
         }
         if (event.data.type === 'response_done') {
-          ctx.emit({ type: 'usage', step, usage: event.data.response.usage });
+          const usage = event.data.response.usage;
+          if (usage) context.observe(usage.inputTokens, usage.outputTokens);
+          ctx.emit({ type: 'usage', step, usage });
         }
       }
       await result.completed;
@@ -136,7 +143,17 @@ export async function runOpenAIBackend(
   const initial: AgentInputItem[] = [{ type: 'message', role: 'user', content: start.user_input }];
   if (start.stage_input) initial.push({ type: 'message', role: 'user', content: start.stage_input });
   if (start.role_instructions) initial.push(developer(start.role_instructions));
-  const text = await generate(initial, hasTools);
+  let text: string;
+  try {
+    text = await generate(initial, hasTools);
+  } catch (error) {
+    const remaining = Math.max(0, maxSteps - step);
+    const handoff = context.recover(error, remaining, ctx);
+    await session.clearSession();
+    const fresh: AgentInputItem[] = [...initial, { type: 'message', role: 'user', content: handoff }];
+    if (!remaining) fresh.push(finalPrompt);
+    text = await generate(fresh, remaining > 0);
+  }
   const turnState = getTurnState();
   return {
     text,

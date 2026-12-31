@@ -174,6 +174,8 @@ enum RuntimeEvent {
     CancelTool { id: u64 },
     #[serde(rename = "prefix_ready")]
     PrefixReady { turn_state: Option<String> },
+    #[serde(rename = "context_recovery")]
+    ContextRecovery { reason: String, remaining: usize },
     #[serde(rename = "usage")]
     Usage {
         usage: Value,
@@ -492,6 +494,11 @@ pub async fn run_stage(
                     if let Some(tx) = prefix_ready.take() {
                         let _ = tx.send(turn_state.filter(|s| !s.is_empty()));
                     }
+                }
+                RuntimeEvent::ContextRecovery { reason, remaining } => {
+                    ctx.transcript
+                        .recovery(cfg, &start.cache_key, &reason, remaining)
+                        .await;
                 }
                 RuntimeEvent::Usage {
                     usage: u,

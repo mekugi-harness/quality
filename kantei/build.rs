@@ -4,6 +4,7 @@ use std::process::Command;
 fn main() {
     let sources = [
         "runtime/main.ts",
+        "runtime/context.ts",
         "runtime/openai_backend.ts",
         "runtime/claude_backend.ts",
         "runtime/provider.ts",

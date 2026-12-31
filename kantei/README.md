@@ -290,7 +290,10 @@ timeout_secs = 420
   `challenge` does not use these checkpoints.
 - **Review budget:** `--timeout-secs` starts after sharding and Kagami
   analysis. Blocking critics get the first inference slots. Falsifiers
-  use the remaining review time.
+  use the remaining review time. If model context runs low after a lookup,
+  a reviewer can restart once with the pinned inputs, recent evidence
+  excerpts and open questions. This does not extend its time or turn
+  budget. If the original input alone is too large, split the review.
 - **Not a style linter or auto-merger:** Formatting, lint rules and merge
   decisions stay outside the LLM review stages.
 
