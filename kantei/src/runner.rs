@@ -81,6 +81,7 @@ pub struct RepoReadContext {
     pub head_sha: String,
     pub kagami: KagamiIndex,
     pub diffs: git::PinnedDiff,
+    pub review_prefix: String,
     runtime: tokio::sync::OnceCell<TempRuntimeFile>,
     tool_slots: Arc<tokio::sync::Semaphore>,
 }
@@ -92,6 +93,7 @@ impl RepoReadContext {
         head_sha: String,
         kagami: KagamiIndex,
         diffs: git::PinnedDiff,
+        review_prefix: String,
     ) -> Self {
         Self {
             repo,
@@ -99,6 +101,7 @@ impl RepoReadContext {
             head_sha,
             kagami,
             diffs,
+            review_prefix,
             usage: UsageLedger::default(),
             runtime: tokio::sync::OnceCell::new(),
             // All stages share the same allowance, including Promise.all batches.
@@ -362,7 +365,7 @@ pub async fn run_stage(
     cfg: &StageConfig,
     ctx: Arc<RepoReadContext>,
     instructions: String,
-    user_input: String,
+    mut user_input: String,
     enable_code_mode: bool,
     profile: ToolProfile,
     cache_key: String,
@@ -400,9 +403,13 @@ pub async fn run_stage(
     let mut guard = SidecarGuard::new(child);
 
     // Keep tool schema consistent per profile so (instructions + tools) prefix stays cache-identical across stages
+    // Repository text is user evidence. Never give it the authority of a
+    // system message, even in stages with a dedicated system prompt.
+    user_input.insert_str(0, &ctx.review_prefix);
     let start = StartPayload {
         config: build_runtime_provider_config(cfg),
-        instructions, user_input, tools: tool_defs_for_profile(profile),
+        instructions: format!("{}\n\n{instructions}", crate::instructions::POLICY),
+        user_input, tools: tool_defs_for_profile(profile),
         allow_tool_calls: enable_code_mode, cache_key, max_steps: cfg.max_steps,
         final_prompt: "Turn budget reached. Emit your final strict JSON output now using only the evidence already gathered.".to_string(),
     };
@@ -974,6 +981,7 @@ mod tests {
             head_sha,
             kagami,
             git::PinnedDiff::default(),
+            String::new(),
         );
 
         // Git would also match src/i.ts if [id] were a pathspec character class.

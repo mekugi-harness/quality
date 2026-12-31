@@ -1813,6 +1813,10 @@ impl KagamiIndex {
         )
     }
 
+    pub fn head_paths(&self) -> Option<&HashSet<String>> {
+        self.inner.head.as_ref().ok().map(|idx| &idx.known_paths)
+    }
+
     fn resolve_ref(&self, use_base: bool) -> Result<&IndexedRef, String> {
         if !use_base || self.inner.base_sha == self.inner.head_sha {
             return self.inner.head.as_ref().map_err(Clone::clone);

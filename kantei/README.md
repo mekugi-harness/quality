@@ -151,6 +151,13 @@ coverage incomplete.
 Place an optional `.kantei.toml` at the repository root to set inference
 defaults, tune diff sharding or configure embedded Kagami analysis.
 
+By default, reviewers see up to 16 KiB of engineering rules from
+`AGENTS.md` and `CLAUDE.md` at the pinned head, from the repository
+root down to directories containing changed files. These rules provide
+evidence, not permission to run commands or change the review format.
+Set `[instructions].enabled = false` to omit this context.
+
+
 For example, add this section to use Claude for plain `kantei run` commands:
 
 ```toml
@@ -187,6 +194,11 @@ See the [CLI contract](docs/CONTRACT-cli-and-output.md#repository-inference-defa
 for config lookup rules. Other optional sections include the following.
 
 ```toml
+[instructions]
+enabled = true
+files = ["AGENTS.md", "CLAUDE.md"]
+max_bytes = 16384
+
 [diff]
 exclude_globs = ["**/generated/**"]
 max_shard_bytes = 65536

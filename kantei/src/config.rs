@@ -73,9 +73,28 @@ pub struct InferenceConfig {
     pub service_tier: Option<ServiceTier>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct InstructionsConfig {
+    pub enabled: bool,
+    pub files: Vec<String>,
+    pub max_bytes: usize,
+}
+
+impl Default for InstructionsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            files: vec!["AGENTS.md".into(), "CLAUDE.md".into()],
+            max_bytes: 16 * 1024,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KanteiConfig {
     pub inference: InferenceConfig,
+    pub instructions: InstructionsConfig,
     pub diff: DiffConfig,
     pub kagami: KagamiConfig,
     pub budgets: BudgetsConfig,
@@ -85,6 +104,8 @@ pub struct KanteiConfig {
 struct RawKanteiToml {
     #[serde(default)]
     inference: InferenceConfig,
+    #[serde(default)]
+    instructions: InstructionsConfig,
     #[serde(default)]
     diff: Option<RawDiffConfig>,
     #[serde(default)]
@@ -141,6 +162,14 @@ struct RawDiffConfig {
 
 pub fn parse_kantei_config(raw: &str) -> Result<KanteiConfig> {
     let parsed: RawKanteiToml = toml::from_str(raw).context("parse .kantei.toml")?;
+    for name in &parsed.instructions.files {
+        if name.contains(['\0', '\r', '\n', '\\'])
+            || name.split('/').any(|part| matches!(part, "" | "." | ".."))
+            || Path::new(name).is_absolute()
+        {
+            bail!("[instructions].files must be relative paths without '.' or '..' components");
+        }
+    }
 
     let diff = match parsed.diff {
         Some(raw_diff) => {
@@ -203,6 +232,7 @@ pub fn parse_kantei_config(raw: &str) -> Result<KanteiConfig> {
 
     Ok(KanteiConfig {
         inference: parsed.inference,
+        instructions: parsed.instructions,
         diff,
         kagami,
         budgets: parse_budgets_config(parsed.budgets)?,

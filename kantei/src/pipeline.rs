@@ -1028,9 +1028,11 @@ fn checkpoint_key(
         head_sha: &ctx.head_sha,
         stage_name: &cfg.stage,
         payload: &format!(
-            "{}\n{}\n{input}",
+            "{}\n{}\n{}\n{}{input}",
             cfg.max_steps,
-            prompts::SHARED_SYSTEM_INSTRUCTIONS
+            crate::instructions::POLICY,
+            prompts::SHARED_SYSTEM_INSTRUCTIONS,
+            ctx.review_prefix
         ),
         backend: &cfg.auth.checkpoint_provider(),
         model: &cfg.model,
@@ -1478,10 +1480,17 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             &generated,
             growth_focus,
         );
-        (index, evidence, gate, diffs, generated)
+        let review_prefix = crate::instructions::load(
+            &prep_repo,
+            &prep_target.head_sha,
+            index.head_paths(),
+            &prep_files,
+            &kantei_cfg.instructions,
+        );
+        (index, evidence, gate, diffs, generated, review_prefix)
     };
 
-    let (kagami, kagami_preflight, gate_eval, diffs, generated_set) =
+    let (kagami, kagami_preflight, gate_eval, diffs, generated_set, review_prefix) =
         tokio::task::spawn_blocking(analyze).await?;
     let mut had_stage_error = false;
     let mut stage_diagnostics = Vec::new();
@@ -1635,6 +1644,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         head_sha.clone(),
         kagami.clone(),
         diffs,
+        review_prefix,
     ));
 
     let blocking_schema_str = serde_json::to_string(&prompts::blocking_critic_schema())?;

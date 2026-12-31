@@ -6,6 +6,7 @@ mod config;
 mod decision_log;
 mod doctor;
 mod git;
+mod instructions;
 mod kagami;
 mod pipeline;
 mod prompts;

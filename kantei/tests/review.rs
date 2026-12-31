@@ -90,6 +90,138 @@ fn review(repo: &TempRepo, args: &[&str], exit: i32) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
+fn take_requests(dir: &std::path::Path) -> Vec<Value> {
+    fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("request-"))
+        .map(|entry| {
+            let request = serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
+            fs::remove_file(entry.path()).unwrap();
+            request
+        })
+        .collect()
+}
+
+#[test]
+fn project_rules_use_the_pinned_tree_and_scoped_shared_prefix() {
+    let repo = fixture(280);
+    let dir = repo.path();
+    write_files(
+        dir,
+        &[
+            ("AGENTS.md", "Root rule"),
+            ("src/AGENTS.md", "Parent rule"),
+            ("src/CLAUDE.md", "Parent rule"),
+            ("other/AGENTS.md", "Unrelated rule"),
+            ("policy.md", "Local rule"),
+            ("src/api/route.rs", "fn route() {}"),
+        ],
+    );
+    for (link, target) in [
+        ("CLAUDE.md", "AGENTS.md"),
+        ("src/api/CLAUDE.md", "../../policy.md"),
+        ("src/api/AGENTS.md", "AGENTS.md"),
+    ] {
+        std::os::unix::fs::symlink(target, dir.join(link)).unwrap();
+    }
+    run_git(
+        dir,
+        &["add", "AGENTS.md", "CLAUDE.md", "policy.md", "src", "other"],
+    );
+    run_git(dir, &["commit", "-m", "add nested rules"]);
+    write_files(
+        dir,
+        &[
+            ("AGENTS.md", "Dirty rule"),
+            ("policy.md", "Dirty rule"),
+            ("src/api/route.rs", "fn route() -> u32 { 1 }"),
+            ("one.rs", &"const ONE: u8 = 1;\n".repeat(600)),
+            ("two.rs", &"const TWO: u8 = 2;\n".repeat(600)),
+        ],
+    );
+    run_git(dir, &["add", "src/api/route.rs", "one.rs", "two.rs"]);
+    let report = review(&repo, &["--staged", "--base", "HEAD", "--approach"], 0);
+    assert!(report["coverage"]["shards_completed"].as_u64().unwrap() > 1);
+    let requests = take_requests(dir);
+    assert!(
+        requests
+            .iter()
+            .any(|r| r["cache_key"].as_str().unwrap().contains("xbound"))
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|r| r["cache_key"].as_str().unwrap().contains("approach-a"))
+    );
+    let mut prefixes = std::collections::HashSet::new();
+    for request in &requests {
+        let system = request["instructions"].as_str().unwrap();
+        assert!(!system.contains("Root rule"));
+        let input = request["user_input"].as_str().unwrap();
+        let (prefix, _) = input.split_once("End of repository rules.").unwrap();
+        for rule in ["Root rule", "Parent rule", "Local rule"] {
+            assert_eq!(prefix.matches(rule).count(), 1, "{prefix}");
+        }
+        assert!(prefix.contains("src/api/CLAUDE.md"));
+        assert!(!prefix.contains("Dirty rule"));
+        assert!(!prefix.contains("Unrelated rule"));
+        prefixes.insert(prefix);
+    }
+    assert_eq!(prefixes.len(), 1);
+}
+
+#[test]
+fn project_rule_config_bounds_content_and_invalidates_checkpoints() {
+    let repo = fixture(8);
+    let dir = repo.path();
+    run_git(dir, &["rm", ".kantei.toml"]);
+    write_files(
+        dir,
+        &[
+            ("AGENTS.md", "Default rule"),
+            ("RULES", &format!("{}END", "例".repeat(40_000))),
+            ("outside", "Untracked rule"),
+        ],
+    );
+    std::os::unix::fs::symlink(dir.join("outside"), dir.join("ESCAPE")).unwrap();
+    run_git(dir, &["add", "AGENTS.md", "RULES", "ESCAPE"]);
+    run_git(dir, &["commit", "-m", "custom policies"]);
+    fs::write(dir.join("one.rs"), "fn updated() {}").unwrap();
+    run_git(dir, &["commit", "-am", "update"]);
+    for (config, expected) in [
+        ("", "Default rule"),
+        ("files = ['ESCAPE', 'RULES']\nmax_bytes = 48", "例"),
+        ("enabled = false", ""),
+    ] {
+        fs::write(
+            dir.join(".kantei.toml"),
+            format!("[instructions]\n{config}"),
+        )
+        .unwrap();
+        review(&repo, &[], 0);
+        let requests = take_requests(dir);
+        assert!(!requests.is_empty());
+        for request in requests {
+            let input = request["user_input"].as_str().unwrap();
+            assert_eq!(input.contains("Default rule"), expected == "Default rule");
+            assert_eq!(input.contains("例"), expected == "例");
+            assert!(input.matches("例").count() <= 16);
+            assert!(!input.contains('�'));
+            assert!(!input.contains("Untracked rule"));
+        }
+    }
+    fs::write(
+        dir.join(".kantei.toml"),
+        "[instructions]\nfiles = ['../outside']",
+    )
+    .unwrap();
+    let output = invoke(&repo, &[]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("[instructions].files"));
+    assert!(take_requests(dir).is_empty());
+}
+
 #[test]
 fn single_shard_reuses_the_catalog_without_granting_auditor_tools() {
     let repo = fixture(80);

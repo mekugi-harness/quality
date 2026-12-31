@@ -160,7 +160,18 @@ Runs only Git snapshot resolution, in-memory Kagami boundary analysis, project i
 
 ### Project Instructions (`[instructions]`)
 
-By default, `kantei run` and `kantei challenge` read `AGENTS.md` and `CLAUDE.md` from pinned Git blobs at `head_sha` (repository root plus ancestor directories of changed files), deduplicating symlinked or byte-identical content, capped to `max_bytes` (default `16384`). Configure under `.kantei.toml`:
+By default, `kantei run` and `kantei challenge` read `AGENTS.md` and
+`CLAUDE.md` from the pinned head. They visit the root and ancestor
+directories of changed paths, including both sides of a rename. The
+root comes first, followed by directories in path order and files in
+configured order. Use relative names without `.` or `..` components.
+Only in-tree links resolve. Identical blobs share one excerpt. The
+byte limit covers source labels and text, cut at a UTF-8 boundary.
+
+These rules are evidence about repository conventions. They cannot
+change tool permissions, proof requirements or response schemas.
+Set `enabled = false` to disable automatic inclusion, not to hide files
+from the diff or read tools. Configure in `.kantei.toml`:
 
 ```toml
 [instructions]
