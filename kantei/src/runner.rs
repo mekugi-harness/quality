@@ -419,6 +419,9 @@ pub async fn run_stage(
         exec_description: prompts::EXEC_DESCRIPTION,
         final_prompt: prompts::FINAL_PROMPT,
     };
+    ctx.transcript
+        .request(cfg, &start.cache_key, &start.prompt.response_schema)
+        .await;
     let start_line = serde_json::to_string(&start)? + "\n";
     stdin.write_all(start_line.as_bytes()).await?;
     stdin.flush().await?;
@@ -514,24 +517,29 @@ pub async fn run_stage(
                         .or_else(|| u.get("input_tokens_details"))
                         .and_then(|d| d.get("cachedTokens").or_else(|| d.get("cached_tokens")))
                         .and_then(Value::as_u64);
-                    let mut calls = ctx.usage.0.lock().unwrap();
-                    let usage = &mut calls[call].1;
-                    // Claude's final SDK totals replace provisional per-message usage.
-                    if cumulative {
-                        usage.input_tokens = 0;
-                        usage.cached_input_tokens = 0;
-                        usage.cache_unreported_input_tokens = 0;
-                        usage.output_tokens = 0;
-                        usage.total_tokens = 0;
+                    {
+                        let mut calls = ctx.usage.0.lock().unwrap();
+                        let usage = &mut calls[call].1;
+                        // Claude's final SDK totals replace provisional per-message usage.
+                        if cumulative {
+                            usage.input_tokens = 0;
+                            usage.cached_input_tokens = 0;
+                            usage.cache_unreported_input_tokens = 0;
+                            usage.output_tokens = 0;
+                            usage.total_tokens = 0;
+                        }
+                        usage.input_tokens += inp;
+                        if let Some(n) = cached {
+                            usage.cached_input_tokens += n;
+                        } else {
+                            usage.cache_unreported_input_tokens += inp;
+                        }
+                        usage.output_tokens += out;
+                        usage.total_tokens += tot;
                     }
-                    usage.input_tokens += inp;
-                    if let Some(n) = cached {
-                        usage.cached_input_tokens += n;
-                    } else {
-                        usage.cache_unreported_input_tokens += inp;
-                    }
-                    usage.output_tokens += out;
-                    usage.total_tokens += tot;
+                    ctx.transcript
+                        .turn(cfg, &start.cache_key, inp, cached, out, cumulative)
+                        .await;
                 }
                 RuntimeEvent::Result {
                     text,
@@ -539,14 +547,19 @@ pub async fn run_stage(
                     budget_exhausted: exhausted,
                     turn_state: ts,
                 } => {
-                    let mut calls = ctx.usage.0.lock().unwrap();
-                    calls[call].1.code_mode_calls = tool_calls;
-                    calls[call].1.interrupted_calls = 0;
+                    {
+                        let mut calls = ctx.usage.0.lock().unwrap();
+                        calls[call].1.code_mode_calls = tool_calls;
+                        calls[call].1.interrupted_calls = 0;
+                    }
                     budget_exhausted = exhausted;
                     turn_state = ts.filter(|s| !s.is_empty());
                     if let Some(tx) = prefix_ready.take() {
                         let _ = tx.send(turn_state.clone());
                     }
+                    ctx.transcript
+                        .response(cfg, &start.cache_key, "provider", &text, exhausted)
+                        .await;
                     final_text = Some(text);
                     break;
                 }
@@ -577,9 +590,6 @@ pub async fn run_stage(
             stderr_buf.trim()
         )
     })?;
-    ctx.transcript
-        .response(cfg, &start.cache_key, "provider", &text, budget_exhausted)
-        .await;
     Ok(StageOutput {
         text,
         budget_exhausted,

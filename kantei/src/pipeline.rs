@@ -1124,17 +1124,19 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             .map_err(|err| PreflightError(format!("invalid review inputs: {err:#}")))?,
         None => Default::default(),
     };
-    let transcript = Transcript::start(
-        opts.review.transcript.as_deref(),
-        &repo,
-        &target,
-        "run",
-        &[
-            opts.decision_log_path.as_deref(),
-            opts.review.pr_context.as_deref(),
-        ],
-    )
-    .await?;
+    let transcript = opts
+        .review
+        .transcript
+        .start(
+            &repo,
+            &target,
+            "run",
+            &[
+                opts.decision_log_path.as_deref(),
+                opts.review.pr_context.as_deref(),
+            ],
+        )
+        .await?;
     let cb_files = decision_log::check_circuit_breaker(&dlog);
     if !cb_files.is_empty() {
         metrics.circuit_breaker_triggered = true;

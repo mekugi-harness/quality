@@ -64,6 +64,10 @@ printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":
 }
 
 fn inference(repo: &TempRepo, command: &str, args: &[&str]) -> std::process::Output {
+    inference_command(repo, command, args).output().unwrap()
+}
+
+fn inference_command(repo: &TempRepo, command: &str, args: &[&str]) -> Command {
     let dir = repo.path();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_kantei"));
     cmd.current_dir(dir)
@@ -88,7 +92,8 @@ fn inference(repo: &TempRepo, command: &str, args: &[&str]) -> std::process::Out
     if !args.contains(&"--base") {
         cmd.args(["--base", "HEAD^"]);
     }
-    cmd.args(args).output().unwrap()
+    cmd.args(args);
+    cmd
 }
 
 fn invoke(repo: &TempRepo, args: &[&str]) -> std::process::Output {
@@ -1847,7 +1852,7 @@ fn private_transcript_preserves_the_actual_malformed_reply_and_report_without_ca
     assert_eq!(entries[0]["head_sha"], report["target"]["head_sha"]);
     let critic = entries
         .iter()
-        .find(|e| e["stage"] == "shard_critic_0")
+        .find(|e| e["stage"] == "shard_critic_0" && e["event"] == "response")
         .unwrap();
     assert_eq!(critic["source"], "provider");
     assert_eq!(
@@ -1863,6 +1868,94 @@ fn private_transcript_preserves_the_actual_malformed_reply_and_report_without_ca
     assert_eq!(existing.status.code(), Some(2));
     assert_eq!(read_transcript(&path), entries);
     assert!(take_requests(repo.path()).is_empty());
+}
+
+#[test]
+fn default_rollouts_record_the_contract_usage_and_malformed_answer_in_private_state() {
+    let repo = fixture(5);
+    let home = TempRepo::new("state-home");
+    let state = home.path().join("state");
+    fs::write(repo.path().join("bun"), r#"#!/bin/sh
+IFS= read -r request
+echo '{"type":"usage","usage":{"input_tokens":200,"input_tokens_details":{"cached_tokens":120},"output_tokens":8}}'
+echo '{"type":"result","text":"malformed fixture-openai-key","tool_calls":0}'
+"#).unwrap();
+
+    for command in ["run", "challenge"] {
+        let mut cmd = inference_command(&repo, command, &["--format", "json"]);
+        cmd.env("HOME", home.path());
+        let root = if command == "run" {
+            cmd.env("XDG_STATE_HOME", &state).arg("--no-cache");
+            state.clone()
+        } else {
+            cmd.env("XDG_STATE_HOME", "relative");
+            home.path().join(".local/state")
+        };
+        let dir = root.join("kantei/rollouts");
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let path = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        assert!(String::from_utf8_lossy(&output.stderr).contains(path.to_str().unwrap()));
+        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        let rows = read_transcript(&path);
+        assert_eq!(rows[0]["command"], command);
+        let request = rows
+            .iter()
+            .find(|r| {
+                r["event"] == "request"
+                    && r["response_schema"]["properties"]["candidates"].is_object()
+            })
+            .unwrap();
+        let stage = &request["stage"];
+        let turn = rows
+            .iter()
+            .find(|r| r["stage"] == *stage && r["event"] == "turn")
+            .unwrap();
+        assert_eq!(turn["input_tokens"], 200);
+        assert_eq!(turn["cached_input_tokens"], 120);
+        assert_eq!(turn["output_tokens"], 8);
+        assert!(
+            rows.iter()
+                .any(|r| r["stage"] == *stage && r["text"] == "malformed [REDACTED]")
+        );
+        assert_eq!(rows.last().unwrap()["report"], report);
+
+        assert_eq!(cmd.output().unwrap().status.code(), Some(3));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        assert_eq!(
+            cmd.arg("--no-transcript").output().unwrap().status.code(),
+            Some(3)
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    }
+}
+
+#[test]
+fn unavailable_state_does_not_fail_or_write_into_the_reviewed_checkout() {
+    let repo = fixture(5);
+    let outside = TempRepo::new("outside");
+    let alias = outside.path().join("state");
+    std::os::unix::fs::symlink(repo.path(), &alias).unwrap();
+    let mut cmd = inference_command(&repo, "run", &["--no-cache"]);
+    let output = cmd
+        .env("XDG_STATE_HOME", alias.join("new"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("outside"));
+    assert!(!repo.path().join("new").exists());
+
+    let path = outside.path().join("conflict.jsonl");
+    let conflict = cmd
+        .arg("--transcript")
+        .arg(&path)
+        .arg("--no-transcript")
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(!path.exists());
 }
 
 #[test]
