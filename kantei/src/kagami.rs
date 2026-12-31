@@ -321,12 +321,19 @@ pub struct TraceHopCitation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReachabilityCorroboration {
-    pub valid: bool,
-    pub hops_checked: usize,
-    pub symbols_corroborated: usize,
-    pub graph_links_confirmed: usize,
-    pub rejection_reason: Option<String>,
-    pub summary: String,
+    hops_checked: usize,
+    symbols_corroborated: usize,
+    graph_links_confirmed: usize,
+}
+
+impl fmt::Display for ReachabilityCorroboration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "[kagami corroboration: checked {} hop(s), {} symbol(s) verified on head, {} graph link(s) confirmed]",
+            self.hops_checked, self.symbols_corroborated, self.graph_links_confirmed
+        )
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -3219,46 +3226,35 @@ impl KagamiIndex {
         &self,
         evidence: &str,
         primary_file: &str,
-    ) -> ReachabilityCorroboration {
-        let Ok(head_idx) = self.resolve_ref(false) else {
-            return ReachabilityCorroboration {
-                valid: true,
-                hops_checked: 0,
-                symbols_corroborated: 0,
-                graph_links_confirmed: 0,
-                rejection_reason: None,
-                summary: "kagami head graph unavailable; skipped symbol corroboration".to_string(),
-            };
+        [first, last]: [usize; 2],
+    ) -> Result<ReachabilityCorroboration, String> {
+        let head_idx = self.resolve_ref(false)?;
+        if !head_idx.known_paths.contains(primary_file) {
+            return Err(format!(
+                "reported file '{primary_file}' does not exist at head"
+            ));
+        }
+        let line_count = |path: &str| {
+            head_idx
+                .trace_files
+                .get(path)
+                .map(|ext| ext.total_lines)
+                // Extractors use a minimum span of one even for empty files.
+                .filter(|&n| n > 1)
+                .or_else(|| git_blob_line_count(&self.inner.repo, &self.inner.head_sha, path))
+                .ok_or_else(|| format!("cannot check lines in '{path}' at head"))
         };
-
+        let primary_count = line_count(primary_file)?;
+        if first == 0 || first > last || last > primary_count {
+            return Err(format!(
+                "invalid reported range {primary_file}:{first}-{last} (file has {primary_count} lines at head)"
+            ));
+        }
         let hops = extract_trace_hops(evidence, &head_idx.known_paths);
         if hops.is_empty() {
-            let norm_primary = normalize_path(primary_file);
-            if !norm_primary.is_empty()
-                && !head_idx.known_paths.contains(&norm_primary)
-                && !head_idx.trace_files.contains_key(&norm_primary)
-            {
-                return ReachabilityCorroboration {
-                    valid: false,
-                    hops_checked: 0,
-                    symbols_corroborated: 0,
-                    graph_links_confirmed: 0,
-                    rejection_reason: Some(format!(
-                        "cited primary file '{}' does not exist at head",
-                        primary_file
-                    )),
-                    summary: String::new(),
-                };
-            }
-            return ReachabilityCorroboration {
-                valid: true,
-                hops_checked: 0,
-                symbols_corroborated: 0,
-                graph_links_confirmed: 0,
-                rejection_reason: None,
-                summary: String::new(),
-            };
+            return Err("reachability_trace has no source citations".to_owned());
         }
+        let mut primary_cited = false;
 
         let graph = &head_idx.graph;
         let mut syms_by_file: HashMap<&str, Vec<u32>> = HashMap::new();
@@ -3287,71 +3283,27 @@ impl KagamiIndex {
                 &syms_by_file,
             );
             let Some(resolved_file) = resolved_file_owned.as_deref() else {
-                return ReachabilityCorroboration {
-                    valid: false,
-                    hops_checked: resolved_hop_ids.len(),
-                    symbols_corroborated,
-                    graph_links_confirmed: 0,
-                    rejection_reason: Some(format!(
-                        "reachability_trace cites nonexistent file '{}' at head (hop: {})",
-                        hop.file, hop.raw
-                    )),
-                    summary: String::new(),
-                };
+                return Err(format!(
+                    "reachability_trace cites nonexistent file '{}' at head (hop: {})",
+                    hop.file, hop.raw
+                ));
             };
-
+            let primary = resolved_file == primary_file;
             let file_ext = head_idx.trace_files.get(resolved_file);
             if let Some(ln) = hop.line {
-                if ln == 0 {
-                    return ReachabilityCorroboration {
-                        valid: false,
-                        hops_checked: resolved_hop_ids.len(),
-                        symbols_corroborated,
-                        graph_links_confirmed: 0,
-                        rejection_reason: Some(format!(
-                            "reachability_trace cites invalid line 0 in '{}' (hop: {})",
-                            resolved_file, hop.raw
-                        )),
-                        summary: String::new(),
-                    };
+                let end = hop.end_line.unwrap_or(ln);
+                let total = if primary {
+                    primary_count
+                } else {
+                    line_count(resolved_file)?
+                };
+                if ln == 0 || ln > end || end > total {
+                    return Err(format!(
+                        "reachability_trace cites invalid or out-of-range line {resolved_file}:{ln}-{end} (file has {total} lines; hop: {})",
+                        hop.raw
+                    ));
                 }
-                if let Some(end_ln) = hop.end_line
-                    && end_ln < ln
-                {
-                    return ReachabilityCorroboration {
-                        valid: false,
-                        hops_checked: resolved_hop_ids.len(),
-                        symbols_corroborated,
-                        graph_links_confirmed: 0,
-                        rejection_reason: Some(format!(
-                            "reachability_trace cites inverted line range {}:{}-{} (hop: {})",
-                            resolved_file, ln, end_ln, hop.raw
-                        )),
-                        summary: String::new(),
-                    };
-                }
-                let total_lines = file_ext
-                    .map(|ext| ext.total_lines)
-                    .filter(|&n| n > 0)
-                    .or_else(|| {
-                        git_blob_line_count(&self.inner.repo, &self.inner.head_sha, resolved_file)
-                    });
-                if let Some(total) = total_lines {
-                    let check_ln = hop.end_line.unwrap_or(ln).max(ln);
-                    if check_ln > total {
-                        return ReachabilityCorroboration {
-                            valid: false,
-                            hops_checked: resolved_hop_ids.len(),
-                            symbols_corroborated,
-                            graph_links_confirmed: 0,
-                            rejection_reason: Some(format!(
-                                "reachability_trace cites out-of-range line {}:{} (file has {} lines; hop: {})",
-                                resolved_file, check_ln, total, hop.raw
-                            )),
-                            summary: String::new(),
-                        };
-                    }
-                }
+                primary_cited |= primary && ln <= last && end >= first;
             }
 
             let file_syms = syms_by_file
@@ -3360,11 +3312,12 @@ impl KagamiIndex {
                 .unwrap_or(&[]);
             let mut hop_ids = Vec::new();
             if let Some(ref sym_query) = hop.symbol {
-                if file_ext.is_some() && !is_markdown_path(resolved_file) {
-                    let cited_range = hop.line.map(|ln| {
-                        let hi = hop.end_line.unwrap_or(ln).max(ln);
-                        (ln, hi)
-                    });
+                // An ignored source has no graph, but we can still check the
+                // named identifier in the pinned blob.
+                if !is_markdown_path(resolved_file)
+                    && (file_ext.is_some() || detect_language(Path::new(resolved_file)).is_some())
+                {
+                    let cited_range = hop.line.map(|ln| (ln, hop.end_line.unwrap_or(ln)));
                     for &id in file_syms {
                         let s = &graph.symbols[id as usize];
                         if !symbol_matches_query(s, sym_query) {
@@ -3382,18 +3335,15 @@ impl KagamiIndex {
                     }
                     let mut matched = !hop_ids.is_empty();
                     let mut query_candidates: Vec<&str> = vec![sym_query.as_str()];
-                    if let Some(ext) = file_ext {
-                        for u in &ext.rust_uses {
-                            if u.local_name == *sym_query {
-                                query_candidates.push(u.target_path.as_str());
-                                if let Some(tail) = u.target_path.rsplit("::").next()
-                                    && !tail.is_empty()
-                                {
-                                    query_candidates.push(tail);
-                                }
+                    for u in file_ext.into_iter().flat_map(|ext| &ext.rust_uses) {
+                        if u.local_name == *sym_query {
+                            query_candidates.push(u.target_path.as_str());
+                            if let Some(tail) = u.target_path.rsplit("::").next() {
+                                query_candidates.push(tail);
                             }
                         }
                     }
+                    let mut bound_call = query_candidates.len() > 1;
                     if !matched && let Some(edge_indices) = edges_by_file.get(resolved_file) {
                         for &eidx in edge_indices {
                             let edge = &graph.edges[eidx];
@@ -3404,6 +3354,8 @@ impl KagamiIndex {
                             {
                                 continue;
                             }
+                            bound_call |=
+                                matches!(to_sym.kind, SymbolKind::Function | SymbolKind::Method);
                             let line_matches = match cited_range {
                                 None => true,
                                 Some((lo, hi)) => {
@@ -3424,43 +3376,62 @@ impl KagamiIndex {
                             }
                         }
                     }
-                    if !matched
-                        && let Some(ext) = file_ext
-                        && ext.rust_uses.iter().any(|u| {
-                            u.local_name == *sym_query || u.target_path.ends_with(sym_query)
-                        })
-                    {
-                        let enclosed_by_unrelated = cited_range.is_some_and(|(lo, hi)| {
-                            file_syms.iter().any(|&id| {
-                                let s = &graph.symbols[id as usize];
-                                !is_non_code_boundary_kind(s.kind)
-                                    && s.span.start_line <= lo
-                                    && s.span.end_line >= hi
-                            })
-                        });
-                        if !enclosed_by_unrelated {
-                            matched = true;
+                    if !matched {
+                        // Locals and fields without a resolved type need not have
+                        // graph nodes. Check the actual syntax at head, never a
+                        // substring, a comment or a different scope in the file.
+                        let (lo, mut hi) = cited_range.unwrap_or((1, usize::MAX));
+                        if hop.line.is_some() && hop.end_line.is_none() && !bound_call {
+                            // A single line may name the start of the enclosing
+                            // definition. Explicit ranges and known call sites
+                            // stay bound to their cited lines.
+                            hi = file_syms
+                                .iter()
+                                .map(|&id| &graph.symbols[id as usize])
+                                .filter(|s| {
+                                    s.span.start_line == lo && !is_non_code_boundary_kind(s.kind)
+                                })
+                                .map(|s| s.span.end_line)
+                                .min()
+                                .unwrap_or(lo);
                         }
+                        let local = git::read_blob_prefix(
+                            &self.inner.repo,
+                            &self.inner.head_sha,
+                            resolved_file,
+                            MAX_BLOB_BYTES,
+                        )
+                        .and_then(|(_, src)| {
+                            kagami::lang::identifier_line(
+                                resolved_file,
+                                &src,
+                                sym_query,
+                                &Span {
+                                    start_line: lo,
+                                    end_line: hi,
+                                },
+                                ParseControl {
+                                    cancel: None,
+                                    parse_timeout_micros: Some(MAX_PARSE_TIMEOUT_MICROS),
+                                },
+                            )
+                        });
+                        matched = local.is_some();
+                        primary_cited |=
+                            primary && local.is_some_and(|line| (first..=last).contains(&line));
                     }
                     if !matched {
                         let reason = match cited_range {
-                            Some((lo, _)) => format!(
-                                "reachability_trace cites symbol '{}' at {}:{} which does not match any definition or reference at that line (hop: {})",
-                                sym_query, resolved_file, lo, hop.raw
+                            Some((lo, hi)) => format!(
+                                "reachability_trace cites symbol '{sym_query}' without a matching definition, reference or identifier in {resolved_file}:{lo}-{hi} (hop: {})",
+                                hop.raw
                             ),
                             None => format!(
                                 "reachability_trace cites symbol '{}' not found in '{}' at head (hop: {})",
                                 sym_query, resolved_file, hop.raw
                             ),
                         };
-                        return ReachabilityCorroboration {
-                            valid: false,
-                            hops_checked: resolved_hop_ids.len(),
-                            symbols_corroborated,
-                            graph_links_confirmed: 0,
-                            rejection_reason: Some(reason),
-                            summary: String::new(),
-                        };
+                        return Err(reason);
                     }
                     symbols_corroborated += 1;
                 }
@@ -3478,10 +3449,25 @@ impl KagamiIndex {
                     symbols_corroborated += 1;
                 }
             }
-
+            // A named definition, with no line or its exact starting line,
+            // can stand for its body. Never widen a range or a nearby call.
+            if primary && hop.symbol.is_some() && hop.end_line.is_none() {
+                primary_cited |= hop_ids.iter().any(|&id| {
+                    let symbol = &graph.symbols[id as usize];
+                    symbol.file == primary_file
+                        && hop.line.is_none_or(|line| line == symbol.span.start_line)
+                        && symbol.span.start_line <= last
+                        && symbol.span.end_line >= first
+                });
+            }
             hop_ids.sort();
             hop_ids.dedup();
             resolved_hop_ids.push(hop_ids);
+        }
+        if !primary_cited {
+            return Err(format!(
+                "reachability_trace does not cover the reported location {primary_file}:{first}-{last} at head"
+            ));
         }
 
         let mut graph_links_confirmed = 0usize;
@@ -3505,18 +3491,11 @@ impl KagamiIndex {
             }
         }
 
-        let hops_checked = hops.len();
-        let summary = format!(
-            "[kagami corroboration: checked {hops_checked} hop(s), {symbols_corroborated} symbol(s) verified on head, {graph_links_confirmed} graph link(s) confirmed]"
-        );
-        ReachabilityCorroboration {
-            valid: true,
-            hops_checked,
+        Ok(ReachabilityCorroboration {
+            hops_checked: hops.len(),
             symbols_corroborated,
             graph_links_confirmed,
-            rejection_reason: None,
-            summary,
-        }
+        })
     }
 }
 
@@ -3729,50 +3708,6 @@ fn is_plausible_repo_path(raw: &str, require_known_ext: bool) -> bool {
 fn is_valid_symbol_token(raw: &str) -> bool {
     let s = raw.trim().trim_end_matches("()");
     if s.is_empty() || s.len() > 160 {
-        return false;
-    }
-    let lower = s.to_ascii_lowercase();
-    const STOPWORDS: &[&str] = &[
-        "at",
-        "in",
-        "on",
-        "to",
-        "by",
-        "of",
-        "or",
-        "and",
-        "the",
-        "from",
-        "via",
-        "into",
-        "with",
-        "when",
-        "where",
-        "then",
-        "see",
-        "line",
-        "lines",
-        "file",
-        "call",
-        "calls",
-        "caller",
-        "callee",
-        "hop",
-        "step",
-        "entry",
-        "entry_point",
-        "call_path",
-        "failing_state",
-        "state",
-        "path",
-        "head",
-        "base",
-        "error",
-        "panic",
-        "race",
-        "bug",
-    ];
-    if STOPWORDS.contains(&lower.as_str()) {
         return false;
     }
     let mut chars = s.chars().peekable();
@@ -4059,15 +3994,13 @@ fn find_identifier_mention_line(text: &str, needle: &str) -> Option<usize> {
 
 fn git_blob_line_count(repo: &Path, git_ref: &str, rel_path: &str) -> Option<usize> {
     let out = git::local_command(repo)
-        .args(["cat-file", "-p", &format!("{git_ref}:{rel_path}")])
+        .args(["cat-file", "blob", &format!("{git_ref}:{rel_path}")])
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let count = text.lines().count();
-    if count > 0 { Some(count) } else { None }
+    Some(String::from_utf8_lossy(&out.stdout).lines().count())
 }
 
 fn is_path_byte(b: u8) -> bool {
@@ -4164,7 +4097,7 @@ fn find_enclosing_quote_start(evidence: &str, pos: usize) -> Option<(usize, u8)>
 fn extract_trace_hops(evidence: &str, known_paths: &HashSet<String>) -> Vec<TraceHopCitation> {
     let bytes = evidence.as_bytes();
     let mut hops: Vec<TraceHopCitation> = Vec::new();
-    let mut seen: HashSet<(String, Option<usize>, Option<String>)> = HashSet::new();
+    let mut seen = HashSet::new();
     let mut i = 0usize;
 
     while i < bytes.len() {
@@ -4193,7 +4126,8 @@ fn extract_trace_hops(evidence: &str, known_paths: &HashSet<String>) -> Vec<Trac
                     if is_valid_symbol_token(sym_raw) {
                         let norm = normalize_path(raw_path);
                         let sym = Some(sym_raw.to_string());
-                        if !norm.is_empty() && seen.insert((norm.clone(), None, sym.clone())) {
+                        if !norm.is_empty() && seen.insert((norm.clone(), None, None, sym.clone()))
+                        {
                             hops.push(TraceHopCitation {
                                 raw: evidence[start..end].to_string(),
                                 file: norm,
@@ -4250,7 +4184,9 @@ fn extract_trace_hops(evidence: &str, known_paths: &HashSet<String>) -> Vec<Trac
                 // Look for an explicit symbol citation right after or right before file:line
                 let (symbol, final_end) = extract_adjacent_symbol(evidence, path_start, raw_end);
                 let norm = normalize_path(raw_path);
-                if !norm.is_empty() && seen.insert((norm.clone(), Some(line_num), symbol.clone())) {
+                if !norm.is_empty()
+                    && seen.insert((norm.clone(), Some(line_num), end_line, symbol.clone()))
+                {
                     hops.push(TraceHopCitation {
                         raw: evidence[path_start..final_end].trim().to_string(),
                         file: norm,
@@ -4299,7 +4235,10 @@ fn extract_adjacent_symbol(
 
     // Form B: file:line (Symbol) or file:line (`Symbol`)
     if let Some(after_open) = trimmed_tail.strip_prefix('(')
-        && let Some(close_idx) = after_open.find(')')
+        && let Some(close_idx) = after_open
+            .match_indices(')')
+            .map(|(idx, _)| idx)
+            .find(|&idx| !after_open[..idx].ends_with('('))
     {
         let inner = after_open[..close_idx].trim().trim_matches('`').trim();
         let cleaned = inner.trim_end_matches("()");
@@ -4371,6 +4310,10 @@ fn is_unambiguous_form_e_symbol(raw_tok: &str, was_backticked: bool) -> bool {
     }
     if was_backticked || has_parens {
         return true;
+    }
+    // Trace labels in prose are not implicitly cited identifiers.
+    if matches!(cand, "entry_point" | "call_path" | "failing_state") {
+        return false;
     }
     cand.contains("::")
         || cand.contains('.')
@@ -5952,22 +5895,24 @@ struct PreexistingDeadType {
             DEFAULT_KAGAMI_TIMEOUT,
         );
 
-        let config =
-            idx.corroborate_reachability_trace("go.mod:3 conflicts with go.mod:4", "go.mod");
-        assert!(config.valid && config.hops_checked == 2, "{config:?}");
+        let config = idx
+            .corroborate_reachability_trace("go.mod:3 conflicts with go.mod:4", "go.mod", [3, 4])
+            .unwrap();
+        assert_eq!(config.hops_checked, 2);
         assert!(
-            !idx.corroborate_reachability_trace("go.mod:42", "go.mod")
-                .valid
+            idx.corroborate_reachability_trace("go.mod:42", "go.mod", [3, 4])
+                .is_err()
         );
-        let ci = idx.corroborate_reachability_trace("Jenkinsfile:1", "Jenkinsfile");
-        assert!(ci.valid && ci.hops_checked == 1, "{ci:?}");
+        let ci = idx
+            .corroborate_reachability_trace("Jenkinsfile:1", "Jenkinsfile", [1, 1])
+            .unwrap();
+        assert_eq!(ci.hops_checked, 1);
 
         // 1. Valid multi-hop trace with real files, module-qualified symbol, and real symbols
         let ok = idx.corroborate_reachability_trace(
             "src/main.rs:3 (main) -> src/auth.rs:1-3 (crate::auth::verify_token) -> src/db.rs:1 (check_session) -> failing_state: session accepted",
-            "src/auth.rs",
-        );
-        assert!(ok.valid, "expected valid trace; got {ok:?}");
+            "src/auth.rs", [1, 1],
+        ).unwrap();
         assert_eq!(ok.hops_checked, 3);
         assert_eq!(ok.symbols_corroborated, 3);
         assert!(
@@ -5976,64 +5921,48 @@ struct PreexistingDeadType {
         );
 
         // 2. Hallucinated symbol inside an existing file must be rejected
-        let bad_sym = idx.corroborate_reachability_trace(
-            "src/main.rs:3 (main) -> src/auth.rs:1 (ghost_validator)",
-            "src/auth.rs",
-        );
-        assert!(!bad_sym.valid, "hallucinated symbol must fail");
+        let bad_sym = idx
+            .corroborate_reachability_trace(
+                "src/main.rs:3 (main) -> src/auth.rs:1 (ghost_validator)",
+                "src/auth.rs",
+                [1, 1],
+            )
+            .unwrap_err();
         assert!(
-            bad_sym
-                .rejection_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("ghost_validator") && r.contains("src/auth.rs")),
-            "got {bad_sym:?}"
+            bad_sym.contains("ghost_validator") && bad_sym.contains("src/auth.rs"),
+            "{bad_sym}"
         );
 
         // 3. Hallucinated file must be rejected
-        let bad_file = idx.corroborate_reachability_trace(
-            "src/main.rs:3 (main) -> src/nonexistent.rs:10 (verify_token)",
-            "src/auth.rs",
-        );
-        assert!(!bad_file.valid, "hallucinated file must fail");
-        assert!(
-            bad_file
-                .rejection_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("src/nonexistent.rs")),
-            "got {bad_file:?}"
-        );
+        let bad_file = idx
+            .corroborate_reachability_trace(
+                "src/main.rs:3 (main) -> src/nonexistent.rs:10 (verify_token)",
+                "src/auth.rs",
+                [1, 1],
+            )
+            .unwrap_err();
+        assert!(bad_file.contains("src/nonexistent.rs"), "{bad_file}");
 
         // 4. Out-of-range line number must be rejected
-        let bad_line =
-            idx.corroborate_reachability_trace("src/auth.rs:999 (verify_token)", "src/auth.rs");
-        assert!(!bad_line.valid, "out-of-range line must fail");
-        assert!(
-            bad_line
-                .rejection_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("out-of-range line")),
-            "got {bad_line:?}"
-        );
+        let bad_line = idx
+            .corroborate_reachability_trace("src/auth.rs:999 (verify_token)", "src/auth.rs", [1, 1])
+            .unwrap_err();
+        assert!(bad_line.contains("out-of-range line"), "{bad_line}");
 
         // 5. Non-kagami CI workflow file + parenthesized English prose must NOT false-reject
-        let ci_ok = idx.corroborate_reachability_trace(
+        idx.corroborate_reachability_trace(
             ".github/workflows/ci.yml:1 (missing permissions block) -> workflow runs with write-all",
-            ".github/workflows/ci.yml",
-        );
-        assert!(
-            ci_ok.valid,
-            "valid non-kagami CI hop must not false-reject; got {ci_ok:?}"
-        );
+            ".github/workflows/ci.yml", [1,1],
+        ).unwrap();
 
         // 6. Multi-byte UTF-8 punctuation/arrows immediately after symbol citations must never panic
-        let unicode_ok = idx.corroborate_reachability_trace(
-            "src/main.rs::main→src/auth.rs::verify_token—src/db.rs:1 (check_session)",
-            "src/auth.rs",
-        );
-        assert!(
-            unicode_ok.valid,
-            "unicode arrow after symbol must succeed; got {unicode_ok:?}"
-        );
+        let unicode_ok = idx
+            .corroborate_reachability_trace(
+                "src/main.rs::main→src/auth.rs::verify_token—src/db.rs:1 (check_session)",
+                "src/auth.rs",
+                [1, 1],
+            )
+            .unwrap();
         assert_eq!(unicode_ok.hops_checked, 3);
         assert_eq!(unicode_ok.symbols_corroborated, 3);
 
@@ -6041,8 +5970,9 @@ struct PreexistingDeadType {
         let ci_bad_line = idx.corroborate_reachability_trace(
             ".github/workflows/ci.yml:99 (missing permissions)",
             ".github/workflows/ci.yml",
+            [1, 1],
         );
-        assert!(!ci_bad_line.valid, "out-of-range workflow line must fail");
+        assert!(ci_bad_line.is_err(), "out-of-range workflow line must fail");
     }
 
     #[test]
@@ -6141,9 +6071,9 @@ struct PreexistingDeadType {
 
         // Symbol cited at an unrelated line in the same file must be rejected
         let mismatched_line =
-            idx.corroborate_reachability_trace("src/parser.rs:4 (finish)", "src/parser.rs");
+            idx.corroborate_reachability_trace("src/parser.rs:4 (finish)", "src/parser.rs", [4, 4]);
         assert!(
-            !mismatched_line.valid,
+            mismatched_line.is_err(),
             "symbol at unrelated line must be rejected; got {mismatched_line:?}"
         );
 
@@ -6151,38 +6081,42 @@ struct PreexistingDeadType {
         let alias_ok = idx.corroborate_reachability_trace(
             "src/parser.rs:8 (send_request) -> src/wire.rs:1 (dispatch_wire)",
             "src/parser.rs",
+            [8, 8],
         );
         assert!(
-            alias_ok.valid,
+            alias_ok.is_ok(),
             "aliased call at call-site line must corroborate; got {alias_ok:?}"
         );
 
         // Same alias cited far from its actual call site inside the same caller MUST be rejected
-        let alias_wrong_line =
-            idx.corroborate_reachability_trace("src/parser.rs:3 (send_request)", "src/parser.rs");
+        let alias_wrong_line = idx.corroborate_reachability_trace(
+            "src/parser.rs:3 (send_request)",
+            "src/parser.rs",
+            [3, 3],
+        );
         assert!(
-            !alias_wrong_line.valid,
+            alias_wrong_line.is_err(),
             "alias cited at wrong line in caller must be rejected; got {alias_wrong_line:?}"
         );
 
         // Bracketed `[file:line]`, backticked path with spaces, and quoted multi-hop call chain must all pass
-        let delimited_ok = idx.corroborate_reachability_trace(
-            "dispatch [src/parser.rs:3] -> `src/ui views/view.ts:1` (render)",
-            "src/parser.rs",
-        );
-        assert!(
-            delimited_ok.valid,
-            "bracketed and quoted space paths must corroborate; got {delimited_ok:?}"
-        );
+        let delimited_ok = idx
+            .corroborate_reachability_trace(
+                "dispatch [src/parser.rs:3] -> `src/ui views/view.ts:1` (render)",
+                "src/parser.rs",
+                [3, 3],
+            )
+            .unwrap();
         assert_eq!(delimited_ok.hops_checked, 2);
         assert_eq!(delimited_ok.symbols_corroborated, 2);
 
         let quoted_chain_ok = idx
-            .corroborate_reachability_trace("`src/parser.rs:3 -> src/wire.rs:1`", "src/parser.rs");
-        assert!(
-            quoted_chain_ok.valid,
-            "backticked multi-hop chain must tokenize each hop; got {quoted_chain_ok:?}"
-        );
+            .corroborate_reachability_trace(
+                "`src/parser.rs:3 -> src/wire.rs:1`",
+                "src/parser.rs",
+                [3, 3],
+            )
+            .unwrap();
         assert_eq!(quoted_chain_ok.hops_checked, 2);
     }
 
@@ -6800,29 +6734,21 @@ struct PreexistingDeadType {
             parsed_hops.iter().all(|h| h.symbol.is_none()),
             "prose words must not be parsed as symbols: {parsed_hops:?}"
         );
-        let corr = idx.corroborate_reachability_trace(prose_trace, "pkg/net/server_control.go");
-        assert!(
-            corr.valid,
-            "prose words must not fail symbol corroboration: {:?}",
-            corr.rejection_reason
-        );
+        idx.corroborate_reachability_trace(prose_trace, "pkg/net/server_control.go", [3, 3])
+            .unwrap();
 
         // Unambiguous basename resolves to pkg/net/server_control.go and corroborates real camelCase symbol
         let basename_trace = "handleConnection (server_control.go:3) leaks socket";
-        let corr_base =
-            idx.corroborate_reachability_trace(basename_trace, "pkg/net/server_control.go");
-        assert!(
-            corr_base.valid,
-            "unambiguous basename should resolve: {:?}",
-            corr_base.rejection_reason
-        );
+        let corr_base = idx
+            .corroborate_reachability_trace(basename_trace, "pkg/net/server_control.go", [3, 3])
+            .unwrap();
         assert_eq!(corr_base.symbols_corroborated, 1);
 
         // Ambiguous basename (pkg/a/app.rs and pkg/b/app.rs) must still be rejected
         let ambig_trace = "run_a (app.rs:1) fails";
-        let corr_ambig = idx.corroborate_reachability_trace(ambig_trace, "pkg/a/app.rs");
+        let corr_ambig = idx.corroborate_reachability_trace(ambig_trace, "pkg/a/app.rs", [1, 1]);
         assert!(
-            !corr_ambig.valid,
+            corr_ambig.is_err(),
             "ambiguous basename must not silently resolve"
         );
     }

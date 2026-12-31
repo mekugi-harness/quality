@@ -355,7 +355,7 @@ This schema and its verdict rules apply to `kantei run` under [ADR-0004](ADR-000
     {
       "id": "R-001",
       "summary": "Dropped candidate finding",
-      "rejection_reason": "unreachable | already_enforced_at_boundary | intentional_pr_scope | contradicts_prior_round | unverified_repro | banned_category | complexity_not_justified"
+      "rejection_reason": "unreachable | already_enforced_at_boundary | intentional_pr_scope | contradicts_prior_round | unverified_trace | banned_category | complexity_not_justified"
     }
   ],
   "approach_findings": [],
@@ -446,7 +446,16 @@ The advisory critic adds semantic simplifications and concrete project
 rule violations (`advisory_critic`). Its response cannot relabel
 deterministic rows. Failed or missing responses leave them intact.
 
-- **No proof, no block:** Any finding lacking a corroborated `reachability_trace` against the pinned `head_sha` tree and Kagami graph is forbidden from appearing in `blocking_findings`.
+- **No proof, no block:** A blocker needs a `reachability_trace`
+  corroborated against the pinned head and Kagami graph. At least
+  one hop must cover the reported location. For removed code, report
+  a surviving affected caller or contract, not a deleted span. Cite
+  `path:line (symbol)` or `path:start-end (symbol)`. For a local
+  identifier that the graph cannot resolve, Kantei can check the
+  identifier token in the cited source range. A single line at the
+  start of a definition can stand for its span. This check does not
+  create new graph edges. Uncorroborated traces are rejected with
+  `unverified_trace`.
 - **Non-blocking channel isolation:** `doc_and_wording_findings`, `perf_findings`, `test_quality_findings`, and `bloat_candidates` are non-blocking channels and must not flip `verdict` to `blocking`. Severe algorithmic/OOM/blocking cliffs remain in `blocking_findings` (`category: "performance_cliff"`); moderate hot-path inefficiencies go to `perf_findings` (entries whose `file` does not exist at `head_sha` or `base_sha` or whose `hot_path` is empty are dropped); tautological, change-detector, redundant, or unnecessarily slow tests go to `test_quality_findings` (entries whose `file` does not exist at `head_sha` or `base_sha`, whose `test_name` or `summary` is empty, or whose `kind` is unrecognized are dropped). Cold-path micro-optimizations and bloat-inducing hacks are prohibited.
 - **Anti-ping-pong invariant:** Any candidate finding that contradicts an entry in `--decision-log` must be rejected with `contradicts_prior_round` unless the underlying requirement explicitly changed.
 - **Repeated rounds:** Three consecutive rounds reporting findings on the

@@ -26,6 +26,12 @@ local control flow.
 Give a concrete `entry_point -> call_path -> failing_state` trace in
 `evidence`. Verify each hop at head. Cite its symbol and full
 repository-relative `path:line` every time, including repeated paths.
+For a literal, such as a parser's node name in a string, cite the
+enclosing function as the symbol and describe the literal in prose.
+Use `path:start-end (identifier)` when a local binding or field needs
+more context. Include the actual use in the range. At least one hop
+must point to the candidate's file and overlap its reported lines on
+head. If that location cannot be verified, reject with `unverified_trace`.
 
 A concise manual reproduction sketch may help in `notes`. It is not
 proof. Never execute a test or claim to have run one.

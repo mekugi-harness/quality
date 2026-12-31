@@ -121,7 +121,7 @@ pub fn falsifier_schema() -> Value {
         "required": ["decision", "rejection_reason", "notes", "proof_type", "evidence"],
         "properties": {
             "decision": { "type": "string", "enum": ["survived", "rejected"] },
-            "rejection_reason": { "type": "string", "enum": ["", "unreachable", "already_enforced_at_boundary", "intentional_pr_scope", "contradicts_prior_round", "unverified_repro", "banned_category", "complexity_not_justified"] },
+            "rejection_reason": { "type": "string", "enum": ["", "unreachable", "already_enforced_at_boundary", "intentional_pr_scope", "contradicts_prior_round", "unverified_trace", "banned_category", "complexity_not_justified"] },
             "notes": { "type": "string" },
             "proof_type": { "type": "string", "enum": ["", "reachability_trace"] },
             "evidence": { "type": "string" }

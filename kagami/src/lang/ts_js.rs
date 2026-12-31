@@ -451,11 +451,20 @@ pub(crate) enum TemplateExprKind {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct TemplateExpr {
+pub(crate) struct TemplateExpr<'src> {
     pub(crate) line: usize,
     pub(crate) kind: TemplateExprKind,
-    pub(crate) code: String,
+    pub(crate) code: &'src str,
     pub(crate) shadowed: HashSet<String>,
+}
+
+impl TemplateExprKind {
+    pub(super) fn wrap(self, code: &str) -> String {
+        match self {
+            Self::Expr => format!("({code});"),
+            Self::ConstDecl => format!("const {code};"),
+        }
+    }
 }
 
 pub(crate) fn collect_svelte_script_context(
@@ -489,7 +498,7 @@ pub(crate) fn collect_svelte_script_context(
 
 pub(crate) fn extract_template_exprs(
     comp_id: &str,
-    exprs: &[TemplateExpr],
+    exprs: &[TemplateExpr<'_>],
     ctx: &TsRefContext,
     refs: &mut Vec<RawRef>,
     bridges: &mut Vec<BridgeHint>,
@@ -508,10 +517,7 @@ pub(crate) fn extract_template_exprs(
         if trimmed.is_empty() {
             continue;
         }
-        let wrapped = match expr.kind {
-            TemplateExprKind::Expr => format!("({});", trimmed),
-            TemplateExprKind::ConstDecl => format!("const {};", trimmed),
-        };
+        let wrapped = expr.kind.wrap(trimmed);
         let tree = match parse_with_control(&mut parser, &wrapped, control) {
             Ok(tree) => tree,
             Err(crate::lang::ParseFailure::Cancelled) => return Err(CancelledError.into()),

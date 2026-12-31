@@ -465,35 +465,16 @@ fn build_xbound_prefix(
 }
 
 fn verify_reachability_trace(
-    repo: &Path,
-    base_sha: &str,
-    head_sha: &str,
     cand_file: &str,
+    lines: [usize; 2],
     raw_evidence: &str,
     kagami: &KagamiIndex,
 ) -> Result<FindingProof, String> {
-    if !git::file_exists_at_ref(repo, head_sha, cand_file)
-        && !git::file_exists_at_ref(repo, base_sha, cand_file)
-    {
-        return Err(format!(
-            "cited file {cand_file} does not exist at base or head"
-        ));
-    }
-    let corr = kagami.corroborate_reachability_trace(raw_evidence, cand_file);
-    if !corr.valid || corr.hops_checked == 0 {
-        return Err(corr.rejection_reason.unwrap_or_else(|| {
-            "reachability_trace has no corroborated source citations".to_string()
-        }));
-    }
-    let evidence = if corr.summary.is_empty() {
-        raw_evidence.to_string()
-    } else {
-        format!("{}\n{}", raw_evidence.trim_end(), corr.summary)
-    };
+    let corr = kagami.corroborate_reachability_trace(raw_evidence, cand_file, lines)?;
     Ok(FindingProof {
         proof_type: "reachability_trace".to_string(),
         verified: true,
-        evidence,
+        evidence: format!("{}\n{corr}", raw_evidence.trim_end()),
     })
 }
 
@@ -2084,7 +2065,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                 id: String::new(),
                                 file: cand.file,
                                 summary: cand.summary,
-                                rejection_reason: "unverified_repro".to_string(),
+                                rejection_reason: "unverified_trace".to_string(),
                                 notes: format!("Falsifier semaphore closed: {e}"),
                             }),
                             had_stage_error: true,
@@ -2105,7 +2086,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                 id: String::new(),
                                 file: cand.file,
                                 summary: cand.summary,
-                                rejection_reason: "unverified_repro".to_string(),
+                                rejection_reason: "unverified_trace".to_string(),
                                 notes: format!("LLM semaphore closed: {e}"),
                             }),
                             had_stage_error: true,
@@ -2180,7 +2161,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                             id: String::new(),
                             file: cand.file,
                             summary: cand.summary,
-                            rejection_reason: "unverified_repro".to_string(),
+                            rejection_reason: "unverified_trace".to_string(),
                             notes: format!("Falsifier stage error: {e}"),
                         }),
                         had_stage_error: true,
@@ -2208,7 +2189,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                             id: String::new(),
                             file: cand.file,
                             summary: cand.summary,
-                            rejection_reason: "unverified_repro".to_string(),
+                            rejection_reason: "unverified_trace".to_string(),
                             notes: format!("Invalid falsifier JSON: {e}"),
                         }),
                         had_stage_error: true,
@@ -2259,27 +2240,25 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 ));
             }
             let proof = match verify_reachability_trace(
-                &rctx.repo,
-                &rctx.base_sha,
-                &rctx.head_sha,
                 &cand.file,
+                cand.lines,
                 &parsed.evidence,
                 &rctx.kagami,
             ) {
                 Ok(proof) => proof,
                 Err(reason_note) => {
-                return FalsifierTaskOutput {
-                    cand_idx,
-                    result: FalsifierResult::Rejected(RejectedFinding {
-                        id: String::new(),
-                        file: cand.file,
-                        summary: cand.summary,
-                        rejection_reason: "unverified_repro".to_string(),
-                        notes: reason_note,
-                    }),
-                    had_stage_error: task_err,
-                    diagnostics: task_diags,
-                };
+                    return FalsifierTaskOutput {
+                        cand_idx,
+                        result: FalsifierResult::Rejected(RejectedFinding {
+                            id: String::new(),
+                            file: cand.file,
+                            summary: cand.summary,
+                            rejection_reason: "unverified_trace".to_string(),
+                            notes: reason_note,
+                        }),
+                        had_stage_error: task_err,
+                        diagnostics: task_diags,
+                    };
                 }
             };
 
@@ -2862,9 +2841,7 @@ mod tests {
             DEFAULT_KAGAMI_TIMEOUT,
         );
 
-        let verify = |trace: &str| {
-            verify_reachability_trace(&dir, &head_sha, &head_sha, "src/auth.rs", trace, &kagami)
-        };
+        let verify = |trace: &str| verify_reachability_trace("src/auth.rs", [1, 1], trace, &kagami);
         let proof =
             verify("src/main.rs:2 (main) -> src/auth.rs:1 (check_req) -> auth bypassed").unwrap();
         assert!(proof.verified);

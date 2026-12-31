@@ -3299,6 +3299,7 @@ export { Root, Root as Card, Unused };
 </script>
 
 <!-- {@attach commentedOutFn} -->
+<!-- <script>commentedOutFn()</script> -->
 <Card.Root heading={live ? "Thinking" : thought("hi")} aria-label="Item {formatLabel('x')}">
   <div {@attach fences("html")} {@attach measureHook} use:followBottom use:atomicInput={() => ({ items })} transition:fadeAnim|global {onKeyDown}>
     {@html renderHtml()}

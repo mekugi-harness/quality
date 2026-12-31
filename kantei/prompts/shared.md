@@ -17,6 +17,8 @@ never block. Only genuine correctness, contract or security defects
 with proof can block a review. In blocking candidates, reserve
 `contract_regression` for behavior that worked on base. For an unmet
 new requirement use `correctness` unless a more specific category fits.
+Report a blocker at a real file and line range on head. When code was
+deleted, point to a remaining caller or contract that now fails.
 
 ## Reading the pinned snapshots
 

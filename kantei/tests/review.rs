@@ -1769,12 +1769,21 @@ IFS= read -r request
 printf '%s\n' "$request" > "$HOME/request-$$"
 case "$request" in
   *Candidate\ \#0:*) cat "$HOME/decision"; exit;;
-  *ACTIVE\ STAGE:\ BLOCKING*)
-    printf '%s\n' '{"type":"result","text":"{\"candidates\":[{\"file\":\"one.rs\",\"lines\":[1,1],\"channel\":\"cross_file_contract\",\"category\":\"logic\",\"severity\":\"high\",\"summary\":\"wrong result\",\"initial_evidence\":\"caller\"}]}","tool_calls":0}';;
+  *ACTIVE\ STAGE:\ BLOCKING*) cat "$HOME/candidates";;
   *) printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[],\"doc_and_wording_findings\":[],\"perf_findings\":[],\"test_quality_findings\":[]}","tool_calls":0}';;
 esac
 "#).unwrap();
+    set_candidate(&repo, [1, 1]);
     repo
+}
+
+fn set_candidate(repo: &TempRepo, lines: [usize; 2]) {
+    let response = json!({"candidates":[{
+        "file":"one.rs", "lines":lines, "channel":"cross_file_contract", "category":"logic",
+        "severity":"high", "summary":"wrong result", "initial_evidence":"caller"
+    }]});
+    let event = json!({"type":"result","text":response.to_string(),"tool_calls":0});
+    fs::write(repo.path().join("candidates"), format!("{event}\n")).unwrap();
 }
 
 fn decide(repo: &TempRepo, response: Value, args: &[&str], exit: i32) -> Value {
@@ -1811,6 +1820,235 @@ fn falsifier_gets_its_role_and_rules_without_critic_roles() {
 }
 
 #[test]
+fn verified_trace_must_cover_a_real_head_location() {
+    let repo = candidate_fixture();
+    for (lines, evidence) in [
+        ([90, 91], "driver.rs:2 (main)"),
+        ([1, 22], "one.rs:1 (total)"),
+        ([0, 1], "one.rs:1 (total)"),
+        ([2, 1], "one.rs:1-2 (total)"),
+        ([1, 1], "driver.rs:2 (main)"),
+        ([1, 1], "one.rs:12 (EXPECTED_RESULT_10)"),
+        ([1, 1], "one.rs:1 (state)"),
+        ([1, 1], "one.rs:1 `path`"),
+        ([1, 1], "one.rs:1::error"),
+        ([1, 1], "one.rs:1 (error())"),
+    ] {
+        set_candidate(&repo, lines);
+        let mut proof = trace_proof();
+        proof["evidence"] = json!(evidence);
+        let report = decide(&repo, proof, &["--no-cache"], 0);
+        assert_eq!(
+            report["rejected_findings"][0]["rejection_reason"], "unverified_trace",
+            "{lines:?} {evidence}"
+        );
+    }
+    // A blocker caused by deletion must be reported on a surviving caller.
+    run_git(repo.path(), &["rm", "one.rs"]);
+    run_git(repo.path(), &["commit", "-m", "drop implementation"]);
+    let mut proof = trace_proof();
+    proof["evidence"] = json!("driver.rs:2 (main)");
+    let report = decide(&repo, proof, &["--no-cache"], 0);
+    assert_eq!(
+        report["rejected_findings"][0]["rejection_reason"],
+        "unverified_trace"
+    );
+}
+
+#[test]
+fn trace_checks_local_fields_and_bindings_in_the_pinned_span() {
+    let repo = candidate_fixture();
+    let dir = repo.path();
+    write_files(
+        dir,
+        &[(
+            "one.rs",
+            concat!(
+                "pub fn total() -> u32 {\n",
+                "    let row = client::current();\n",
+                "    let hint = \"cache_key\";\n",
+                "    // wrong_name\n",
+                "    let file_path_hint = hint.len();\n",
+                "    let byte_count = row\n",
+                "        .file_path.len();\n",
+                "    (file_path_hint + byte_count) as u32\n",
+                "}\n",
+                "fn other() { let unrelated = 0; }\n",
+            ),
+        )],
+    );
+    run_git(dir, &["commit", "-am", "count path bytes"]);
+    write_files(
+        dir,
+        &[("one.rs", "pub fn total() { let wrong_name = 0; }\n")],
+    );
+    let check = |evidence: &str, exit| {
+        let mut proof = trace_proof();
+        proof["evidence"] = json!(format!(
+            "driver.rs:2 (main) -> one.rs:1 (total) -> {evidence} -> wrong result"
+        ));
+        decide(&repo, proof, &["--no-cache"], exit)
+    };
+    for citation in [
+        "one.rs:1-9 (file_path)",
+        "one.rs:1 (file_path)",
+        "one.rs:L6-L7 (row.file_path)",
+        "one.rs:6 (byte_count)",
+    ] {
+        let report = check(citation, 1);
+        assert_eq!(
+            report["blocking_findings"][0]["proof"]["verified"], true,
+            "{citation}"
+        );
+    }
+    for citation in [
+        "one.rs:1-5 (file_path)",
+        "one.rs:1-9 (wrong_name)",
+        "one.rs:1-9 (cache_key)",
+        "one.rs:1-9 (unrelated)",
+        "one.rs:6-7 (other.file_path)",
+        "one.rs:7 (row.file_path)",
+        "one.rs:1-9 (file_path) -> one.rs:1-90 (file_path)",
+    ] {
+        let report = check(citation, 0);
+        assert_eq!(
+            report["rejected_findings"][0]["rejection_reason"], "unverified_trace",
+            "{citation}"
+        );
+    }
+}
+
+#[test]
+fn trace_allows_named_definition_start_but_not_other_nonoverlapping_lines() {
+    let repo = candidate_fixture();
+    let dir = repo.path();
+    write_files(
+        dir,
+        &[(
+            "one.rs",
+            concat!(
+                "pub fn total() -> u32 {\n",
+                "    let row = current();\n",
+                "    row.file_count\n",
+                "}\n",
+                "fn other() {}\n",
+            ),
+        )],
+    );
+    run_git(dir, &["commit", "-am", "use the current count"]);
+    set_candidate(&repo, [3, 3]);
+    for (citation, exit) in [
+        ("one.rs:1 (total)", 1),
+        ("one.rs:1 (row.file_count)", 1),
+        ("one.rs:1-2 (total)", 0),
+        ("one.rs:2 (total)", 0),
+        ("one.rs:1", 0),
+        ("one.rs:5 (other)", 0),
+    ] {
+        let mut proof = trace_proof();
+        proof["evidence"] = json!(citation);
+        decide(&repo, proof, &["--no-cache"], exit);
+    }
+}
+
+#[test]
+fn trace_checks_svelte_script_and_template_expressions_outside_the_graph() {
+    let repo = candidate_fixture();
+    let dir = repo.path();
+    write_files(
+        dir,
+        &[
+            (".kagami.toml", "ignore = ['Row.svelte']\n"),
+            (
+                "Row.svelte",
+                concat!(
+                    "<script lang=\"ts\">\n",
+                    "  const value: number = row.count;\n",
+                    "  const label = 'row.title';\n",
+                    "</script>\n",
+                    "<!-- <script>row.old</script> -->\n",
+                    "<div title=\"{row.title}\">row.description {\n",
+                    "  row\n",
+                    "    .detail}</div>\n",
+                    "<style> .row { color:green } </style>\n",
+                    "<div title=\"<script>row.tip</script>\"></div>\n",
+                    "{#each rows as row (row.key)}<b>{row.name}</b>{/each}\n",
+                ),
+            ),
+        ],
+    );
+    run_git(dir, &["add", ".kagami.toml", "Row.svelte"]);
+    run_git(dir, &["commit", "-m", "show a row"]);
+    for (citation, exit) in [
+        ("2 (row.count)", 1),
+        ("6 (row.title)", 1),
+        ("7-8 (row.detail)", 1),
+        ("8 (row.detail)", 0),
+        ("3 (row.title)", 0),
+        ("5 (row.old)", 0),
+        ("6 (row.description)", 0),
+        ("9 (color)", 0),
+        ("10 (row.tip)", 0),
+        ("11 (row.key)", 1),
+        ("11 (row.name)", 1),
+    ] {
+        let mut proof = trace_proof();
+        proof["evidence"] = json!(format!("Row.svelte:{citation} -> one.rs:1 (total)"));
+        decide(&repo, proof, &["--no-cache"], exit);
+    }
+}
+
+#[test]
+fn trace_verifies_symbols_even_when_kagami_ignores_the_source() {
+    let repo = candidate_fixture();
+    let dir = repo.path();
+    write_files(
+        dir,
+        &[
+            (".kagami.toml", "ignore = ['one.rs']\n"),
+            ("one.rs", "pub fn total() -> u32 { row.state }\n"),
+        ],
+    );
+    run_git(dir, &["add", ".kagami.toml", "one.rs"]);
+    run_git(dir, &["commit", "-m", "exclude generated code from graph"]);
+    for (field, exit) in [("row.missing", 0), ("row.state", 1)] {
+        let mut proof = trace_proof();
+        proof["evidence"] = json!(format!("driver.rs:2 (main) -> one.rs:1 ({field})"));
+        decide(&repo, proof, &["--no-cache"], exit);
+    }
+}
+
+#[test]
+fn trace_verifies_qualified_uses_in_rust_macros() {
+    let repo = candidate_fixture();
+    let dir = repo.path();
+    write_files(
+        dir,
+        &[(
+            "one.rs",
+            concat!(
+                "pub fn total() {\n",
+                "    println!(\"other.proof.verified {}\", f.proof\n",
+                "        .verified);\n",
+                "}\n",
+            ),
+        )],
+    );
+    run_git(dir, &["commit", "-am", "log proof status"]);
+    set_candidate(&repo, [3, 3]);
+    for (citation, exit) in [
+        ("one.rs:2-3 (f.proof.verified)", 1),
+        ("one.rs:3 (f.proof.verified)", 0),
+        ("one.rs:2-3 (other.proof.verified)", 0),
+        ("one.rs:2-3 (proof.verified)", 0),
+    ] {
+        let mut proof = trace_proof();
+        proof["evidence"] = json!(citation);
+        decide(&repo, proof, &["--no-cache"], exit);
+    }
+}
+
+#[test]
 fn sparse_falsifier_responses_keep_their_verdicts() {
     let repo = candidate_fixture();
     let decide = |response, args: &[&str], exit| decide(&repo, response, args, exit);
@@ -1843,7 +2081,7 @@ fn sparse_falsifier_responses_keep_their_verdicts() {
     );
     assert_eq!(
         uncited["rejected_findings"][0]["rejection_reason"],
-        "unverified_repro"
+        "unverified_trace"
     );
 
     let invalid = decide(

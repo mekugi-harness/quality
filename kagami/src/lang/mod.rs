@@ -186,8 +186,13 @@ pub(crate) fn parse_failure_to_anyhow(
     }
 }
 
-fn syntax_tree(rel_path: &str, src: &str, control: ParseControl<'_>) -> Option<Tree> {
-    let grammar = match crate::walker::detect_language(std::path::Path::new(rel_path))? {
+fn syntax_tree(
+    lang: Language,
+    rel_path: &str,
+    src: &str,
+    control: ParseControl<'_>,
+) -> Option<Tree> {
+    let grammar = match lang {
         Language::Go => tree_sitter_go::LANGUAGE,
         Language::Rust => tree_sitter_rust::LANGUAGE,
         Language::TypeScript if ts_js::path_is_tsx(rel_path) => {
@@ -205,6 +210,78 @@ fn syntax_tree(rel_path: &str, src: &str, control: ParseControl<'_>) -> Option<T
     let mut parser = Parser::new();
     parser.set_language(&grammar.into()).ok()?;
     parse_with_control(&mut parser, src, control).ok()
+}
+
+/// Find an exact identifier in an inclusive, one-based source span.
+/// This looks at syntax, not graph resolution: locals and fields can be
+/// present even when their type or declaration lives outside the graph.
+/// No match is returned for unsupported grammars or an interrupted parse.
+pub fn identifier_line(
+    rel_path: &str,
+    src: &str,
+    query: &str,
+    span: &Span,
+    control: ParseControl<'_>,
+) -> Option<usize> {
+    let name = query.rsplit([':', '.']).next().filter(|s| !s.is_empty())?;
+    if !src.contains(name) || control.is_cancelled() {
+        return None;
+    }
+    let lang = crate::walker::detect_language(std::path::Path::new(rel_path))?;
+    let projected;
+    let (lang, src) = if lang == Language::Svelte {
+        projected = svelte::typescript_source(rel_path, src, control)?;
+        (Language::TypeScript, projected.as_str())
+    } else {
+        (lang, src)
+    };
+    let tree = syntax_tree(lang, rel_path, src, control)?;
+    src.match_indices(name).find_map(|(start, _)| {
+        let end = start + name.len();
+        let mut node = tree.root_node().descendant_for_byte_range(start, end)?;
+        let line = node.start_position().row + 1;
+        let kind = node.kind();
+        if node.byte_range() != (start..end)
+            || !(span.start_line..=span.end_line).contains(&line)
+            || !(kind.ends_with("identifier")
+                || matches!(
+                    kind,
+                    "shorthand_property_identifier_pattern" | "name" | "variable_name"
+                ))
+        {
+            return None;
+        }
+        if name == query {
+            return Some(line);
+        }
+        // A formatted receiver can span several lines. In a Rust macro the
+        // access is a chain of sibling tokens, not a field expression.
+        let matches = |start: Node<'_>| {
+            start.start_position().row + 1 >= span.start_line
+                && src[start.start_byte()..end]
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .eq(query.chars())
+        };
+        let parent = node.parent()?;
+        if parent.kind() == "token_tree" {
+            while let Some(op) = node
+                .prev_sibling()
+                .filter(|n| matches!(n.kind(), "." | "::"))
+            {
+                node = op.prev_sibling()?;
+            }
+            return matches(node).then_some(line);
+        }
+        node = parent;
+        while node.end_byte() == end {
+            if matches(node) {
+                return Some(line);
+            }
+            node = node.parent()?;
+        }
+        None
+    })
 }
 
 pub fn extract_file(

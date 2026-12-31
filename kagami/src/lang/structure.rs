@@ -35,7 +35,8 @@ pub fn visit<'a>(
     control: ParseControl<'_>,
     mut emit: impl FnMut(usize, Fact<'a>),
 ) -> Option<()> {
-    let tree = syntax_tree(path, src, control)?;
+    let lang = crate::walker::detect_language(std::path::Path::new(path))?;
+    let tree = syntax_tree(lang, path, src, control)?;
     let mut cursor = tree.walk();
     let mut depth = 0usize;
     loop {

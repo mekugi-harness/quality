@@ -67,29 +67,8 @@ pub fn extract_with_control(
     let mut ir_funcs = Vec::new();
     let mut embedded_types: HashMap<String, Vec<String>> = HashMap::new();
 
-    // 1. Locate all <script> and <style> ranges (HTML comments are handled inline in markup)
-    let mut script_blocks = Vec::new();
-    let mut skip_ranges = Vec::new();
-    collect_tag_blocks(
-        src,
-        "<script",
-        "</script>",
-        |abs_open, body_start, body_end, abs_end| {
-            let line_offset = src[..body_start].bytes().filter(|&b| b == b'\n').count();
-            let is_module = src[abs_open..body_start].contains("module");
-            script_blocks.push(ScriptBlock {
-                body_start,
-                body_end,
-                line_offset,
-                is_module,
-            });
-            skip_ranges.push((abs_open, abs_end));
-        },
-    );
-    collect_tag_blocks(src, "<style", "</style>", |abs_open, _, _, abs_end| {
-        skip_ranges.push((abs_open, abs_end));
-    });
-    skip_ranges.sort_by_key(|&(s, _)| s);
+    // 1. Locate the component's raw script and style blocks.
+    let (script_blocks, skip_ranges) = component_blocks(src);
 
     // 2. Collect combined script context (imports, namespace imports, local callables)
     let mut shared_ctx = TsRefContext {
@@ -239,35 +218,101 @@ pub fn extract_with_control(
     })
 }
 
-fn collect_tag_blocks(
-    src: &str,
-    open_tag: &str,
-    close_tag: &str,
-    mut on_block: impl FnMut(usize, usize, usize, usize),
-) {
-    let mut search_pos = 0;
-    while let Some(open_idx) = src[search_pos..].find(open_tag) {
-        let abs_open = search_pos + open_idx;
-        let after = abs_open + open_tag.len();
-        if after < src.len() {
-            let next_ch = src.as_bytes()[after];
-            if !next_ch.is_ascii_whitespace() && next_ch != b'>' {
-                search_pos = after;
-                continue;
-            }
+fn component_blocks(src: &str) -> (Vec<ScriptBlock>, Vec<(usize, usize)>) {
+    let mut scripts = Vec::new();
+    let mut skip = Vec::new();
+    let mut pos = 0;
+    while let Some(offset) = src[pos..].find(['<', '{']) {
+        let start = pos + offset;
+        let tag = &src[start..];
+        if tag.starts_with("<!--") {
+            pos = tag.find("-->").map_or(src.len(), |n| start + n + 3);
+            continue;
         }
-        let Some(tag_end_rel) = src[abs_open..].find('>') else {
+        if tag.starts_with('{') {
+            pos = scan_balanced_braces(src, start).unwrap_or(start) + 1;
+            continue;
+        }
+        // A quoted attribute or an expression can itself contain tag text.
+        let bytes = src.as_bytes();
+        pos = start + 1;
+        while pos < bytes.len() && bytes[pos] != b'>' {
+            pos = match bytes[pos] {
+                b'"' | b'\'' => skip_quoted(bytes, pos),
+                b'{' => scan_balanced_braces(src, pos).unwrap_or(pos) + 1,
+                _ => pos + 1,
+            };
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let name = src[start + 1..pos].split_ascii_whitespace().next();
+        pos += 1;
+        let close = match name {
+            Some("script") => "</script>",
+            Some("style") => "</style>",
+            _ => continue,
+        };
+        let body_start = pos;
+        let Some(len) = src[body_start..].find(close) else {
             break;
         };
-        let body_start = abs_open + tag_end_rel + 1;
-        let Some(close_rel) = src[body_start..].find(close_tag) else {
-            break;
-        };
-        let body_end = body_start + close_rel;
-        let abs_end = body_end + close_tag.len();
-        on_block(abs_open, body_start, body_end, abs_end);
-        search_pos = abs_end;
+        let body_end = body_start + len;
+        pos = body_end + close.len();
+        skip.push((start, pos));
+        if name == Some("script") {
+            scripts.push(ScriptBlock {
+                body_start,
+                body_end,
+                line_offset: src[..body_start].bytes().filter(|&b| b == b'\n').count(),
+                is_module: src[start..body_start].contains("module"),
+            });
+        }
     }
+    (scripts, skip)
+}
+
+/// Project executable regions into one TypeScript parse, keeping source
+/// lines even when the opening brace and expression are on different lines.
+pub(super) fn typescript_source(
+    path: &str,
+    src: &str,
+    control: ParseControl<'_>,
+) -> Option<String> {
+    let (scripts, skip) = component_blocks(src);
+    let mut exprs = Vec::new();
+    scan_template(
+        path,
+        src,
+        &skip,
+        path,
+        &TsRefContext::default(),
+        &mut Vec::new(),
+        &mut exprs,
+        &mut HashMap::new(),
+        control,
+    )
+    .ok()?;
+    let mut fragments: Vec<_> = scripts
+        .into_iter()
+        .map(|s| (&src[s.body_start..s.body_end], None))
+        .chain(exprs.iter().map(|e| (e.code, Some(e.kind))))
+        .collect();
+    fragments.sort_unstable_by_key(|(code, _)| code.as_ptr());
+    let mut output = String::new();
+    let mut prev = 0;
+    for (code, kind) in fragments {
+        let range = src.substr_range(code)?;
+        output.extend(src.get(prev..range.start)?.matches('\n'));
+        if let Some(kind) = kind {
+            output.push_str(&kind.wrap(code));
+        } else {
+            output.push_str(code);
+            output.push(';');
+        }
+        prev = range.end;
+    }
+    Some(output)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -286,14 +331,14 @@ fn flatten_scopes(scopes: &[(TemplateScopeKind, HashSet<String>)]) -> HashSet<St
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scan_template(
+fn scan_template<'src>(
     rel_path: &str,
-    src: &str,
+    src: &'src str,
     skip_ranges: &[(usize, usize)],
     comp_id: &str,
     ctx: &TsRefContext,
     refs: &mut Vec<RawRef>,
-    exprs: &mut Vec<TemplateExpr>,
+    exprs: &mut Vec<TemplateExpr<'src>>,
     bind_this_map: &mut HashMap<String, String>,
     control: ParseControl<'_>,
 ) -> Result<()> {
@@ -395,15 +440,15 @@ enum TagScopeEvent {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scan_opening_tag(
-    src: &str,
+fn scan_opening_tag<'src>(
+    src: &'src str,
     lt_idx: usize,
     line_num: &mut usize,
     comp_id: &str,
     ctx: &TsRefContext,
     shadowed: &HashSet<String>,
     refs: &mut Vec<RawRef>,
-    exprs: &mut Vec<TemplateExpr>,
+    exprs: &mut Vec<TemplateExpr<'src>>,
     bind_this_map: &mut HashMap<String, String>,
 ) -> (usize, TagScopeEvent) {
     let bytes = src.as_bytes();
@@ -552,7 +597,7 @@ fn scan_opening_tag(
                     exprs.push(TemplateExpr {
                         line: expr_line,
                         kind: TemplateExprKind::Expr,
-                        code: code.to_string(),
+                        code,
                         shadowed: shadowed.clone(),
                     });
                 }
@@ -588,7 +633,7 @@ fn scan_opening_tag(
                     exprs.push(TemplateExpr {
                         line: attr_line,
                         kind: TemplateExprKind::Expr,
-                        code: fn_expr.to_string(),
+                        code: fn_expr,
                         shadowed: shadowed.clone(),
                     });
                 }
@@ -631,7 +676,7 @@ fn scan_opening_tag(
                             exprs.push(TemplateExpr {
                                 line: val_line,
                                 kind: TemplateExprKind::Expr,
-                                code: inner.to_string(),
+                                code: inner,
                                 shadowed: shadowed.clone(),
                             });
                         }
@@ -656,7 +701,7 @@ fn scan_opening_tag(
                                     exprs.push(TemplateExpr {
                                         line: interp_line,
                                         kind: TemplateExprKind::Expr,
-                                        code: inner.to_string(),
+                                        code: inner,
                                         shadowed: shadowed.clone(),
                                     });
                                 }
@@ -689,12 +734,12 @@ fn scan_opening_tag(
     (i, TagScopeEvent::None)
 }
 
-fn push_mustache_exprs(
+fn push_mustache_exprs<'src>(
     rel_path: &str,
-    raw_inner: &str,
+    raw_inner: &'src str,
     line: usize,
     template_scopes: &mut Vec<(TemplateScopeKind, HashSet<String>)>,
-    exprs: &mut Vec<TemplateExpr>,
+    exprs: &mut Vec<TemplateExpr<'src>>,
     control: ParseControl<'_>,
     snippet: ts_js::SnippetTypes<'_>,
 ) -> Result<()> {
@@ -720,7 +765,7 @@ fn push_mustache_exprs(
             exprs.push(TemplateExpr {
                 line,
                 kind: TemplateExprKind::Expr,
-                code: rest.to_string(),
+                code: rest,
                 shadowed,
             });
         }
@@ -739,7 +784,7 @@ fn push_mustache_exprs(
             exprs.push(TemplateExpr {
                 line,
                 kind: TemplateExprKind::Expr,
-                code: rest.to_string(),
+                code: rest,
                 shadowed,
             });
         }
@@ -762,7 +807,7 @@ fn push_mustache_exprs(
             exprs.push(TemplateExpr {
                 line,
                 kind: TemplateExprKind::Expr,
-                code: rest.to_string(),
+                code: rest,
                 shadowed,
             });
         }
@@ -778,7 +823,7 @@ fn push_mustache_exprs(
             exprs.push(TemplateExpr {
                 line,
                 kind: TemplateExprKind::Expr,
-                code: rest.to_string(),
+                code: rest,
                 shadowed: flatten_scopes(template_scopes),
             });
         }
@@ -789,7 +834,7 @@ fn push_mustache_exprs(
             exprs.push(TemplateExpr {
                 line,
                 kind: TemplateExprKind::ConstDecl,
-                code: rest.to_string(),
+                code: rest,
                 shadowed: flatten_scopes(template_scopes),
             });
             if let Some((lhs, _)) = split_top_level_char(rest, b'=')
@@ -808,7 +853,7 @@ fn push_mustache_exprs(
                 exprs.push(TemplateExpr {
                     line,
                     kind: TemplateExprKind::Expr,
-                    code: list_expr.to_string(),
+                    code: list_expr,
                     shadowed: outer_shadowed,
                 });
             }
@@ -821,7 +866,7 @@ fn push_mustache_exprs(
                 exprs.push(TemplateExpr {
                     line,
                     kind: TemplateExprKind::Expr,
-                    code: key_expr.to_string(),
+                    code: key_expr,
                     shadowed: flatten_scopes(template_scopes),
                 });
             }
@@ -830,7 +875,7 @@ fn push_mustache_exprs(
                 exprs.push(TemplateExpr {
                     line,
                     kind: TemplateExprKind::Expr,
-                    code: rest.to_string(),
+                    code: rest,
                     shadowed: outer_shadowed,
                 });
             }
@@ -857,7 +902,7 @@ fn push_mustache_exprs(
             exprs.push(TemplateExpr {
                 line,
                 kind: TemplateExprKind::Expr,
-                code: promise.to_string(),
+                code: promise,
                 shadowed: outer_shadowed,
             });
         }
@@ -894,7 +939,7 @@ fn push_mustache_exprs(
     exprs.push(TemplateExpr {
         line,
         kind: TemplateExprKind::Expr,
-        code: inner.to_string(),
+        code: inner,
         shadowed: flatten_scopes(template_scopes),
     });
     Ok(())
