@@ -668,7 +668,7 @@ mod tests {
                 .unwrap();
                 assert_eq!(model, "gpt-6.3-astra");
                 assert_eq!(effort, None);
-                assert_eq!(tier, ServiceTier::Fast);
+                assert_eq!(tier, ServiceTier::Default);
                 let routing = pipeline::build_routing_info(
                     backend,
                     &model,
@@ -679,7 +679,7 @@ mod tests {
                 assert_eq!(routing.backend, "openai");
                 assert_eq!(routing.critic_effort, "medium");
                 assert_eq!(routing.falsifier_effort, "medium");
-                assert_eq!(routing.service_tier, "fast");
+                assert_eq!(routing.service_tier, "default");
             }
             _ => panic!("expected Run command"),
         }

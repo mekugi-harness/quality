@@ -715,6 +715,30 @@ fn empty_challenge_skips_inference() {
 }
 
 #[test]
+fn service_tier_defaults_to_standard_and_respects_explicit_overrides() {
+    let repo = fixture(3);
+    for (flags, tier, api) in [
+        (&[][..], "default", "default"),
+        (&["--service-tier", "fast"][..], "fast", "priority"),
+        (&["--service-tier", "flex"][..], "flex", "flex"),
+    ] {
+        let report = review(&repo, flags, 0);
+        assert_eq!(report["routing"]["service_tier"], tier);
+        let requests = take_requests(repo.path());
+        assert!(!requests.is_empty());
+        for req in requests {
+            assert_eq!(req["config"]["service_tier"], api);
+        }
+    }
+    let report = inferred_json(&repo, "challenge", &[], 0);
+    assert_eq!(report["service_tier"], "default");
+    assert_eq!(
+        take_requests(repo.path())[0]["config"]["service_tier"],
+        "default"
+    );
+}
+
+#[test]
 fn explicit_fallback_uses_the_remaining_review_time() {
     let repo = fixture(3);
     fs::write(
@@ -1908,6 +1932,7 @@ echo '{"type":"result","text":"malformed fixture-openai-key","tool_calls":0}'
                     && r["response_schema"]["properties"]["candidates"].is_object()
             })
             .unwrap();
+        assert_eq!(request["service_tier"], "default");
         let stage = &request["stage"];
         let turn = rows
             .iter()

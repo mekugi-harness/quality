@@ -96,8 +96,9 @@ assessment itself is the result, so failure returns `3`.
 
 ### Retain the default and improve trace checks
 
-Keep `gpt-6.3-astra` at medium effort and fast tier as the built-in
-OpenAI default. Validate source ranges, including local identifiers,
+Keep `gpt-6.3-astra` at medium effort as the built-in OpenAI model.
+Use the `default` service tier unless the caller selects another.
+Validate source ranges, including local identifiers,
 instead of demanding an exact graph symbol at a single line. A trace
 must still cover a real finding location at the reviewed head.
 

@@ -222,7 +222,9 @@ only a rate limit during the initial proposal can trigger a retry.
 A retry uses what remains of the original time budget.
 CLI flags override config values. If `--backend` switches providers, Kantei
 uses the new backend's defaults for any model settings not passed on the CLI.
-Without a configured backend, Kantei defaults to OpenAI.
+Without a configured backend, Kantei defaults to OpenAI. Both backends
+use the `default` service tier unless configured. To request priority
+service, pass `--service-tier fast`.
 Pass `-p <name>` / `--profile <name>` (or set `[inference].profile`) to
 select a harness profile: `${CODEX_HOME:-~/.codex}/<name>.config.toml` on
 OpenAI (including custom `[model_providers.<provider>]` `base_url`,

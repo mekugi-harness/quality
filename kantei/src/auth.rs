@@ -168,7 +168,6 @@ pub struct HarnessProfileDefaults {
     pub model: Option<String>,
     pub thinking_effort: Option<String>,
     pub service_tier: Option<ServiceTier>,
-    pub uses_custom_provider: bool,
 }
 
 pub fn validate_profile_name(profile: &str) -> Result<&str> {
@@ -232,16 +231,10 @@ pub fn load_harness_profile_defaults(
 
 fn load_codex_profile_defaults_from(path: &Path, profile: &str) -> Result<HarnessProfileDefaults> {
     let parsed = read_codex_profile_file(path, profile)?;
-    let uses_custom_provider = parsed
-        .model_provider
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|p| !p.is_empty() && p != "openai");
     Ok(HarnessProfileDefaults {
         model: trim_non_empty(parsed.model.as_deref()),
         thinking_effort: trim_non_empty(parsed.model_reasoning_effort.as_deref()),
         service_tier: parsed.service_tier,
-        uses_custom_provider,
     })
 }
 
@@ -250,15 +243,10 @@ fn load_claude_profile_defaults_from(path: &Path, profile: &str) -> Result<Harne
     let model = trim_non_empty(parsed.model.as_deref())
         .or_else(|| trim_non_empty(parsed.env.get("ANTHROPIC_MODEL").map(String::as_str)));
     let thinking_effort = trim_non_empty(parsed.effort_level.as_deref());
-    let uses_custom_provider = parsed
-        .env
-        .get("ANTHROPIC_BASE_URL")
-        .is_some_and(|s| !s.trim().is_empty());
     Ok(HarnessProfileDefaults {
         model,
         thinking_effort,
         service_tier: None,
-        uses_custom_provider,
     })
 }
 
@@ -995,7 +983,6 @@ experimental_bearer_token = "tok-bearer-123"
         assert_eq!(defaults.model.as_deref(), Some("gemini-4-neon-task"));
         assert_eq!(defaults.thinking_effort.as_deref(), Some("high"));
         assert_eq!(defaults.service_tier, None);
-        assert!(defaults.uses_custom_provider);
 
         let auth = resolve_openai_auth_from_profile_path(&bearer_path, "gemini-web", None).unwrap();
         match auth {
@@ -1094,7 +1081,6 @@ auth = { command = "/bin/sh", args = ["-c", "printf '  cmd-secret-token\n'"], ti
         let defaults = load_claude_profile_defaults_from(&path, "gemini-web").unwrap();
         assert_eq!(defaults.model.as_deref(), Some("gemini-4-neon-task"));
         assert_eq!(defaults.thinking_effort.as_deref(), Some("high"));
-        assert!(defaults.uses_custom_provider);
 
         let parsed = read_claude_profile_file(&path, "gemini-web").unwrap();
         let auth = detect_claude_auth_with_settings(

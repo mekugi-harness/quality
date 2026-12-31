@@ -18,8 +18,9 @@ not another reviewer's conversation. Reuse the common input prefix and
 provider cache where possible. Different providers are not required
 for independence.
 
-The built-in OpenAI default is `gpt-6.3-astra` at medium effort and fast
-tier. The Claude default is `opus` at high effort and default tier.
+Both backends use the `default` service tier unless explicitly configured.
+The built-in models are `gpt-6.3-astra` at medium effort for OpenAI and
+`opus` at high effort for Claude.
 The falsifier uses the primary model unless overridden. The challenger
 uses the primary model for both stages. See the [inference settings](CONTRACT-cli-and-output.md#repository-inference-defaults)
 for profile and repository defaults.

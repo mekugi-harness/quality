@@ -16,7 +16,7 @@ pub const CLAUDE_ALLOWED_THINKING_EFFORTS: &[&str] = &["low", "medium", "high", 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Backend {
-    /// OpenAI Agents SDK (defaults to ${CODEX_HOME:-~/.codex}/config.toml .model or gpt-6.3-astra, medium effort, fast tier)
+    /// OpenAI Agents SDK (defaults to ${CODEX_HOME:-~/.codex}/config.toml .model or gpt-6.3-astra, medium effort, default tier)
     Openai,
     /// Anthropic Claude Agent SDK (defaults to ${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json .model or opus, high effort, default tier)
     Claude,
@@ -111,13 +111,6 @@ impl Backend {
         }
     }
 
-    pub fn default_service_tier(self) -> ServiceTier {
-        match self {
-            Backend::Openai => ServiceTier::Fast,
-            Backend::Claude => ServiceTier::Default,
-        }
-    }
-
     pub fn validate_service_tier(self, tier: ServiceTier) -> Result<ServiceTier> {
         if self == Backend::Claude && tier == ServiceTier::Flex {
             bail!(
@@ -157,8 +150,8 @@ where
         Some(eff) => Some(backend.validate_thinking_effort(&eff)?),
         None => None,
     };
-    let resolved_tier = backend
-        .validate_service_tier(service_tier.unwrap_or_else(|| backend.default_service_tier()))?;
+    let resolved_tier =
+        backend.validate_service_tier(service_tier.unwrap_or(ServiceTier::Default))?;
     Ok((resolved_model, resolved_effort, resolved_tier))
 }
 
@@ -188,12 +181,10 @@ mod tests {
             "medium"
         );
         assert_eq!(Backend::Openai.default_effort_for_model("gpt-5"), "medium");
-        assert_eq!(Backend::Openai.default_service_tier(), ServiceTier::Fast);
 
         assert_eq!(Backend::Claude.default_model(), "opus");
         assert_eq!(Backend::Claude.default_effort_for_model("opus"), "high");
         assert_eq!(Backend::Claude.default_effort_for_model("sonnet"), "high");
-        assert_eq!(Backend::Claude.default_service_tier(), ServiceTier::Default);
     }
 
     #[test]
@@ -248,7 +239,7 @@ mod tests {
             .unwrap();
         assert_eq!(model, "gpt-6.4-harness");
         assert_eq!(effort, None);
-        assert_eq!(tier, ServiceTier::Fast);
+        assert_eq!(tier, ServiceTier::Default);
 
         let (explicit_model, _, _) = resolve_run_settings_with_default(
             Backend::Openai,

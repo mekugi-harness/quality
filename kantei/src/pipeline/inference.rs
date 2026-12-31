@@ -30,7 +30,7 @@ pub struct ReviewArgs {
     /// Reasoning effort (overrides [inference].thinking_effort; built-in fallback: medium on openai, high on claude)
     #[arg(long)]
     pub thinking_effort: Option<String>,
-    /// Provider tier (overrides [inference].service_tier; built-in fallback: fast on openai, default on claude)
+    /// Provider tier (overrides [inference].service_tier; built-in fallback: default)
     #[arg(long, value_enum)]
     pub service_tier: Option<ServiceTier>,
     /// Post-preflight review budget in seconds (minimum 30; overrides [budgets].timeout_secs; default: 420)
@@ -109,9 +109,7 @@ impl ReviewArgs {
             backend,
             self.model.clone().or(model),
             self.thinking_effort.clone().or(effort),
-            self.service_tier.or(tier).or(defaults
-                .uses_custom_provider
-                .then_some(ServiceTier::Default)),
+            self.service_tier.or(tier),
         )?;
         let falsifier_model = falsifier_model.or(configured.falsifier_model);
         let routing = build_routing_info(

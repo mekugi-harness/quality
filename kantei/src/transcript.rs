@@ -167,7 +167,8 @@ impl Transcript {
             json!({
                 "event":"request", "stage":cfg.stage, "key":key,
                 "backend":cfg.auth.backend().as_str(), "model":cfg.model,
-                "effort":cfg.thinking_effort, "max_steps":cfg.max_steps,
+                "effort":cfg.thinking_effort, "service_tier":cfg.service_tier.as_cli_str(),
+                "max_steps":cfg.max_steps,
                 "response_schema":schema,
             })
         })

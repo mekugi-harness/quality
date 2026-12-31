@@ -183,9 +183,9 @@ Check `diagnostic.status` and the process exit code together.
   for OpenAI and `opus` for Claude. `--falsifier-model` overrides the
   correctness falsifier in `run` only.
 - `--thinking-effort` defaults to `medium` for OpenAI and `high` for Claude.
-- `--service-tier <fast|default|flex>` defaults to `fast` for OpenAI,
-  `default` for a custom OpenAI provider and `default` for Claude.
-  Claude rejects `flex` with exit `2`.
+- `--service-tier <fast|default|flex>` uses `default` for both providers
+  unless configured. OpenAI maps `fast` to `priority`. Claude rejects
+  `flex` with exit `2`.
 - `--base-url` overrides the API endpoint. `--claude-bin` selects the
   Claude CLI executable.
 
@@ -290,8 +290,9 @@ inference. Repository config cannot set the API URL or Claude executable.
   path stops the command before inference. A later write error stops
   recording, not the review.
 - The `start` row identifies the command, time and pinned revisions.
-  Provider stages log a `request` with the expected schema and `turn`
-  rows with reported token counts. A cumulative count replaces earlier
+  Provider stages log a `request` with the expected schema, model,
+  effort and service tier. Each `turn` records reported token counts.
+  A cumulative count replaces earlier
   counts for that call. Each `response` records the stage, request key,
   backend, model, elapsed milliseconds, source (`provider` or `cache`),
   budget status and final `text` before parsing. The `report` row holds
@@ -335,7 +336,7 @@ when no previous round can be compared.
     "critic_effort": "medium",
     "falsifier_model": "gpt-6.3-astra",
     "falsifier_effort": "medium",
-    "service_tier": "fast"
+    "service_tier": "default"
   },
   "verdict": "blocking",
   "diff_metrics": {
