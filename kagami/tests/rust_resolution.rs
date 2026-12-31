@@ -115,7 +115,7 @@ fn main() { typed_first(A { start: 0, end: 1 }, 0..1); }
         }
     }
 
-    // Check the public graph, including source information used by SCIP.
+    // Check the public graph, including source information.
     let cached = CodeGraph::build_for_graph(root, &files, true).unwrap();
     assert!(cached.extracts.is_empty());
     let store = kagami::cache::CacheStore::new(root);

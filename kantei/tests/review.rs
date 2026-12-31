@@ -1503,10 +1503,6 @@ printf '{"type":"result","text":"%s","tool_calls":0}\n' "$text"
         1
     );
     assert_eq!(review(&repo, &["--no-cache"], 0)["usage"]["stage_calls"], 3);
-    fs::write(repo.path().join("index.scip.json"), r#"{"documents":[]}"#).unwrap();
-    let overlay = review(&repo, &["--scip", "index.scip.json"], 0);
-    assert_eq!(overlay["coverage"]["stage_diagnostics"][0]["status"], "ok");
-    assert_eq!(overlay["usage"]["stage_calls"], 3);
 }
 
 #[test]

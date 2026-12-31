@@ -299,7 +299,7 @@ fn empty_invalid_and_failed_targets_are_distinct() {
     let root = repo.path();
     run_git(root, &["commit", "--allow-empty", "-m", "base"]);
     run_git(root, &["commit", "--allow-empty", "-m", "same tree"]);
-    let args = ["--base", "HEAD~1", "--scip", "missing.scip"];
+    let args = ["--base", "HEAD~1"];
     let skipped = evidence(root, &args, 0);
     assert_eq!(skipped["diagnostic"]["status"], "skipped");
     assert!(markdown(root, &args, 0).contains("no changed files"));
@@ -326,72 +326,6 @@ fn empty_invalid_and_failed_targets_are_distinct() {
     fs::write(root.join(".git/config"), "[invalid").unwrap();
     let out = offline::run("evidence", root, &["--base", "HEAD"], 3);
     assert!(out.stdout.is_empty() && !out.stderr.is_empty());
-}
-
-#[test]
-fn scip_applies_valid_overlays_even_when_another_fails() {
-    let repo = TempRepo::new("scip-evidence");
-    let root = repo.path();
-    write_files(root, &[("Cargo.toml", CARGO)]);
-    commit(root, "base");
-    write_files(
-        root,
-        &[
-            (
-                "src/main.rs",
-                "mod plugin;\nfn main() {\n    // dynamic dispatch\n}\n",
-            ),
-            (
-                "src/plugin.rs",
-                "pub fn dynamic_entry() -> i32 { 7 }\nfn spare() {}\n",
-            ),
-        ],
-    );
-    commit(root, "head");
-    let plain = evidence(root, &["--base", "HEAD~1"], 0);
-    assert_eq!(names(&plain["dead"]), ["dynamic_entry", "spare"]);
-    let index = json!({
-        "metadata":{"project_root":format!("file://{}",root.display())},
-        "documents":[
-            {"relative_path":"src/plugin.rs","occurrences":[
-                {"range":[0,7,20],"symbol":"rust-analyzer cargo demo 0.1.0 plugin/dynamic_entry().","symbol_roles":1}
-            ]},
-            {"relative_path":"src/main.rs","occurrences":[
-                {"range":[1,3,7],"symbol":"rust-analyzer cargo demo 0.1.0 main().","symbol_roles":1},
-                {"range":[2,4,17],"symbol":"rust-analyzer cargo demo 0.1.0 plugin/dynamic_entry().","symbol_roles":0}
-            ]}
-        ]
-    });
-    let path = root.join("index.scip.json");
-    fs::write(&path, index.to_string()).unwrap();
-    let args = [
-        "--base",
-        "HEAD~1",
-        "--scip",
-        path.to_str().unwrap(),
-        "--scip",
-        "missing.scip",
-    ];
-    let partial = evidence(root, &args, 3);
-    assert_eq!(partial["diagnostic"]["status"], "error");
-    assert!(
-        partial["diagnostic"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("missing.scip")
-    );
-    assert_eq!(names(&partial["dead"]), ["spare"]);
-    let md = markdown(root, &args, 3);
-    assert!(md.contains("spare") && md.contains("missing.scip") && md.contains("incomplete"));
-    write_files(
-        root,
-        &[(
-            ".kantei.toml",
-            "[kagami]\nscip_files = ['index.scip.json']\n",
-        )],
-    );
-    let configured = evidence(root, &["--base", "HEAD~1"], 0);
-    assert_eq!(names(&configured["dead"]), ["spare"]);
 }
 
 #[test]

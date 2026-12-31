@@ -6,7 +6,6 @@ use anyhow::Result;
 use kagami::graph::dead::DeadSymbol;
 use serde::Serialize;
 use std::fmt::Write;
-use std::path::PathBuf;
 
 #[derive(Serialize)]
 pub struct Evidence {
@@ -17,7 +16,7 @@ pub struct Evidence {
 }
 
 impl Evidence {
-    pub fn build(opts: TargetOptions, scip_files: &[PathBuf]) -> Result<Self> {
+    pub fn build(opts: TargetOptions) -> Result<Self> {
         let (target, config) = opts.resolve()?;
         let files =
             git::Snapshots::new(&opts.repo).changed_files(&target.base_sha, &target.head_sha)?;
@@ -34,7 +33,7 @@ impl Evidence {
                 .map(|file| file.path.clone())
                 .collect();
             let scope = KagamiDiffScope::from_changed_files(&files, &generated, &diffs);
-            analyze_diff(&opts.repo, &target, &scope, &config.kagami, scip_files).1
+            analyze_diff(&opts.repo, &target, &scope, config.kagami).1
         };
         Ok(Self {
             target,

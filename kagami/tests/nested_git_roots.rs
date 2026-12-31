@@ -1319,7 +1319,7 @@ fn test_multi_root_conflict_errors_and_nested_precedence() {
 }
 
 #[test]
-fn test_review_fixes_checkout_globs_symlinks_nested_fallback_and_scip_isolation() {
+fn test_review_fixes_checkout_globs_symlinks_nested_fallback() {
     let dir = TempDir::new().unwrap();
     let parent = dir.path().join("repo");
     fs::create_dir_all(&parent).unwrap();
@@ -1497,112 +1497,6 @@ fn main() {
             "external symlinked checkout must not receive .kagami/ cache writes"
         );
     }
-
-    // 5. SCIP overlay isolation: parent SCIP index must NOT leak Exact edges onto same-path worktree files,
-    //    while a worktree-rooted SCIP index DOES apply Exact edges!
-    let canon_parent = parent.canonicalize().unwrap();
-    let canon_wt1 = wt1.canonicalize().unwrap();
-
-    let make_scip = |proj_root: &Path| {
-        serde_json::json!({
-            "metadata": {
-                "project_root": format!("file://{}", proj_root.display())
-            },
-            "documents": [
-                {
-                    "relative_path": "src/main.rs",
-                    "occurrences": [
-                        { "range": [1, 3, 7], "symbol": "scip rust main().", "symbol_roles": 1 },
-                        { "range": [2, 9, 15], "symbol": "scip rust helper().", "symbol_roles": 0 }
-                    ]
-                },
-                {
-                    "relative_path": "src/lib.rs",
-                    "occurrences": [
-                        { "range": [0, 7, 13], "symbol": "scip rust helper().", "symbol_roles": 1 }
-                    ]
-                }
-            ]
-        })
-    };
-
-    let parent_scip = dir.path().join("parent.scip.json");
-    fs::write(
-        &parent_scip,
-        serde_json::to_string(&make_scip(&canon_parent)).unwrap(),
-    )
-    .unwrap();
-    let wt_scip = dir.path().join("wt1.scip.json");
-    fs::write(
-        &wt_scip,
-        serde_json::to_string(&make_scip(&canon_wt1)).unwrap(),
-    )
-    .unwrap();
-
-    // Parent SCIP passed while querying worktree pr-1 -> must NOT attach parent's `main -> helper` Exact caller!
-    let blast_parent_scip = Command::new(bin)
-        .current_dir(&parent)
-        .args([
-            "--no-cache",
-            "--scip",
-            parent_scip.to_str().unwrap(),
-            "blast-radius",
-            ".worktrees/pr-1/src/lib.rs",
-            "helper",
-            "--format",
-            "json",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        blast_parent_scip.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&blast_parent_scip.stderr)
-    );
-    let blast_parent_json: serde_json::Value =
-        serde_json::from_slice(&blast_parent_scip.stdout).unwrap();
-    assert!(
-        !blast_parent_json["impacts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|i| i["symbol"].as_str() == Some("main")),
-        "parent SCIP index must not leak Exact edges into re-rooted worktree: {}",
-        blast_parent_json
-    );
-
-    // Worktree-rooted SCIP passed while querying worktree pr-1 -> DOES attach `main -> helper` Exact caller!
-    let blast_wt_scip = Command::new(bin)
-        .current_dir(&parent)
-        .args([
-            "--no-cache",
-            "--scip",
-            wt_scip.to_str().unwrap(),
-            "blast-radius",
-            ".worktrees/pr-1/src/lib.rs",
-            "helper",
-            "--format",
-            "json",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        blast_wt_scip.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&blast_wt_scip.stderr)
-    );
-    let blast_wt_json: serde_json::Value = serde_json::from_slice(&blast_wt_scip.stdout).unwrap();
-    assert!(
-        blast_wt_json["impacts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|i| {
-                i["symbol"].as_str() == Some("main") && i["confidence"].as_str() == Some("exact")
-            }),
-        "worktree-rooted SCIP index must apply Exact edges to re-rooted worktree: {}",
-        blast_wt_json
-    );
 }
 
 #[test]

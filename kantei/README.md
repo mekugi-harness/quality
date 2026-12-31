@@ -14,7 +14,6 @@ asking reviewers to prove and challenge findings:
   contexts, independent of the coding agent's conversation history.
 - **Cross-language context:** Embeds [Kagami](../kagami/README.md) in memory on pinned
   Git revisions for caller tracing, reachability and similarity checks.
-  Pass `--scip` to add compiler-exact index data.
 - **Evidence:** A blocking finding needs a differential reproduction
   or a reachability trace corroborated by Kagami.
 - **Review stages:** A scoped critic, parallel falsifiers and a
@@ -84,9 +83,8 @@ kantei doctor
 # Run against the default base..HEAD range with the configured backend
 kantei run --format markdown
 
-# Target an explicit range or overlay SCIP indices
+# Target an explicit range
 kantei run --base origin/main --head HEAD --format json
-kantei run --scip index.scip --format markdown
 ```
 
 By default, Kantei checks source citations instead of running tests.
@@ -205,7 +203,6 @@ max_shard_bytes = 65536
 max_truncated_prod_files = 4
 
 [kagami]
-scip_files = ["index.scip"]
 min_confidence = "resolved"
 cross_lang_similar = false
 min_similarity = 0.85

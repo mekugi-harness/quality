@@ -480,15 +480,6 @@ fn scoped_git_blast_uses_shared_blobs_and_leaves_checkout_cache_untouched() {
     let source = "fn main() { active(); }\nfn active() {}\nfn unused() {}\n";
     fs::write(root.join("main.rs"), source).unwrap();
     fs::write(root.join("outside.rs"), "fn outside() { active(); }\n").unwrap();
-    fs::write(
-        root.join("index.scip.json"),
-        r#"{"documents":[{"relative_path":"main.rs","occurrences":[
-            {"range":[0,3,7],"symbol":"scip rust main()","symbol_roles":1},
-            {"range":[0,12,18],"symbol":"scip rust active()","symbol_roles":0},
-            {"range":[1,3,9],"symbol":"scip rust active()","symbol_roles":1}
-        ]}]}"#,
-    )
-    .unwrap();
 
     let cache = TempDir::new().unwrap();
     let store = CacheStore::with_base_dir(root, Some(cache.path()));
@@ -510,7 +501,6 @@ fn scoped_git_blast_uses_shared_blobs_and_leaves_checkout_cache_untouched() {
         serde_json::from_slice(&out.stdout).unwrap()
     };
     let scoped = &["blast-radius", "main.rs", "active", "--path", "main.rs"];
-    let scip = &["--scip", "index.scip.json"];
     let uncached = run(scoped, &["--no-cache"]);
     assert_eq!(uncached["total_impacted"], 1);
     assert_eq!(uncached["impacts"][0]["symbol"], "main");
@@ -538,17 +528,13 @@ fn scoped_git_blast_uses_shared_blobs_and_leaves_checkout_cache_untouched() {
     let warm = checkout();
 
     // An aggregate hit would hide a missing blob, leaving it unpopulated.
-    for (options, confidence) in [(&[][..], "resolved"), (&scip[..], "exact")] {
-        fs::rename(
-            store.shared_blobs_dir().unwrap(),
-            cache.path().join(confidence),
-        )
-        .unwrap();
-        let report = run(scoped, options);
-        assert_eq!(report["total_impacted"], 1);
-        assert_eq!(report["impacts"][0]["confidence"], confidence);
-        assert!(has_blob(source));
-    }
+    fs::rename(
+        store.shared_blobs_dir().unwrap(),
+        cache.path().join("saved"),
+    )
+    .unwrap();
+    assert_eq!(run(scoped, &[]), uncached);
+    assert!(has_blob(source));
 
     let edited = source.replace("active() {}", "active() { unused(); }");
     fs::write(root.join("main.rs"), &edited).unwrap();
@@ -556,10 +542,6 @@ fn scoped_git_blast_uses_shared_blobs_and_leaves_checkout_cache_untouched() {
     assert_ne!(changed, uncached);
     assert_eq!(run(scoped, &[]), changed);
     assert!(has_blob(&edited));
-    assert_eq!(
-        run(scoped, scip),
-        run(scoped, &["--no-cache", "--scip", "index.scip.json"])
-    );
     assert_eq!(checkout(), warm);
 
     let after = run(&["dead"], &[]);

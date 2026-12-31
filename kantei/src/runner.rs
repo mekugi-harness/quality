@@ -858,7 +858,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_dispatch_git_diff_and_kagami_blast_radius() {
-        use crate::kagami::{DEFAULT_KAGAMI_TIMEOUT, KagamiAnalysisOptions, KagamiDiffScope};
+        use crate::kagami::{DEFAULT_KAGAMI_TIMEOUT, KagamiDiffScope};
         use std::process::Command as StdCommand;
 
         let dir =
@@ -965,7 +965,7 @@ mod tests {
             head_sha.clone(),
             base_sha.clone(),
             &scope,
-            KagamiAnalysisOptions::default(),
+            crate::config::KagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
         let ctx = RepoReadContext::new(

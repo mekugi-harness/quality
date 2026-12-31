@@ -1228,7 +1228,7 @@ mod tests {
 
     #[test]
     fn test_verify_repro_inapplicable_new_code_for_new_symbol_in_existing_file() {
-        use crate::kagami::{DEFAULT_KAGAMI_TIMEOUT, KagamiAnalysisOptions, KagamiDiffScope};
+        use crate::kagami::{DEFAULT_KAGAMI_TIMEOUT, KagamiDiffScope};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         static REPRO_TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -1299,7 +1299,7 @@ mod tests {
             head_sha.clone(),
             base_sha.clone(),
             &scope,
-            KagamiAnalysisOptions::default(),
+            crate::config::KagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
 

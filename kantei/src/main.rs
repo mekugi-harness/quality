@@ -61,9 +61,6 @@ enum Commands {
     Evidence {
         #[command(flatten)]
         target: TargetOptions,
-        /// Overlay a local SCIP index (.scip or .scip.json) on the head graph (repeatable)
-        #[arg(long = "scip")]
-        scip_files: Vec<PathBuf>,
         /// Output format for the evidence report
         #[arg(long, value_enum, default_value = "markdown")]
         format: OutputFormat,
@@ -176,9 +173,6 @@ struct RunArgs {
     /// Explicit path to the claude CLI executable when using the Claude backend (overrides CLAUDE_CODE_EXECUTABLE and PATH)
     #[arg(long)]
     claude_bin: Option<String>,
-    /// Optional SCIP index file(s) (.scip or .scip.json) overlaid onto the shared kagami graph (repeatable)
-    #[arg(long = "scip")]
-    scip_files: Vec<PathBuf>,
     /// Disable per-stage checkpoint cache (do not read or write cached stage outputs)
     #[arg(long)]
     no_cache: bool,
@@ -256,11 +250,7 @@ async fn main() -> ExitCode {
             }
             Err(e) => report_error(e),
         },
-        Commands::Evidence {
-            target,
-            scip_files,
-            format,
-        } => match Evidence::build(target, &scip_files) {
+        Commands::Evidence { target, format } => match Evidence::build(target) {
             Ok(report) => {
                 match format {
                     OutputFormat::Json => {
@@ -305,7 +295,6 @@ async fn main() -> ExitCode {
                 timeout_secs,
                 base_url,
                 claude_bin,
-                scip_files,
                 no_cache,
                 // The legacy skip flags only conflict with explicit opt-ins.
                 ..
@@ -341,7 +330,6 @@ async fn main() -> ExitCode {
                 max_xbound_steps,
                 max_falsifier_steps,
                 timeout_secs,
-                scip_files,
                 no_cache,
                 inference: InferenceConfig {
                     backend,
@@ -836,27 +824,6 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["kantei", "run", "--kagami-bin", "/usr/bin/kagami"]).is_err());
         assert!(Cli::try_parse_from(["kantei", "run", "--repro-timeout", "9"]).is_err());
-        let scip_cli = Cli::try_parse_from([
-            "kantei",
-            "run",
-            "--scip",
-            "a.scip",
-            "--repro-timeout",
-            "240",
-            "--scip",
-            "b.scip.json",
-        ])
-        .unwrap();
-        match scip_cli.command {
-            Commands::Run(args) => {
-                assert_eq!(args.repro_timeout, 240);
-                assert_eq!(
-                    args.scip_files,
-                    vec![PathBuf::from("a.scip"), PathBuf::from("b.scip.json")]
-                );
-            }
-            _ => panic!("expected Run command"),
-        }
     }
 
     #[test]

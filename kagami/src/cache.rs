@@ -371,7 +371,7 @@ impl QuerySnapshot {
         }
     }
 
-    // Public snapshots and SCIP expose individual edges. Merge typed and
+    // Public snapshots expose individual edges. Merge typed and
     // ambiguous reads in source order, keeping the first line and confidence.
     pub(crate) fn expand(mut self) -> GraphSnapshot {
         if self.field_groups.is_empty() {

@@ -3,7 +3,6 @@ pub mod bridges;
 pub mod dead;
 pub mod markdown;
 mod rust_index;
-pub mod scip;
 mod tsconfig;
 
 use crate::cache::{
@@ -167,7 +166,7 @@ impl<'a> EdgeDedup<'a> {
 }
 
 /// A CLI query can traverse shared field targets directly. Consumers that need
-/// concrete edges, including SCIP, use the ordinary CodeGraph builders.
+/// concrete edges use the ordinary CodeGraph builders.
 pub enum QueryGraph {
     Full(CodeGraph),
     Snapshot(QuerySnapshot),

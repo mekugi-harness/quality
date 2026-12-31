@@ -6,7 +6,6 @@ use kagami::config::{
 };
 use kagami::graph::blast::{BlastOptions, Direction};
 use kagami::graph::dead::{DeadKinds, DeadOptions, DeadScope};
-use kagami::graph::scip::{apply_scip_overlay, load_scip_file};
 use kagami::graph::{CodeGraph, QueryGraph};
 use kagami::ir::similar::{SimilarOptions, find_similar_from_sig_cache};
 use kagami::model::{Confidence, Language};
@@ -40,10 +39,6 @@ struct Cli {
     /// Override cache base directory (default: $XDG_CACHE_HOME/kagami or $HOME/.cache/kagami)
     #[arg(long = "cache-dir", global = true)]
     cache_dir: Option<PathBuf>,
-
-    /// Optional SCIP index file(s) (.scip or .scip.json) for compiler-exact edge precision
-    #[arg(long = "scip", global = true)]
-    scip_files: Vec<PathBuf>,
 
     /// Output format
     #[arg(long, global = true, value_enum, default_value = "md")]
@@ -240,10 +235,7 @@ fn has_subcommand_after(args: &[OsString], start: usize) -> bool {
         if a == "--" {
             return false;
         }
-        if matches!(
-            a.to_str(),
-            Some("--root" | "--cache-dir" | "--scip" | "--format")
-        ) {
+        if matches!(a.to_str(), Some("--root" | "--cache-dir" | "--format")) {
             i += 2;
             continue;
         }
@@ -303,10 +295,7 @@ fn normalize_cli_args(args: Vec<OsString>) -> Vec<OsString> {
             }
             continue;
         }
-        if matches!(
-            arg.to_str(),
-            Some("--root" | "--cache-dir" | "--scip" | "--format")
-        ) {
+        if matches!(arg.to_str(), Some("--root" | "--cache-dir" | "--format")) {
             out.push(arg.clone());
             if i + 1 < args.len() {
                 out.push(args[i + 1].clone());
@@ -394,12 +383,7 @@ fn build_multi_root_commands(
                         if tok.starts_with('-') {
                             if matches!(
                                 tok.as_str(),
-                                "--depth"
-                                    | "--direction"
-                                    | "--limit"
-                                    | "--format"
-                                    | "--cache-dir"
-                                    | "--scip"
+                                "--depth" | "--direction" | "--limit" | "--format" | "--cache-dir"
                             ) {
                                 j += 2;
                             } else {
@@ -461,36 +445,15 @@ fn main() -> Result<()> {
     let resolved_paths = resolve_path_filters(Some(&root), &target.paths)?;
     let fmt: Format = cli.format.into();
 
-    let build_query = |files: &[kagami::walker::DiscoveredFile],
-                       scoped: bool|
-     -> Result<QueryGraph> {
-        if cli.scip_files.is_empty() {
-            return CodeGraph::build_for_query(&root, files, !cli.no_cache, scoped, &cfg.markdown);
-        }
-        let build = if scoped {
-            CodeGraph::build_for_scoped_graph_with_config
-        } else {
-            CodeGraph::build_for_graph_with_config
-        };
-        Ok(QueryGraph::Full(build(
-            &root,
-            files,
-            !cli.no_cache,
-            &cfg.markdown,
-        )?))
-    };
-    let apply_overlays = |query: &mut QueryGraph| -> Result<()> {
-        if let Some(ref tp) = test_paths {
-            query.apply_test_paths(tp);
-        }
-        if let QueryGraph::Full(graph) = query {
-            for scip_path in &cli.scip_files {
-                let idx = load_scip_file(scip_path)?;
-                apply_scip_overlay(graph, &idx, &root);
+    let build_query =
+        |files: &[kagami::walker::DiscoveredFile], scoped: bool| -> Result<QueryGraph> {
+            let mut query =
+                CodeGraph::build_for_query(&root, files, !cli.no_cache, scoped, &cfg.markdown)?;
+            if let Some(ref paths) = test_paths {
+                query.apply_test_paths(paths);
             }
-        }
-        Ok(())
-    };
+            Ok(query)
+        };
 
     match cli.command {
         Commands::BlastRadius {
@@ -526,10 +489,9 @@ fn main() -> Result<()> {
                 include_tests: !no_tests,
                 include_docs: !no_docs,
             };
-            let mut query = build_query(&files, blast_scope.is_some())?;
+            let query = build_query(&files, blast_scope.is_some())?;
             let t_build = t0.elapsed();
-            apply_overlays(&mut query)?;
-            let t_pre_blast = t0.elapsed();
+
             let report_res = query.blast_radius(&file_path, &symbol_str, &blast_opts);
             let report = match report_res {
                 Ok(r) => r,
@@ -539,7 +501,7 @@ fn main() -> Result<()> {
                 }
             };
             if prof {
-                let t_blast = t0.elapsed() - t_pre_blast;
+                let t_blast = t0.elapsed() - t_build;
                 eprintln!(
                     "[profile] discover_files: {:.3}s ({} files)",
                     t_walk.as_secs_f64(),
@@ -606,10 +568,9 @@ fn main() -> Result<()> {
                 min_confidence: min_confidence.into(),
                 kinds: effective_kinds,
             };
-            let mut query = build_query(&files, false)?;
+            let query = build_query(&files, false)?;
             let t_build = t0.elapsed();
-            apply_overlays(&mut query)?;
-            let t_pre_dead = t0.elapsed();
+
             if let Some(args) = explain {
                 let file = target.file_path.as_deref().unwrap_or(&args[0]);
                 let report = match query.explain_dead(file, &args[1], &dead_opts) {
@@ -624,7 +585,7 @@ fn main() -> Result<()> {
             }
             let report = query.dead(&dead_opts);
             if prof {
-                let t_dead = t0.elapsed() - t_pre_dead;
+                let t_dead = t0.elapsed() - t_build;
                 eprintln!(
                     "[profile] discover_files: {:.3}s ({} files)",
                     t_walk.as_secs_f64(),

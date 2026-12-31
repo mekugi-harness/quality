@@ -9,8 +9,7 @@ use crate::config::{self, InferenceConfig};
 use crate::decision_log;
 use crate::git;
 use crate::kagami::{
-    ChangedBoundarySummary, DEFAULT_KAGAMI_TIMEOUT, KagamiAnalysisOptions, KagamiDiffScope,
-    KagamiIndex, KagamiPreflight,
+    ChangedBoundarySummary, DEFAULT_KAGAMI_TIMEOUT, KagamiDiffScope, KagamiIndex, KagamiPreflight,
 };
 use crate::prompts;
 use crate::repro::{self, ReproProposal, SandboxMode};
@@ -79,7 +78,6 @@ pub struct RunOptions {
     pub max_xbound_steps: Option<usize>,
     pub max_falsifier_steps: Option<usize>,
     pub timeout_secs: Option<u64>,
-    pub scip_files: Vec<PathBuf>,
     pub no_cache: bool,
 }
 
@@ -1430,10 +1428,8 @@ fn analyze_diff(
     repo: &Path,
     target: &TargetInfo,
     scope: &KagamiDiffScope,
-    config: &config::KagamiConfig,
-    scip_files: &[PathBuf],
+    config: config::KagamiConfig,
 ) -> (KagamiIndex, KagamiPreflight) {
-    let options = KagamiAnalysisOptions::from_config_and_cli(repo, config, scip_files);
     let timeout = config
         .timeout_secs
         .map(Duration::from_secs)
@@ -1443,7 +1439,7 @@ fn analyze_diff(
         target.head_sha.clone(),
         target.base_sha.clone(),
         scope,
-        options,
+        config,
         timeout,
     )
 }
@@ -1789,19 +1785,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let prep_files = files.clone();
     let prep_approach_mode = opts.approach_mode;
     let prep_kagami_cfg = kantei_cfg.kagami;
-    let prep_scip_files = opts.scip_files;
-    let has_overlay = !prep_scip_files.is_empty() || !prep_kagami_cfg.scip_files.is_empty();
     let generated: HashSet<String> = shard_plan.generated_files.iter().cloned().collect();
     let analyze = move || {
         let mut scope = KagamiDiffScope::from_changed_files(&prep_files, &generated, &diffs);
         scope.review_excludes = Some(kantei_cfg.diff.exclude_globs);
-        let (index, evidence) = analyze_diff(
-            &prep_repo,
-            &prep_target,
-            &scope,
-            &prep_kagami_cfg,
-            &prep_scip_files,
-        );
+        let (index, evidence) = analyze_diff(&prep_repo, &prep_target, &scope, prep_kagami_cfg);
         let gate = approach_gate::evaluate_gate_for_diff(
             prep_approach_mode,
             &prep_files,
@@ -1821,14 +1809,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         )
     };
 
-    // Checks run in isolated worktrees. Pinned Git objects are independent
-    // of them, unlike on-disk SCIP indexes a gate may be producing. Always
-    // observe both workers before propagating errors or starting inference.
-    let (checks, analysis) = if has_overlay {
-        (checks.await, tokio::task::spawn_blocking(analyze).await)
-    } else {
-        tokio::join!(checks, tokio::task::spawn_blocking(analyze))
-    };
+    let (checks, analysis) = tokio::join!(checks, tokio::task::spawn_blocking(analyze));
     let static_gates_outcome = checks?;
     let (
         kagami,
@@ -1849,10 +1830,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         ));
     }
 
-    // Local overlays can change under identical Git SHAs. Neither those
-    // nor an unavailable graph are stable inputs to read-only review.
     let stage_cache = Arc::new(StageCache::new(
-        !opts.no_cache && !has_overlay && kagami_preflight.diagnostic.status == "ok",
+        !opts.no_cache && kagami_preflight.diagnostic.status == "ok",
     ));
     stage_diagnostics.push(kagami_preflight.diagnostic);
     if let Some(warn_diag) = diff_warning {
@@ -3875,7 +3854,7 @@ mod tests {
             head_sha.clone(),
             head_sha.clone(),
             &scope,
-            KagamiAnalysisOptions::default(),
+            config::KagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
 

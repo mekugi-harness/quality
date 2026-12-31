@@ -8,9 +8,8 @@ use kagami::config::{KagamiConfig, normalize_rel_path, parse_allowlist};
 use kagami::graph::blast::{BlastOptions, Direction, analyze_blast_snapshot};
 use kagami::graph::bridges::is_virtual_kind;
 use kagami::graph::dead::{
-    DeadKinds, DeadOptions, DeadReport, DeadScope, DeadSymbol, analyze_dead, analyze_dead_snapshot,
+    DeadKinds, DeadOptions, DeadReport, DeadScope, DeadSymbol, analyze_dead_snapshot,
 };
-use kagami::graph::scip::{apply_scip_overlay, load_scip_file};
 use kagami::graph::{CodeGraph, SourceBuildOptions};
 use kagami::ir::IrFunc;
 use kagami::ir::similar::{SimilarOptions, SimilarPair, find_similar_all_cancellable};
@@ -86,97 +85,6 @@ fn non_markdown_langs() -> HashSet<Language> {
     ]
     .into_iter()
     .collect()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScipSource {
-    pub path: PathBuf,
-    pub repo_confined: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct KagamiAnalysisOptions {
-    pub min_confidence: Confidence,
-    pub cross_lang_similar: bool,
-    pub min_similarity: f64,
-    pub scip_files: Vec<ScipSource>,
-    pub exclude_globs: Vec<String>,
-}
-
-impl Default for KagamiAnalysisOptions {
-    fn default() -> Self {
-        let cfg = KanteiKagamiConfig::default();
-        Self {
-            min_confidence: cfg.min_confidence,
-            cross_lang_similar: cfg.cross_lang_similar,
-            min_similarity: cfg.min_similarity,
-            scip_files: Vec::new(),
-            exclude_globs: Vec::new(),
-        }
-    }
-}
-
-impl KagamiAnalysisOptions {
-    pub fn from_config_and_cli(
-        repo: &Path,
-        cfg: &KanteiKagamiConfig,
-        cli_scip_files: &[PathBuf],
-    ) -> Self {
-        #[derive(Hash, PartialEq, Eq)]
-        enum ScipDedupKey {
-            Canonical(PathBuf),
-            Raw(std::ffi::OsString),
-        }
-
-        let repo_root = git::toplevel(repo).unwrap_or_else(|_| repo.to_path_buf());
-        let dedup_key = |p: &Path| -> ScipDedupKey {
-            match std::fs::canonicalize(p) {
-                Ok(c) => ScipDedupKey::Canonical(c),
-                Err(_) => ScipDedupKey::Raw(p.as_os_str().to_os_string()),
-            }
-        };
-        let mut scip_files: Vec<ScipSource> = Vec::new();
-        let mut seen_idx: HashMap<ScipDedupKey, usize> = HashMap::new();
-        for raw in &cfg.scip_files {
-            let p = PathBuf::from(raw);
-            let resolved = if p.is_absolute() {
-                p
-            } else {
-                repo_root.join(p)
-            };
-            let key = dedup_key(&resolved);
-            if let std::collections::hash_map::Entry::Vacant(e) = seen_idx.entry(key) {
-                e.insert(scip_files.len());
-                scip_files.push(ScipSource {
-                    path: resolved,
-                    repo_confined: true,
-                });
-            }
-        }
-        for p in cli_scip_files {
-            let key = dedup_key(p);
-            if let Some(&idx) = seen_idx.get(&key) {
-                // Explicit operator CLI --scip replaces any matching PR config entry.
-                scip_files[idx] = ScipSource {
-                    path: p.clone(),
-                    repo_confined: false,
-                };
-            } else {
-                seen_idx.insert(key, scip_files.len());
-                scip_files.push(ScipSource {
-                    path: p.clone(),
-                    repo_confined: false,
-                });
-            }
-        }
-        Self {
-            min_confidence: cfg.min_confidence,
-            cross_lang_similar: cfg.cross_lang_similar,
-            min_similarity: cfg.min_similarity,
-            scip_files,
-            exclude_globs: cfg.exclude_globs.clone(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -712,9 +620,7 @@ struct IndexedRef {
     known_paths: HashSet<String>,
     allowlist: HashSet<String>,
     allowlist_path: String,
-    pre_scip_dead_counts: Option<HashMap<DeadKey, usize>>,
     build_ms: u128,
-    scip_edges_applied: usize,
 }
 
 impl IndexedRef {
@@ -734,12 +640,11 @@ impl IndexedRef {
 
 struct KagamiIndexInner {
     repo: PathBuf,
-    analysis_root: PathBuf,
     head_sha: String,
     base_sha: String,
     timeout: Duration,
     focus_paths: HashSet<String>,
-    options: KagamiAnalysisOptions,
+    options: KanteiKagamiConfig,
     head: Result<IndexedRef, String>,
     base: OnceLock<Result<IndexedRef, String>>,
 }
@@ -1295,19 +1200,13 @@ pub fn rust_test_files(repo: &Path, revision: &str) -> Result<HashSet<String>, S
 
 fn build_indexed_ref(
     repo: &Path,
-    analysis_root: &Path,
     git_ref: &str,
     focus_paths: &HashSet<String>,
-    options: &KagamiAnalysisOptions,
+    options: &KanteiKagamiConfig,
     timeout: Duration,
     mut head: Option<(&KagamiDiffScope, &mut HeadPasses)>,
 ) -> Result<IndexedRef, String> {
     let t0 = Instant::now();
-    let scip_files = if head.is_some() {
-        options.scip_files.as_slice()
-    } else {
-        &[]
-    };
     let parse_timeout_micros = if timeout.is_zero() {
         Some(1)
     } else {
@@ -1465,7 +1364,7 @@ fn build_indexed_ref(
             parse_timeout_micros,
         };
         drop(blob_map);
-        let mut graph = CodeGraph::build_from_sources(&sources, &build_opts)?;
+        let graph = CodeGraph::build_from_sources(&sources, &build_opts)?;
         if head
             .as_ref()
             .is_none_or(|(scope, _)| scope.review_excludes.is_none())
@@ -1473,52 +1372,8 @@ fn build_indexed_ref(
             sources.clear();
         }
         let dead_mod_scopes = dead_mod_scope_map(&graph);
-        let pre_scip_counts_candidate = if !scip_files.is_empty() {
-            let pre_report = analyze_dead(
-                &graph,
-                &DeadOptions {
-                    scope: DeadScope::Prod,
-                    langs: Some(non_markdown_langs()),
-                    allowlist: allowlist.clone(),
-                    include_clusters: true,
-                    path_filter: None,
-                    exact_paths: None,
-                    min_confidence: options.min_confidence,
-                    kinds: DeadKinds::All,
-                },
-            );
-            Some(dead_key_counts(&dead_mod_scopes, &pre_report.symbols))
-        } else {
-            None
-        };
-        let mut scip_edges_applied = 0usize;
-        let mut scip_errors = Vec::new();
-        for scip_source in scip_files {
-            if cancel.is_cancelled() {
-                return Err(CancelledError.into());
-            }
-            match validate_scip_source(scip_source, analysis_root)
-                .and_then(|safe_path| load_scip_file(&safe_path))
-            {
-                Ok(scip_idx) => {
-                    scip_edges_applied += apply_scip_overlay(&mut graph, &scip_idx, analysis_root);
-                }
-                Err(e) => {
-                    scip_errors.push(format!(
-                        "kagami scip failed for '{}': {e:#}",
-                        scip_source.path.display()
-                    ));
-                }
-            }
-        }
-        let pre_scip_dead_counts = if scip_edges_applied > 0 {
-            pre_scip_counts_candidate
-        } else {
-            None
-        };
         let mut bound_time = Duration::ZERO;
         if let Some((scope, passes)) = &mut head {
-            passes.errors = scip_errors;
             let budget = post_index_pass_budget(timeout, t0.elapsed());
             let start = Instant::now();
             passes.boundaries =
@@ -1568,9 +1423,7 @@ fn build_indexed_ref(
             known_paths,
             allowlist,
             allowlist_path: allowlist_rel,
-            pre_scip_dead_counts,
             build_ms: (t0.elapsed() - bound_time).as_millis(),
-            scip_edges_applied,
         };
         Ok((index, funcs))
     })
@@ -1605,32 +1458,6 @@ fn build_indexed_ref(
         libc::malloc_trim(0);
     }
     result.map_err(|e| e.into_message("index"))
-}
-
-fn validate_scip_source(source: &ScipSource, analysis_root: &Path) -> Result<PathBuf> {
-    let target = if source.repo_confined {
-        let canon_root = std::fs::canonicalize(analysis_root).with_context(|| {
-            format!("canonicalize repository root '{}'", analysis_root.display())
-        })?;
-        let canon_file = std::fs::canonicalize(&source.path)
-            .with_context(|| format!("resolve configured scip path '{}'", source.path.display()))?;
-        if !canon_file.starts_with(&canon_root) {
-            bail!(
-                "configured scip path '{}' escapes repository root '{}'",
-                source.path.display(),
-                canon_root.display()
-            );
-        }
-        canon_file
-    } else {
-        source.path.clone()
-    };
-    let meta = std::fs::metadata(&target)
-        .with_context(|| format!("stat scip path '{}'", target.display()))?;
-    if !meta.is_file() {
-        bail!("scip path '{}' is not a regular file", target.display());
-    }
-    Ok(target)
 }
 
 fn dead_mod_scope_map(graph: &CodeGraph) -> DeadModScopes {
@@ -1682,41 +1509,21 @@ fn dead_key_counts(mod_scopes: &DeadModScopes, symbols: &[DeadSymbol]) -> HashMa
 }
 
 fn filter_newly_dead<F>(
-    post_symbols: Vec<DeadSymbol>,
+    head_symbols: Vec<DeadSymbol>,
     head_mod_scopes: &DeadModScopes,
     base_counts: &mut HashMap<DeadKey, usize>,
-    pre_scip_counts: Option<&HashMap<DeadKey, usize>>,
     map_head_file_to_base: F,
 ) -> Vec<DeadSymbol>
 where
     F: Fn(&str) -> Option<String>,
 {
-    if let Some(pre_map) = pre_scip_counts {
-        let mut newly_dead_pre: HashMap<DeadKey, usize> = HashMap::new();
-        for (head_key, &pre_count) in pre_map {
-            let net = match map_head_file_to_base(&head_key.0) {
-                Some(base_file) => {
-                    let base_key = (
-                        base_file,
-                        head_key.1.clone(),
-                        head_key.2.clone(),
-                        head_key.3,
-                    );
-                    let base_c = base_counts.get(&base_key).copied().unwrap_or(0);
-                    pre_count.saturating_sub(base_c)
-                }
-                None => pre_count,
-            };
-            if net > 0 {
-                newly_dead_pre.insert(head_key.clone(), net);
-            }
-        }
-        post_symbols
-            .into_iter()
-            .filter(|sym| {
-                let mod_scope = dead_symbol_mod_scope(head_mod_scopes, sym);
-                let key = (sym.file.clone(), mod_scope, sym.symbol.clone(), sym.kind);
-                if let Some(count) = newly_dead_pre.get_mut(&key)
+    head_symbols
+        .into_iter()
+        .filter(|sym| {
+            let mod_scope = dead_symbol_mod_scope(head_mod_scopes, sym);
+            let is_preexisting = map_head_file_to_base(&sym.file).is_some_and(|base_file| {
+                let key = (base_file, mod_scope, sym.symbol.clone(), sym.kind);
+                if let Some(count) = base_counts.get_mut(&key)
                     && *count > 0
                 {
                     *count -= 1;
@@ -1724,28 +1531,10 @@ where
                 } else {
                     false
                 }
-            })
-            .collect()
-    } else {
-        post_symbols
-            .into_iter()
-            .filter(|sym| {
-                let mod_scope = dead_symbol_mod_scope(head_mod_scopes, sym);
-                let is_preexisting = map_head_file_to_base(&sym.file).is_some_and(|base_file| {
-                    let key = (base_file, mod_scope, sym.symbol.clone(), sym.kind);
-                    if let Some(count) = base_counts.get_mut(&key)
-                        && *count > 0
-                    {
-                        *count -= 1;
-                        true
-                    } else {
-                        false
-                    }
-                });
-                !is_preexisting
-            })
-            .collect()
-    }
+            });
+            !is_preexisting
+        })
+        .collect()
 }
 
 fn dead_reason_rank(reason: &str) -> u8 {
@@ -1846,7 +1635,7 @@ impl KagamiIndex {
         head_sha: String,
         base_sha: String,
         scope: &KagamiDiffScope,
-        options: KagamiAnalysisOptions,
+        options: KanteiKagamiConfig,
         timeout: Duration,
     ) -> (Self, KagamiPreflight) {
         let t0 = Instant::now();
@@ -1861,11 +1650,9 @@ impl KagamiIndex {
                 focus_set.insert(norm);
             }
         }
-        let analysis_root = git::toplevel(&repo).unwrap_or_else(|_| repo.clone());
         let mut passes = HeadPasses::default();
         let head = build_indexed_ref(
             &repo,
-            &analysis_root,
             &head_sha,
             &focus_set,
             &options,
@@ -1875,7 +1662,6 @@ impl KagamiIndex {
         let index = Self {
             inner: Arc::new(KagamiIndexInner {
                 repo,
-                analysis_root,
                 head_sha,
                 base_sha,
                 timeout,
@@ -1904,11 +1690,6 @@ impl KagamiIndex {
         let files_indexed = indexed.trace_files.len();
         let symbol_count = indexed.graph.symbols.len();
         let build_ms = indexed.build_ms;
-        let scip_suffix = if !index.inner.options.scip_files.is_empty() {
-            format!("; scip={} edges", indexed.scip_edges_applied)
-        } else {
-            String::new()
-        };
 
         let HeadPasses {
             boundaries,
@@ -1927,7 +1708,7 @@ impl KagamiIndex {
                     "kagami",
                     "ok",
                     format!(
-                        "indexed {files_indexed} files ({symbol_count} symbols) in {build_ms}ms{scip_suffix}; dead/docs/similar skipped (no changed files)"
+                        "indexed {files_indexed} files ({symbol_count} symbols) in {build_ms}ms; dead/docs/similar skipped (no changed files)"
                     ),
                 )
             } else {
@@ -1935,7 +1716,7 @@ impl KagamiIndex {
                     "kagami",
                     "error",
                     format!(
-                        "indexed {files_indexed} files ({symbol_count} symbols) in {build_ms}ms{scip_suffix}; {}",
+                        "indexed {files_indexed} files ({symbol_count} symbols) in {build_ms}ms; {}",
                         errors.join("; ")
                     ),
                 )
@@ -2012,7 +1793,7 @@ impl KagamiIndex {
                 "kagami",
                 "ok",
                 format!(
-                    "indexed {files_indexed} files ({symbol_count} symbols) in {build_ms}ms{scip_suffix}; dead={dead_count} ({dead_ms}ms){unchanged_suffix}, docs={doc_count} ({doc_ms}ms){removed_suffix}, similar={sim_count} ({sim_ms}ms){bound_suffix}"
+                    "indexed {files_indexed} files ({symbol_count} symbols) in {build_ms}ms; dead={dead_count} ({dead_ms}ms){unchanged_suffix}, docs={doc_count} ({doc_ms}ms){removed_suffix}, similar={sim_count} ({sim_ms}ms){bound_suffix}"
                 ),
             )
         } else {
@@ -2020,7 +1801,7 @@ impl KagamiIndex {
                 "kagami",
                 "error",
                 format!(
-                    "indexed {files_indexed} files ({symbol_count} symbols) in {build_ms}ms{scip_suffix}; {}",
+                    "indexed {files_indexed} files ({symbol_count} symbols) in {build_ms}ms; {}",
                     errors.join("; ")
                 ),
             )
@@ -2049,7 +1830,6 @@ impl KagamiIndex {
             .get_or_init(|| {
                 build_indexed_ref(
                     &self.inner.repo,
-                    &self.inner.analysis_root,
                     &self.inner.base_sha,
                     &self.inner.focus_paths,
                     &self.inner.options,
@@ -2145,31 +1925,27 @@ impl KagamiIndex {
                 .iter()
                 .filter_map(|s| scope.head_to_base.get(&s.file).cloned())
                 .collect();
-            if !base_exact_paths.is_empty() || head_idx.pre_scip_dead_counts.is_some() {
-                let mut base_counts = if base_exact_paths.is_empty() {
-                    HashMap::new()
-                } else {
-                    let base_idx = self.resolve_ref(true)?;
-                    let base_report = analyze_dead_snapshot(
-                        &base_idx.graph,
-                        &DeadOptions {
-                            scope: DeadScope::Prod,
-                            langs: Some(code_langs),
-                            allowlist: base_idx.allowlist.clone(),
-                            include_clusters: true,
-                            path_filter: None,
-                            exact_paths: Some(base_exact_paths),
-                            min_confidence: self.inner.options.min_confidence,
-                            kinds: DeadKinds::All,
-                        },
-                    );
-                    dead_key_counts(&base_idx.dead_mod_scopes, &base_report.symbols)
-                };
+            if !base_exact_paths.is_empty() {
+                let base_idx = self.resolve_ref(true)?;
+                let base_report = analyze_dead_snapshot(
+                    &base_idx.graph,
+                    &DeadOptions {
+                        scope: DeadScope::Prod,
+                        langs: Some(code_langs),
+                        allowlist: base_idx.allowlist.clone(),
+                        include_clusters: true,
+                        path_filter: None,
+                        exact_paths: Some(base_exact_paths),
+                        min_confidence: self.inner.options.min_confidence,
+                        kinds: DeadKinds::All,
+                    },
+                );
+                let mut base_counts =
+                    dead_key_counts(&base_idx.dead_mod_scopes, &base_report.symbols);
                 let filtered = filter_newly_dead(
                     report.symbols,
                     &head_idx.dead_mod_scopes,
                     &mut base_counts,
-                    head_idx.pre_scip_dead_counts.as_ref(),
                     |f| scope.head_to_base.get(f).cloned(),
                 );
                 let mut unreferenced = 0usize;
@@ -2285,7 +2061,6 @@ impl KagamiIndex {
             unchanged_post,
             &head_idx.dead_mod_scopes,
             &mut base_counts,
-            head_idx.pre_scip_dead_counts.as_ref(),
             |f| Some(f.to_string()),
         );
         if newly_dead.is_empty() {
@@ -2971,7 +2746,7 @@ impl KagamiIndex {
     }
 
     fn similar_for_scope(
-        options: &KagamiAnalysisOptions,
+        options: &KanteiKagamiConfig,
         scope: &KagamiDiffScope,
         mut all_funcs: Vec<IrFunc>,
         timeout: Duration,
@@ -4889,7 +4664,7 @@ mod tests {
             head_sha.clone(),
             base_sha.clone(),
             &KagamiDiffScope::from_paths(&focus),
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
 
@@ -4994,7 +4769,7 @@ mod tests {
             head_sha.clone(),
             head_sha,
             &KagamiDiffScope::from_paths(&focus),
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
         assert_eq!(
@@ -5102,7 +4877,7 @@ mod tests {
             head_sha,
             base_sha,
             &scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
         assert_eq!(
@@ -5155,7 +4930,7 @@ mod tests {
             head_sha.clone(),
             head_sha,
             &KagamiDiffScope::from_paths(&focus),
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
         assert_eq!(
@@ -5217,7 +4992,7 @@ mod tests {
             head_sha.clone(),
             head_sha,
             &KagamiDiffScope::from_paths(&focus),
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
         assert_eq!(
@@ -5276,7 +5051,7 @@ mod tests {
             head_sha.clone(),
             head_sha,
             &KagamiDiffScope::from_paths(&focus),
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
         assert_eq!(
@@ -5310,7 +5085,7 @@ mod tests {
             head_sha.clone(),
             head_sha.clone(),
             &KagamiDiffScope::from_paths(&focus),
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             Duration::ZERO,
         );
         assert_eq!(timed_out_pf.diagnostic.stage, "kagami");
@@ -5334,7 +5109,7 @@ mod tests {
             "nonexistent-ref-0000000".to_string(),
             head_sha,
             &KagamiDiffScope::from_paths(&focus),
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
         assert_eq!(bad_pf.diagnostic.stage, "kagami");
@@ -5420,7 +5195,7 @@ mod tests {
             head_sha,
             base_sha,
             &KagamiDiffScope::from_paths(&focus),
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
         assert_eq!(preflight.diagnostic.status, "ok");
@@ -5469,7 +5244,7 @@ mod tests {
             head,
             base,
             &scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
         assert_eq!(
@@ -5540,7 +5315,7 @@ struct PreexistingDeadType {
             head_sha.clone(),
             base_sha.clone(),
             &scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
         assert_eq!(
@@ -5571,9 +5346,9 @@ struct PreexistingDeadType {
             "heuristic dynamic candidate must be filtered at default Resolved confidence; names={names:?}"
         );
 
-        let heuristic_opts = KagamiAnalysisOptions {
+        let heuristic_opts = KanteiKagamiConfig {
             min_confidence: Confidence::Heuristic,
-            ..KagamiAnalysisOptions::default()
+            ..KanteiKagamiConfig::default()
         };
         let (_idx_h, pf_heur) = KagamiIndex::build(
             repo.path().to_path_buf(),
@@ -5638,7 +5413,7 @@ struct PreexistingDeadType {
             head_sha,
             base_sha,
             &scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
         assert_eq!(
@@ -5724,7 +5499,7 @@ struct PreexistingDeadType {
             head_sha,
             base_sha,
             &scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
         assert_eq!(
@@ -5799,7 +5574,7 @@ struct PreexistingDeadType {
             head_sha,
             base_sha,
             &scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
         let findings = preflight
@@ -5911,7 +5686,7 @@ struct PreexistingDeadType {
             head_sha.clone(),
             base_sha.clone(),
             &scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
         assert_eq!(pf_default.diagnostic.status, "ok");
@@ -5927,10 +5702,10 @@ struct PreexistingDeadType {
             "cross_lang_similar=false must not pair TS with JS; got {default_pairs:?}"
         );
 
-        let cross_opts = KagamiAnalysisOptions {
+        let cross_opts = KanteiKagamiConfig {
             cross_lang_similar: true,
             min_similarity: 0.85,
-            ..KagamiAnalysisOptions::default()
+            ..KanteiKagamiConfig::default()
         };
         let (_idx_cross, pf_cross) = KagamiIndex::build(
             repo.path().to_path_buf(),
@@ -5952,233 +5727,6 @@ struct PreexistingDeadType {
                     || (fa == "src/calc.js" && fb == "src/calc.ts")
             }),
             "cross_lang_similar=true should match src/calc.ts and src/calc.js; got {cross_pairs:?}"
-        );
-    }
-
-    #[test]
-    fn test_scip_overlay_adds_exact_edges_and_surfaces_load_errors() {
-        let repo = TempGitRepo::new("scip-overlay");
-        repo.write(
-            "Cargo.toml",
-            "[package]\nname = \"scipdemo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-        );
-        repo.write(
-            "src/main.rs",
-            "mod plugin;\nfn main() {\n    // dynamic dispatch resolved only by SCIP\n}\n",
-        );
-        repo.write(
-            "src/plugin.rs",
-            "pub fn dynamic_entry() -> i32 {\n    7\n}\n",
-        );
-        let head_sha = repo.commit_all("init");
-
-        let scope = KagamiDiffScope::from_paths(&["src/plugin.rs".to_string()]);
-        let (idx_plain, pf_plain) = KagamiIndex::build(
-            repo.path().to_path_buf(),
-            head_sha.clone(),
-            head_sha.clone(),
-            &scope,
-            KagamiAnalysisOptions::default(),
-            DEFAULT_KAGAMI_TIMEOUT,
-        );
-        assert_eq!(pf_plain.diagnostic.status, "ok");
-        let plain_dead = pf_plain.dead.expect("expected plain dead report");
-        assert!(
-            plain_dead
-                .report
-                .symbols
-                .iter()
-                .any(|s| s.symbol == "dynamic_entry"),
-            "without SCIP, dynamic_entry should appear dead"
-        );
-        let plain_br = idx_plain
-            .blast_radius(&BlastQuery::new(
-                "src/plugin.rs",
-                Some("dynamic_entry".to_string()),
-            ))
-            .unwrap();
-        assert_eq!(plain_br["total_impacted"], 0);
-
-        let scip_path = repo.path().join("index.scip.json");
-        let scip_json = serde_json::json!({
-            "metadata": { "project_root": format!("file://{}", repo.path().display()) },
-            "documents": [
-                {
-                    "relative_path": "src/plugin.rs",
-                    "occurrences": [
-                        { "range": [0, 7, 20], "symbol": "rust-analyzer cargo scipdemo 0.1.0 plugin/dynamic_entry().", "symbol_roles": 1 }
-                    ]
-                },
-                {
-                    "relative_path": "src/main.rs",
-                    "occurrences": [
-                        { "range": [1, 3, 7], "symbol": "rust-analyzer cargo scipdemo 0.1.0 main().", "symbol_roles": 1 },
-                        { "range": [2, 4, 17], "symbol": "rust-analyzer cargo scipdemo 0.1.0 plugin/dynamic_entry().", "symbol_roles": 0 }
-                    ]
-                }
-            ]
-        });
-        std::fs::write(
-            &scip_path,
-            serde_json::to_string_pretty(&scip_json).unwrap(),
-        )
-        .unwrap();
-
-        let scip_opts = KagamiAnalysisOptions {
-            scip_files: vec![ScipSource {
-                path: scip_path,
-                repo_confined: true,
-            }],
-            ..KagamiAnalysisOptions::default()
-        };
-        let (idx_scip, pf_scip) = KagamiIndex::build(
-            repo.path().to_path_buf(),
-            head_sha.clone(),
-            head_sha.clone(),
-            &scope,
-            scip_opts,
-            DEFAULT_KAGAMI_TIMEOUT,
-        );
-        assert_eq!(
-            pf_scip.diagnostic.status, "ok",
-            "{}",
-            pf_scip.diagnostic.message
-        );
-        assert!(
-            pf_scip.diagnostic.message.contains("scip=1 edges"),
-            "msg={}",
-            pf_scip.diagnostic.message
-        );
-        let scip_dead = pf_scip.dead.expect("expected scip dead report");
-        assert_eq!(
-            scip_dead.report.total_dead, 0,
-            "SCIP caller edge must keep dynamic_entry alive; dead={scip_dead:?}"
-        );
-        let scip_br = idx_scip
-            .blast_radius(&BlastQuery::new(
-                "src/plugin.rs",
-                Some("dynamic_entry".to_string()),
-            ))
-            .unwrap();
-        let impacts = scip_br["impacts"].as_array().unwrap();
-        assert!(
-            impacts.iter().any(|i| {
-                i["symbol"].as_str() == Some("main")
-                    && i["confidence"].as_str() == Some("exact")
-                    && i["via_bridge"].as_str() == Some("SCIP")
-            }),
-            "expected SCIP exact edge from main; impacts={impacts:?}"
-        );
-
-        // Missing SCIP file reports error diagnostic while keeping graph usable
-        let bad_scip_opts = KagamiAnalysisOptions {
-            scip_files: vec![ScipSource {
-                path: repo.path().join("missing.scip"),
-                repo_confined: false,
-            }],
-            ..KagamiAnalysisOptions::default()
-        };
-        let (idx_bad, pf_bad) = KagamiIndex::build(
-            repo.path().to_path_buf(),
-            head_sha.clone(),
-            head_sha.clone(),
-            &scope,
-            bad_scip_opts,
-            DEFAULT_KAGAMI_TIMEOUT,
-        );
-        assert_eq!(pf_bad.diagnostic.status, "error");
-        assert!(
-            pf_bad.diagnostic.message.contains("kagami scip failed"),
-            "msg={}",
-            pf_bad.diagnostic.message
-        );
-        assert!(
-            idx_bad
-                .blast_radius(&BlastQuery::new(
-                    "src/plugin.rs",
-                    Some("dynamic_entry".to_string())
-                ))
-                .is_ok()
-        );
-
-        // Symlink escape from repo-confined config SCIP path is rejected
-        let outside_repo = TempGitRepo::new("scip-outside");
-        outside_repo.write("outside.scip.json", "{}");
-        let outside_file = outside_repo.path().join("outside.scip.json");
-        let link_path = repo.path().join("escape.scip.json");
-        #[cfg(unix)]
-        {
-            let _ = std::os::unix::fs::symlink(&outside_file, &link_path);
-            let escape_opts = KagamiAnalysisOptions {
-                scip_files: vec![ScipSource {
-                    path: link_path,
-                    repo_confined: true,
-                }],
-                ..KagamiAnalysisOptions::default()
-            };
-            let (_idx_esc, pf_esc) = KagamiIndex::build(
-                repo.path().to_path_buf(),
-                head_sha.clone(),
-                head_sha,
-                &scope,
-                escape_opts,
-                DEFAULT_KAGAMI_TIMEOUT,
-            );
-            assert_eq!(pf_esc.diagnostic.status, "error");
-            assert!(
-                pf_esc
-                    .diagnostic
-                    .message
-                    .contains("escapes repository root"),
-                "msg={}",
-                pf_esc.diagnostic.message
-            );
-        }
-    }
-
-    #[test]
-    fn test_analysis_options_merges_config_and_cli_scip_paths() {
-        let repo = TempGitRepo::new("opts-merge");
-        repo.write("src/main.rs", "fn main() {}\n");
-        repo.write("target/a.scip", "{}");
-        let _ = repo.commit_all("init");
-        let subdir = repo.path().join("src");
-        let cfg = KanteiKagamiConfig {
-            scip_files: vec!["target/a.scip".to_string(), "target/a.scip/".to_string()],
-            min_confidence: Confidence::Exact,
-            cross_lang_similar: true,
-            min_similarity: 0.92,
-            ..Default::default()
-        };
-        let toplevel = git::toplevel(&subdir).unwrap();
-        let cli_a_alias = toplevel.join("target").join(".").join("a.scip");
-        let cli_b = PathBuf::from("/tmp/b.scip.json");
-        let opts = KagamiAnalysisOptions::from_config_and_cli(
-            &subdir,
-            &cfg,
-            &[cli_a_alias.clone(), cli_b.clone()],
-        );
-        assert_eq!(opts.min_confidence, Confidence::Exact);
-        assert!(opts.cross_lang_similar);
-        assert_eq!(opts.min_similarity, 0.92);
-        // Existing target/a.scip deduplicates with its CLI alias (retaining the CLI path & policy),
-        // while the malformed trailing-slash config entry remains separate and does not swallow CLI a.scip.
-        assert_eq!(
-            opts.scip_files,
-            vec![
-                ScipSource {
-                    path: cli_a_alias,
-                    repo_confined: false,
-                },
-                ScipSource {
-                    path: toplevel.join("target/a.scip/"),
-                    repo_confined: true,
-                },
-                ScipSource {
-                    path: cli_b,
-                    repo_confined: false,
-                },
-            ]
         );
     }
 
@@ -6207,7 +5755,7 @@ struct PreexistingDeadType {
             head_sha,
             base_sha,
             &scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
         let dead = pf.dead.expect("expected dead report");
@@ -6229,7 +5777,7 @@ struct PreexistingDeadType {
             del_head,
             del_base,
             &del_scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
         let del_docs = pf2
@@ -6267,7 +5815,7 @@ struct PreexistingDeadType {
             dir_head,
             dir_base,
             &dir_scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
         let dir_docs = pf3.doc_diagnostics.expect("expected doc diagnostics");
@@ -6296,7 +5844,7 @@ struct PreexistingDeadType {
             dup_head,
             dup_base,
             &dup_scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
         let dup_docs = pf4
@@ -6378,7 +5926,7 @@ struct PreexistingDeadType {
             head_sha,
             base_sha,
             &scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
         assert_eq!(pf.diagnostic.status, "ok", "diag={:?}", pf.diagnostic);
@@ -6470,7 +6018,7 @@ struct PreexistingDeadType {
             head,
             base,
             &scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
         let map = result.boundaries.unwrap();
@@ -6522,7 +6070,7 @@ struct PreexistingDeadType {
             head_sha,
             base_sha,
             &scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
 
@@ -6570,7 +6118,7 @@ struct PreexistingDeadType {
             head_sha.clone(),
             head_sha,
             &scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
 
@@ -6802,7 +6350,7 @@ struct PreexistingDeadType {
             head_sha,
             base_sha,
             &scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
 
@@ -6889,7 +6437,7 @@ struct PreexistingDeadType {
             head,
             base,
             &scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
 
@@ -6962,7 +6510,7 @@ struct PreexistingDeadType {
             head_sha,
             base_sha,
             &scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             Duration::from_secs(15),
         );
 
@@ -7059,7 +6607,7 @@ struct PreexistingDeadType {
             add_sha,
             base_sha.clone(),
             &add_scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             Duration::from_secs(15),
         );
         assert!(add_preflight.unchanged_dead.into_report().is_none());
@@ -7082,7 +6630,7 @@ struct PreexistingDeadType {
             cfg_sha.clone(),
             base_sha.clone(),
             &cfg_scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             Duration::from_secs(15),
         );
         assert!(
@@ -7098,7 +6646,7 @@ struct PreexistingDeadType {
             cfg_sha,
             base_sha,
             &KagamiDiffScope::default(),
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             Duration::from_secs(15),
         );
         assert!(tight_idx.inner.base.get().is_none());
@@ -7119,78 +6667,6 @@ struct PreexistingDeadType {
             base_blast.is_ok(),
             "base blast_radius must still succeed: {base_blast:?}"
         );
-    }
-
-    #[test]
-    fn test_scip_pre_post_intersection_prevents_false_positive_differential_dead() {
-        let mk_sym = |file: &str, name: &str| DeadSymbol {
-            symbol: name.to_string(),
-            kind: SymbolKind::Function,
-            lang: Language::Rust,
-            file: file.to_string(),
-            span: kagami::model::Span {
-                start_line: 1,
-                end_line: 3,
-            },
-            reason: "unreferenced".to_string(),
-            confidence: Confidence::Resolved,
-        };
-        let head_mod_scopes = HashMap::new();
-        let mut base_counts: HashMap<DeadKey, usize> = HashMap::from([(
-            (
-                "src/a.rs".to_string(),
-                String::new(),
-                "preexisting_dead".to_string(),
-                SymbolKind::Function,
-            ),
-            1,
-        )]);
-        // Pre-SCIP head: preexisting_dead, genuine_newly_dead, scip_proved_live
-        let pre_scip: HashMap<DeadKey, usize> = HashMap::from([
-            (
-                (
-                    "src/a.rs".to_string(),
-                    String::new(),
-                    "preexisting_dead".to_string(),
-                    SymbolKind::Function,
-                ),
-                1,
-            ),
-            (
-                (
-                    "src/a.rs".to_string(),
-                    String::new(),
-                    "genuine_newly_dead".to_string(),
-                    SymbolKind::Function,
-                ),
-                1,
-            ),
-            (
-                (
-                    "src/a.rs".to_string(),
-                    String::new(),
-                    "scip_proved_live".to_string(),
-                    SymbolKind::Function,
-                ),
-                1,
-            ),
-        ]);
-        // Post-SCIP head: preexisting_dead, genuine_newly_dead, and scip_pruned_false_positive
-        // (the latter was live pre-SCIP via a guessed edge that SCIP pruned, while base had no SCIP).
-        let post_syms = vec![
-            mk_sym("src/a.rs", "preexisting_dead"),
-            mk_sym("src/a.rs", "genuine_newly_dead"),
-            mk_sym("src/a.rs", "scip_pruned_false_positive"),
-        ];
-        let filtered = filter_newly_dead(
-            post_syms,
-            &head_mod_scopes,
-            &mut base_counts,
-            Some(&pre_scip),
-            |f| Some(f.to_string()),
-        );
-        let names: Vec<&str> = filtered.iter().map(|s| s.symbol.as_str()).collect();
-        assert_eq!(names, vec!["genuine_newly_dead"]);
     }
 
     #[test]
@@ -7232,7 +6708,7 @@ struct PreexistingDeadType {
             head_sha,
             base_sha,
             &scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             Duration::from_secs(15),
         );
         let pairs = preflight.similar.expect("similar report present").pairs;
@@ -7282,7 +6758,7 @@ struct PreexistingDeadType {
             head_sha,
             base_sha,
             &scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             Duration::from_secs(15),
         );
         let dead = preflight.dead.expect("dead report present");
@@ -7329,7 +6805,7 @@ struct PreexistingDeadType {
             head_sha,
             base_sha,
             &scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             Duration::from_secs(15),
         );
         let unchanged = preflight
@@ -7379,7 +6855,7 @@ struct PreexistingDeadType {
             b_head,
             b_base,
             &b_scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             Duration::from_secs(15),
         );
         let b_pairs = b_preflight.similar.expect("similar present").pairs;
@@ -7404,7 +6880,7 @@ struct PreexistingDeadType {
             m_head,
             m_base,
             &m_scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             Duration::from_secs(15),
         );
         let doc_diag = m_preflight
@@ -7444,7 +6920,7 @@ struct PreexistingDeadType {
             ep_head,
             ep_base,
             &ep_scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             Duration::from_secs(15),
         );
         let ep_unchanged = ep_preflight
@@ -7496,7 +6972,7 @@ struct PreexistingDeadType {
         let head_sha = repo.commit_all("init");
 
         let scope = KagamiDiffScope::default();
-        let opts = KagamiAnalysisOptions {
+        let opts = KanteiKagamiConfig {
             exclude_globs: vec!["generated/**".to_string()],
             ..Default::default()
         };
@@ -7540,7 +7016,7 @@ struct PreexistingDeadType {
             head_sha.clone(),
             head_sha,
             &scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             Duration::from_secs(15),
         );
 
@@ -7608,7 +7084,7 @@ struct PreexistingDeadType {
             head_sha,
             base_sha,
             &scope,
-            KagamiAnalysisOptions::default(),
+            KanteiKagamiConfig::default(),
             Duration::from_secs(15),
         );
         let sim = preflight.similar.expect("expected similar output");
