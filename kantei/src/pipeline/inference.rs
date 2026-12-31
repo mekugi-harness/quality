@@ -13,6 +13,9 @@ pub struct ReviewArgs {
     /// Task and scope file in JSON or Markdown
     #[arg(long)]
     pub pr_context: Option<PathBuf>,
+    /// Save stage replies and the report to a new private JSONL file outside the repository
+    #[arg(long, value_name = "PATH")]
+    pub transcript: Option<PathBuf>,
     /// Inference backend (overrides .kantei.toml [inference]; built-in default: openai)
     #[arg(long, value_enum)]
     pub backend: Option<Backend>,

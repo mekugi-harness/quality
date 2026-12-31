@@ -75,7 +75,7 @@ fn inference(repo: &TempRepo, command: &str, args: &[&str]) -> std::process::Out
         .env("HOME", dir)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("OPENAI_API_KEY", "test")
+        .env("OPENAI_API_KEY", "fixture-openai-key")
         .env("ANTHROPIC_AUTH_TOKEN", "ambient-token")
         .env("ANTHROPIC_API_KEY", "ambient-key")
         .args([
@@ -1823,6 +1823,108 @@ fn trace_proof() -> Value {
         "decision":"survived", "proof_type":"reachability_trace", "rejection_reason":null,
         "evidence":"driver.rs:2 (main) -> one.rs:1 (total) -> failing_state: wrong result"
     })
+}
+
+fn read_transcript(path: &std::path::Path) -> Vec<Value> {
+    let data = fs::read_to_string(path).unwrap();
+    assert!(!data.contains("api_key"));
+    assert!(!data.contains("ambient-token"));
+    assert!(!data.contains("turn_state"));
+    assert!(!data.contains("fixture-openai-key"));
+    assert!(!data.contains("diff --git"));
+    assert!(!data.contains("PRIVATE_SCOPE_MARKER"));
+    data.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn private_transcript_preserves_the_actual_malformed_reply_and_report_without_cache() {
+    let repo = candidate_fixture();
+    let output = TempRepo::new("logs");
+    let path = output.path().join("review.jsonl");
+    fs::write(repo.path().join("scope.md"), "PRIVATE_SCOPE_MARKER").unwrap();
+    let args = [
+        "--transcript",
+        path.to_str().unwrap(),
+        "--no-cache",
+        "--pr-context",
+        "scope.md",
+    ];
+    let mut bad = candidate([1, 1]);
+    bad.as_object_mut().unwrap().remove("severity");
+    bad["initial_evidence"] = json!("provider echoed fixture-openai-key");
+    let malformed = json!({"candidates":[bad]}).to_string();
+    reply_with_candidates(&repo, &malformed);
+    let report = review(&repo, &args, 3);
+    let entries = read_transcript(&path);
+    assert_eq!(entries[0]["command"], "run");
+    assert_eq!(entries[0]["head_sha"], report["target"]["head_sha"]);
+    let critic = entries
+        .iter()
+        .find(|e| e["stage"] == "shard_critic_0")
+        .unwrap();
+    assert_eq!(critic["source"], "provider");
+    assert_eq!(
+        critic["text"],
+        malformed.replace("fixture-openai-key", "[REDACTED]")
+    );
+    assert_eq!(entries.last().unwrap()["report"], report);
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+
+    // A later run must not overwrite the original or start inference.
+    take_requests(repo.path());
+    let existing = invoke(&repo, &args);
+    assert_eq!(existing.status.code(), Some(2));
+    assert_eq!(read_transcript(&path), entries);
+    assert!(take_requests(repo.path()).is_empty());
+}
+
+#[test]
+fn transcript_records_cached_and_standalone_results() {
+    let repo = fixture(20);
+    let output = TempRepo::new("logs");
+    let cached = output.path().join("cached.jsonl");
+    let standalone = output.path().join("challenge.jsonl");
+    review(&repo, &[], 0);
+    let report = review(&repo, &["--transcript", cached.to_str().unwrap()], 0);
+    assert_eq!(report["usage"]["stage_calls"], 0);
+    let entries = read_transcript(&cached);
+    assert_eq!(entries.iter().filter(|e| e["source"] == "cache").count(), 2);
+
+    let (proposal, defense) = challenge_replies();
+    mock_challenge(&repo, &proposal, &defense);
+    let report = inferred_json(
+        &repo,
+        "challenge",
+        &["--transcript", standalone.to_str().unwrap()],
+        0,
+    );
+    let entries = read_transcript(&standalone);
+    assert_eq!(entries[0]["command"], "challenge");
+    assert_eq!(entries.last().unwrap()["report"], report);
+    let replies: Vec<_> = entries.iter().filter_map(|e| e["text"].as_str()).collect();
+    assert_eq!(replies.len(), 2);
+    assert_eq!(serde_json::from_str::<Value>(replies[1]).unwrap(), defense);
+}
+
+#[test]
+fn transcript_cannot_write_through_a_checkout_alias_or_replace_decisions() {
+    let repo = fixture(20);
+    let output = TempRepo::new("logs");
+    let alias = output.path().join("alias");
+    std::os::unix::fs::symlink(repo.path(), &alias).unwrap();
+    let inside = alias.join("untouched.jsonl");
+    let invalid = invoke(&repo, &["--transcript", inside.to_str().unwrap()]);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("outside"));
+    assert!(!inside.exists());
+    let same = output.path().join("shared");
+    let name = same.to_str().unwrap();
+    let conflict = invoke(&repo, &["--transcript", name, "--decision-log", name]);
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(!same.exists());
+    assert!(take_requests(repo.path()).is_empty());
 }
 
 #[test]

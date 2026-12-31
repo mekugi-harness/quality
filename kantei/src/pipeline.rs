@@ -17,6 +17,7 @@ use crate::prompts;
 use crate::runner::{self, RepoReadContext, StageConfig};
 use crate::shard::{self, ShardCandidate};
 use crate::stage_cache::{StageCache, StageCacheKeyInput, compute_cache_key};
+use crate::transcript::Transcript;
 use crate::types::{
     ApproachGateDecision, ApproachMeta, ApproachMode, BloatCandidate, BlockingFinding,
     CoverageSummary, DocWordingFinding, FindingProof, PerfFinding, RejectedFinding, ReviewReport,
@@ -769,6 +770,9 @@ async fn run_critic(
     if let Some(text) = checkpoints.get(&key) {
         let mut cached = CriticOutcome::decode(&cfg.stage, &text, false);
         if !cached.had_stage_error {
+            ctx.transcript
+                .response(&cfg, &provider_key, "cache", &text, false)
+                .await;
             cached.diagnostics[0].message = "reused from stage cache".into();
             return cached;
         }
@@ -848,6 +852,10 @@ impl AdvisoryStage {
         if let Some(text) = self.checkpoints.get(&key)
             && let Ok(parsed) = serde_json::from_str(&text)
         {
+            self.read_ctx
+                .transcript
+                .response(&cfg, &plan.cache_key, "cache", &text, false)
+                .await;
             return Ok(Some((
                 parsed,
                 StageDiagnostic::new(stage, "ok", "reused from stage cache"),
@@ -982,6 +990,7 @@ struct ReviewSnapshot {
     files: Vec<git::ChangedFile>,
     diffs: git::PinnedDiff,
     pr_context_path: Option<PathBuf>,
+    transcript: Transcript,
 }
 
 enum ReviewKind {
@@ -1012,6 +1021,7 @@ impl ReviewSnapshot {
             files,
             diffs,
             pr_context_path,
+            transcript,
         } = self;
         let pr_context = match pr_context_path {
             Some(p) => std::fs::read_to_string(&p)
@@ -1065,6 +1075,7 @@ impl ReviewSnapshot {
             index,
             diffs,
             review_prefix,
+            transcript,
         ));
         let approach = Arc::new(ApproachPlan::prepare(
             read_ctx,
@@ -1119,6 +1130,17 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             .map_err(|err| PreflightError(format!("invalid review inputs: {err:#}")))?,
         None => Default::default(),
     };
+    let transcript = Transcript::start(
+        opts.review.transcript.as_deref(),
+        &repo,
+        &target,
+        "run",
+        &[
+            opts.decision_log_path.as_deref(),
+            opts.review.pr_context.as_deref(),
+        ],
+    )
+    .await?;
     let cb_files = decision_log::check_circuit_breaker(&dlog);
     if !cb_files.is_empty() {
         metrics.circuit_breaker_triggered = true;
@@ -1160,6 +1182,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             coverage: CoverageSummary::default(),
             usage: UsageSummary::default(),
         };
+        transcript.report(&provider.auth, &report).await;
         decision_log::record(
             opts.decision_log_path.as_deref(),
             &mut dlog,
@@ -1231,6 +1254,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         files,
         diffs,
         pr_context_path: opts.review.pr_context,
+        transcript: transcript.clone(),
     };
     let generated = shard_plan.generated_files.iter().cloned().collect();
     let PreparedReview {
@@ -2065,6 +2089,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         coverage,
         usage: total_usage,
     };
+    transcript.report(&auth, &report).await;
     decision_log::record(
         opts.decision_log_path.as_deref(),
         &mut dlog,

@@ -148,6 +148,9 @@ Check `diagnostic.status` and the process exit code together.
 - `--decision-log <path>` tells `run` to carry decisions across rounds.
   Use a fixed base and a separate file per change outside the repository.
   Preflight rejects paths present in either reviewed tree.
+- `--transcript <path>` opts in to a private [JSONL record](#side-effect-guarantees)
+  for `run` or `challenge`. Give a new filename in an existing directory
+  outside the checkout, separate from the decision log and PR context.
 - `--approach` / `--no-approach`: Override `[approach].mode` for
   `kantei run`. Choose `auto` (default), `always` or `off` in the
   reviewed `.kantei.toml`. An invalid mode is a configuration error
@@ -189,9 +192,10 @@ Check `diagnostic.status` and the process exit code together.
 
 Use the same target flags as `run` (`--repo`, `--base`, `--head`,
 `--staged`, `--working-tree`, `--patch`), `--pr-context`, `--timeout-secs`
-and primary model and backend options. Both stages use the primary
-model. This command ignores `[approach].mode`; it does not use shards,
-critics, correctness falsifiers, checkpoints or a decision log.
+and `--transcript`, plus the primary model and backend options. Both
+stages use the primary model. This command ignores `[approach].mode`;
+it does not use shards, critics, correctness falsifiers, checkpoints
+or a decision log.
 
 Kantei prepares a bounded packet of design evidence, including
 Kagami boundaries, dead symbols, similar implementations and workspace
@@ -275,6 +279,17 @@ inference. Repository config cannot set the API URL or Claude executable.
   runs in memory without writing a `.kagami` index.
 - `run` can write and prune stage checkpoints in the user cache unless
   `--no-cache` is set. `plan`, `evidence` and `challenge` do not use them.
+- `--transcript` creates a new file (mode `0600` on Unix) without
+  overwriting existing paths. The `start` row identifies the command,
+  time and pinned revisions. Each `response` row has the stage, request
+  key, backend, model, elapsed milliseconds, source (`provider` or
+  `cache`), budget status and final `text` before parsing. The `report`
+  row holds the resulting JSON report, including diagnostics, even on
+  incomplete reviews. Interrupted runs may contain only earlier rows.
+  Kantei omits input prompts, raw tool exchanges, provider settings and
+  routing tokens. It masks known provider credentials. Review text can
+  contain sensitive source excerpts. Protect and remove the file when
+  finished. Transcripts are never read as checkpoints or decisions.
 - A completed review updates the specified decision log, including
   a complete rollback with an empty diff. An incomplete review or a
   pre-inference hard stop leaves the prior round intact.

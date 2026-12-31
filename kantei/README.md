@@ -155,6 +155,19 @@ inference (`circuit_breaker`).
 even when the diff is too large for review and the command exits with
 code `2`. A warning alone leaves the exit code at `0`.
 
+To diagnose an incomplete review without repeating inference, pass
+`--transcript` when starting `run` or `challenge`. Use a new file outside
+the checkout. For example:
+
+```sh
+state=$(mktemp -d)
+kantei run --base HEAD^ --head HEAD --transcript "$state/review.jsonl"
+```
+
+Find the stage named in the error and inspect its `text` in the
+[transcript](docs/CONTRACT-cli-and-output.md#side-effect-guarantees). This includes malformed responses even with `--no-cache`.
+Keep the file private. Findings can quote repository content.
+
 Evidence is advisory. Candidates still return `0`. If analysis fails,
 the command prints the reason and any usable evidence, then exits with
 code `3`. In JSON, check `diagnostic.status` before using the results.

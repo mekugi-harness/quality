@@ -4,6 +4,7 @@ use super::plan::TargetOptions;
 use super::{PreparedReview, ReviewKind, ReviewSnapshot, SCHEMA_VERSION, finish_approach};
 use crate::approach::{self, ApproachOutcome};
 use crate::git;
+use crate::transcript::Transcript;
 use crate::types::{
     ApproachFinding, ApproachMeta, ApproachMode, StageDiagnostic, TargetInfo, UsageSummary,
 };
@@ -33,6 +34,14 @@ impl ChallengeReport {
         let mut provider = review.resolve(std::mem::take(&mut config.inference), None)?;
         let files =
             git::Snapshots::new(&opts.repo).changed_files(&target.base_sha, &target.head_sha)?;
+        let transcript = Transcript::start(
+            review.transcript.as_deref(),
+            &opts.repo,
+            &target,
+            "challenge",
+            &[review.pr_context.as_deref()],
+        )
+        .await?;
         let mut diagnostics = Vec::new();
         let (outcome, usage) = if files.is_empty() {
             let mut skipped = ApproachOutcome::default();
@@ -48,6 +57,7 @@ impl ChallengeReport {
                 timeout,
             );
             let head = target.clone();
+            let transcript = transcript.clone();
             let PreparedReview {
                 approach, evidence, ..
             } = tokio::task::spawn_blocking(move || {
@@ -59,6 +69,7 @@ impl ChallengeReport {
                     files,
                     diffs,
                     pr_context_path: review.pr_context,
+                    transcript,
                 }
                 .prepare(ReviewKind::Challenge, budget)
             })
@@ -86,7 +97,7 @@ impl ChallengeReport {
             (outcome, usage)
         };
         let routing = provider.routing;
-        Ok(Self {
+        let report = Self {
             schema_version: SCHEMA_VERSION,
             target,
             backend: routing.backend,
@@ -97,7 +108,9 @@ impl ChallengeReport {
             approach_meta: outcome.meta,
             stage_diagnostics: diagnostics,
             usage,
-        })
+        };
+        transcript.report(&provider.auth, &report).await;
+        Ok(report)
     }
 
     pub fn failed(&self) -> bool {

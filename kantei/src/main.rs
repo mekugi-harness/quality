@@ -13,6 +13,7 @@ mod prompts;
 mod runner;
 mod shard;
 mod stage_cache;
+mod transcript;
 mod types;
 
 use crate::backend::Backend;

@@ -2,6 +2,7 @@ use crate::auth::{ResolvedAuth, ServiceTier};
 use crate::git;
 use crate::kagami::{BlastQuery, KagamiIndex};
 use crate::prompts;
+use crate::transcript::Transcript;
 use crate::types::{StageDiagnostic, UsageSummary};
 use anyhow::{Context, Result, bail};
 use kagami::graph::blast::Direction;
@@ -77,6 +78,7 @@ impl UsageLedger {
 #[derive(Debug)]
 pub struct RepoReadContext {
     pub usage: UsageLedger,
+    pub transcript: Transcript,
     pub repo: PathBuf,
     pub base_sha: String,
     pub head_sha: String,
@@ -95,6 +97,7 @@ impl RepoReadContext {
         kagami: KagamiIndex,
         diffs: git::PinnedDiff,
         review_prefix: String,
+        transcript: Transcript,
     ) -> Self {
         Self {
             repo,
@@ -103,6 +106,7 @@ impl RepoReadContext {
             kagami,
             diffs,
             review_prefix,
+            transcript,
             usage: UsageLedger::default(),
             runtime: tokio::sync::OnceCell::new(),
             // All stages share the same allowance, including Promise.all batches.
@@ -577,6 +581,9 @@ pub async fn run_stage(
             stderr_buf.trim()
         )
     })?;
+    ctx.transcript
+        .response(cfg, &start.cache_key, "provider", &text, budget_exhausted)
+        .await;
     Ok(StageOutput {
         text,
         budget_exhausted,
@@ -988,6 +995,7 @@ mod tests {
             kagami,
             git::PinnedDiff::default(),
             String::new(),
+            Transcript::default(),
         );
 
         // Git would also match src/i.ts if [id] were a pathspec character class.
