@@ -1,8 +1,6 @@
 use crate::auth::ServiceTier;
 use crate::backend::Backend;
 use crate::git;
-use crate::togi::TogiConfig;
-use crate::ui::{self, UiConfig};
 use anyhow::{Context, Result, bail};
 use kagami::model::Confidence;
 use serde::Deserialize;
@@ -14,7 +12,6 @@ pub const DEFAULT_MAX_XBOUND_STEPS: usize = 36;
 pub const DEFAULT_MAX_FALSIFIER_STEPS: usize = 14;
 pub const DEFAULT_TRUNCATED_WARN_THRESHOLD: usize = 3;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 420;
-pub const DEFAULT_STATIC_GATES_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_CRITIC_BUDGET_FRACTION: f64 = 0.65;
 pub const DEFAULT_APPROACH_STAGE_A_STEPS: usize = 10;
 pub const DEFAULT_APPROACH_STAGE_B_STEPS: usize = 12;
@@ -27,7 +24,6 @@ pub struct BudgetsConfig {
     pub max_xbound_steps: Option<usize>,
     pub max_falsifier_steps: Option<usize>,
     pub timeout_secs: Option<u64>,
-    pub static_gates_timeout_secs: Option<u64>,
     pub critic_budget_fraction: Option<f64>,
     pub approach_stage_a_steps: Option<usize>,
     pub approach_stage_b_steps: Option<usize>,
@@ -63,20 +59,6 @@ pub struct DiffConfig {
     pub max_truncated_prod_files: Option<usize>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StaticGateCheckConfig {
-    pub name: String,
-    pub command: String,
-    pub paths: Vec<String>,
-    pub timeout_secs: u64,
-    pub blocking: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct StaticGatesConfig {
-    pub checks: Vec<StaticGateCheckConfig>,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct InferenceConfig {
     pub backend: Option<Backend>,
@@ -93,38 +75,18 @@ pub struct InferenceConfig {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KanteiConfig {
-    raw_ui: Option<toml::Value>,
-    pub togi: Option<TogiConfig>,
     pub inference: InferenceConfig,
     pub diff: DiffConfig,
-    pub static_gates: StaticGatesConfig,
     pub kagami: KagamiConfig,
     pub budgets: BudgetsConfig,
 }
 
-impl KanteiConfig {
-    pub fn validate_ui(&self) -> Result<Option<UiConfig>> {
-        let Some(raw) = &self.raw_ui else {
-            return Ok(None);
-        };
-        let parsed: ui::RawUiConfig = raw
-            .clone()
-            .try_into()
-            .context("parse [ui] section in .kantei.toml")?;
-        Ok(Some(ui::validate_raw_ui_config(parsed)?))
-    }
-}
-
 #[derive(Debug, Clone, Deserialize)]
 struct RawKanteiToml {
-    ui: Option<toml::Value>,
-    togi: Option<TogiConfig>,
     #[serde(default)]
     inference: InferenceConfig,
     #[serde(default)]
     diff: Option<RawDiffConfig>,
-    #[serde(default)]
-    static_gates: Option<RawStaticGatesConfig>,
     #[serde(default)]
     kagami: Option<RawKagamiConfig>,
     #[serde(default)]
@@ -141,8 +103,6 @@ struct RawBudgetsConfig {
     max_falsifier_steps: Option<usize>,
     #[serde(default)]
     timeout_secs: Option<u64>,
-    #[serde(default)]
-    static_gates_timeout_secs: Option<u64>,
     #[serde(default)]
     critic_budget_fraction: Option<f64>,
     #[serde(default)]
@@ -179,32 +139,6 @@ struct RawDiffConfig {
     max_truncated_prod_files: Option<usize>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-struct RawStaticGatesConfig {
-    #[serde(default)]
-    checks: Vec<RawStaticGateCheck>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct RawStaticGateCheck {
-    name: String,
-    command: String,
-    #[serde(default)]
-    paths: Vec<String>,
-    #[serde(default = "default_static_gate_timeout_secs")]
-    timeout_secs: u64,
-    #[serde(default = "default_static_gate_blocking")]
-    blocking: bool,
-}
-
-fn default_static_gate_timeout_secs() -> u64 {
-    120
-}
-
-fn default_static_gate_blocking() -> bool {
-    true
-}
-
 pub fn parse_kantei_config(raw: &str) -> Result<KanteiConfig> {
     let parsed: RawKanteiToml = toml::from_str(raw).context("parse .kantei.toml")?;
 
@@ -225,36 +159,6 @@ pub fn parse_kantei_config(raw: &str) -> Result<KanteiConfig> {
             }
         }
         None => DiffConfig::default(),
-    };
-
-    let static_gates = match parsed.static_gates {
-        Some(raw_sg) => {
-            let mut checks = Vec::with_capacity(raw_sg.checks.len());
-            for c in raw_sg.checks {
-                let name = c.name.trim().to_string();
-                if name.is_empty() {
-                    bail!("[[static_gates.checks]].name in .kantei.toml must not be empty");
-                }
-                let command = c.command.trim().to_string();
-                if command.is_empty() {
-                    bail!("[[static_gates.checks]].command in .kantei.toml must not be empty");
-                }
-                checks.push(StaticGateCheckConfig {
-                    name,
-                    command,
-                    paths: c
-                        .paths
-                        .into_iter()
-                        .map(|p| p.trim().to_string())
-                        .filter(|p| !p.is_empty())
-                        .collect(),
-                    timeout_secs: c.timeout_secs.max(1),
-                    blocking: c.blocking,
-                });
-            }
-            StaticGatesConfig { checks }
-        }
-        None => StaticGatesConfig::default(),
     };
 
     let kagami = match parsed.kagami {
@@ -298,11 +202,8 @@ pub fn parse_kantei_config(raw: &str) -> Result<KanteiConfig> {
     };
 
     Ok(KanteiConfig {
-        raw_ui: parsed.ui,
-        togi: parsed.togi.map(TogiConfig::validate).transpose()?,
         inference: parsed.inference,
         diff,
-        static_gates,
         kagami,
         budgets: parse_budgets_config(parsed.budgets)?,
     })
@@ -325,9 +226,6 @@ fn parse_budgets_config(raw: Option<RawBudgetsConfig>) -> Result<BudgetsConfig> 
         && t < 30
     {
         bail!("[budgets].timeout_secs in .kantei.toml must be >= 30 (got {t})");
-    }
-    if b.static_gates_timeout_secs == Some(0) {
-        bail!("[budgets].static_gates_timeout_secs in .kantei.toml must be > 0");
     }
     if let Some(frac) = b.critic_budget_fraction
         && (!frac.is_finite() || !(0.2..=0.9).contains(&frac))
@@ -353,7 +251,6 @@ fn parse_budgets_config(raw: Option<RawBudgetsConfig>) -> Result<BudgetsConfig> 
         max_xbound_steps: b.max_xbound_steps,
         max_falsifier_steps: b.max_falsifier_steps,
         timeout_secs: b.timeout_secs,
-        static_gates_timeout_secs: b.static_gates_timeout_secs,
         critic_budget_fraction: b.critic_budget_fraction,
         approach_stage_a_steps: b.approach_stage_a_steps,
         approach_stage_b_steps: b.approach_stage_b_steps,
@@ -405,27 +302,10 @@ auditor_model = "haiku"
 thinking_effort = "high"
 service_tier = "default"
 
-[ui]
-command = "npm run dev"
-ready_url = "http://127.0.0.1:5173"
-routes = ["/", "/settings"]
-
 [diff]
 exclude_globs = ["docs/generated/**", "*.snap.json"]
 max_shard_bytes = 65536
 max_truncated_prod_files = 4
-
-[[static_gates.checks]]
-name = "cargo-check"
-command = "cargo check --all-targets"
-paths = ["src/**", "Cargo.toml"]
-timeout_secs = 90
-blocking = true
-
-[[static_gates.checks]]
-name = "docs-lint"
-command = "echo ok"
-blocking = false
 
 [kagami]
 min_confidence = "exact"
@@ -448,21 +328,12 @@ exclude_globs = ["vendor/**", "*.generated.rs"]
                 service_tier: Some(ServiceTier::Default),
             }
         );
-        let ui = cfg.validate_ui().unwrap().unwrap();
-        assert_eq!(ui.command, "npm run dev");
-        assert_eq!(ui.routes, vec!["/", "/settings"]);
         assert_eq!(
             cfg.diff.exclude_globs,
             vec!["docs/generated/**", "*.snap.json"]
         );
         assert_eq!(cfg.diff.max_shard_bytes, Some(65536));
         assert_eq!(cfg.diff.max_truncated_prod_files, Some(4));
-        assert_eq!(cfg.static_gates.checks.len(), 2);
-        assert_eq!(cfg.static_gates.checks[0].name, "cargo-check");
-        assert_eq!(cfg.static_gates.checks[0].timeout_secs, 90);
-        assert!(cfg.static_gates.checks[0].blocking);
-        assert_eq!(cfg.static_gates.checks[1].timeout_secs, 120);
-        assert!(!cfg.static_gates.checks[1].blocking);
         assert_eq!(cfg.kagami.min_confidence, Confidence::Exact);
         assert!(cfg.kagami.cross_lang_similar);
         assert_eq!(cfg.kagami.min_similarity, 0.9);
@@ -491,14 +362,6 @@ exclude_globs = ["vendor/**", "*.generated.rs"]
         assert_eq!(zero_trunc.diff.max_truncated_prod_files, Some(0));
         let custom_xbound = parse_kantei_config("[budgets]\nmax_xbound_steps = 48\n").unwrap();
         assert_eq!(custom_xbound.budgets.max_xbound_steps, Some(48));
-        assert!(
-            parse_kantei_config("[[static_gates.checks]]\nname = \"\"\ncommand = \"true\"\n")
-                .is_err()
-        );
-        assert!(
-            parse_kantei_config("[[static_gates.checks]]\nname = \"lint\"\ncommand = \"   \"\n")
-                .is_err()
-        );
         assert!(parse_kantei_config("[kagami]\nmin_confidence = \"bogus\"\n").is_err());
         assert!(parse_kantei_config("[kagami]\nmin_similarity = -0.1\n").is_err());
         assert!(parse_kantei_config("[kagami]\nmin_similarity = 1.1\n").is_err());
@@ -506,7 +369,6 @@ exclude_globs = ["vendor/**", "*.generated.rs"]
         assert!(parse_kantei_config("[budgets]\nmax_critic_steps = 0\n").is_err());
         assert!(parse_kantei_config("[budgets]\nmax_falsifier_steps = 0\n").is_err());
         assert!(parse_kantei_config("[budgets]\ntimeout_secs = 10\n").is_err());
-        assert!(parse_kantei_config("[budgets]\nstatic_gates_timeout_secs = 0\n").is_err());
         assert!(parse_kantei_config("[budgets]\ncritic_budget_fraction = 0.95\n").is_err());
         assert!(parse_kantei_config("[budgets]\ncritic_budget_fraction = 0.1\n").is_err());
         assert!(parse_kantei_config("[budgets]\napproach_stage_a_steps = 0\n").is_err());
@@ -519,7 +381,6 @@ exclude_globs = ["vendor/**", "*.generated.rs"]
 max_critic_steps = 36
 max_falsifier_steps = 18
 timeout_secs = 600
-static_gates_timeout_secs = 180
 critic_budget_fraction = 0.7
 approach_stage_a_steps = 12
 approach_stage_b_steps = 16
@@ -530,29 +391,10 @@ approach_total_timeout_secs = 300
         assert_eq!(cfg.budgets.max_critic_steps, Some(36));
         assert_eq!(cfg.budgets.max_falsifier_steps, Some(18));
         assert_eq!(cfg.budgets.timeout_secs, Some(600));
-        assert_eq!(cfg.budgets.static_gates_timeout_secs, Some(180));
         assert_eq!(cfg.budgets.critic_budget_fraction, Some(0.7));
         assert_eq!(cfg.budgets.approach_stage_a_steps, Some(12));
         assert_eq!(cfg.budgets.approach_stage_b_steps, Some(16));
         assert_eq!(cfg.budgets.approach_stage_timeout_secs, Some(150));
         assert_eq!(cfg.budgets.approach_total_timeout_secs, Some(300));
-    }
-
-    #[test]
-    fn test_invalid_ui_section_deferred_until_validate_ui() {
-        let raw = r#"
-[ui]
-command = "npm run dev"
-ready_url = "http://127.0.0.1:5173"
-viewports = ["mobile"]
-
-[diff]
-exclude_globs = ["*.snap"]
-"#;
-        // Loading config succeeds when UI validation is skipped
-        let cfg = parse_kantei_config(raw).unwrap();
-        assert_eq!(cfg.diff.exclude_globs, vec!["*.snap"]);
-        // Validating UI rejects the invalid viewport shorthand
-        assert!(cfg.validate_ui().is_err());
     }
 }

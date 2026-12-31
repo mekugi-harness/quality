@@ -8,33 +8,27 @@ fn main() {
         "runtime/claude_backend.ts",
         "runtime/provider.ts",
         "runtime/sandbox.ts",
-        "runtime/ui_probe.ts",
         "runtime/build.ts",
     ];
     for src in sources {
         println!("cargo:rerun-if-changed={src}");
     }
-    let dists = [
-        Path::new("src/dist/runtime.mjs"),
-        Path::new("src/dist/ui_probe.mjs"),
-    ];
-    let needs_rebuild = dists.iter().any(|dist| {
-        !dist.exists()
-            || (Path::new("node_modules").exists()
-                && dist
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .is_some_and(|dist_mtime| {
-                        sources.iter().any(|s| {
-                            Path::new(s)
-                                .metadata()
-                                .and_then(|m| m.modified())
-                                .ok()
-                                .is_some_and(|src_mtime| src_mtime > dist_mtime)
-                        })
-                    }))
-    });
+    let dist = Path::new("src/dist/runtime.mjs");
+    let needs_rebuild = !dist.exists()
+        || (Path::new("node_modules").exists()
+            && dist
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .is_some_and(|dist_mtime| {
+                    sources.iter().any(|s| {
+                        Path::new(s)
+                            .metadata()
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .is_some_and(|src_mtime| src_mtime > dist_mtime)
+                    })
+                }));
     if needs_rebuild {
         let status = Command::new("bun")
             .arg("runtime/build.ts")

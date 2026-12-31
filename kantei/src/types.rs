@@ -19,21 +19,6 @@ pub struct TargetInfo {
     pub head_sha: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StaticCheckResult {
-    pub name: String,
-    pub command: String,
-    pub passed: bool,
-    pub exit_code: i32,
-    pub output_excerpt: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StaticGateReport {
-    pub status: String, // "passed" | "failed" | "skipped"
-    pub checks: Vec<StaticCheckResult>,
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DiffMetrics {
     pub files_changed: usize,
@@ -45,8 +30,6 @@ pub struct DiffMetrics {
     pub branch_delta: isize,
     pub circuit_breaker_triggered: bool,
     pub circuit_breaker_files: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub verified_finding_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_change: Option<RoundChange>,
 }
@@ -65,7 +48,7 @@ pub struct RoundChange {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FindingProof {
     #[serde(rename = "type")]
-    pub proof_type: String, // "repro_test" | "reachability_trace"
+    pub proof_type: String,
     pub verified: bool,
     pub evidence: String,
 }
@@ -244,58 +227,6 @@ pub struct ApproachFinding {
     pub steelman_defense_considered: ApproachSteelmanDefense,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UiFinding {
-    pub id: String,
-    pub kind: String, // "console_error" | "page_error" | "failed_request" | "horizontal_overflow" | "clipped_control" | "low_contrast" | a togi rule such as "stray-divider"
-    pub severity: String,
-    pub route: String,
-    pub viewport: String,
-    pub summary: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub selector: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub details: Option<String>,
-    /// `path:line` in the repository, known for togi findings only.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
-}
-
-/// What togi looked at in the head. Defects the base already has are only counted.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TogiMeta {
-    pub status: String, // "skipped_no_ui_changes" | "skipped_by_flag" | "ran"
-    pub states_rendered: usize,
-    pub states_partial: usize,
-    pub states_blank: usize,
-    pub states_failed: usize,
-    pub existing_findings: usize,
-    /// Why the base could not be compared; every finding is then reported.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UiMeta {
-    pub status: String, // "skipped_no_ui_changes" | "skipped_not_configured" | "skipped_by_flag" | "ran"
-    pub routes_checked: usize,
-    pub viewports_checked: usize,
-    /// Present when `.kantei.toml` has a `[togi]` section.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub togi: Option<TogiMeta>,
-}
-
-impl Default for UiMeta {
-    fn default() -> Self {
-        Self {
-            status: "skipped_no_ui_changes".to_string(),
-            routes_checked: 0,
-            viewports_checked: 0,
-            togi: None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RoutingInfo {
     #[serde(default)]
@@ -404,7 +335,6 @@ pub struct ReviewReport {
     pub target: TargetInfo,
     pub routing: RoutingInfo,
     pub verdict: Verdict,
-    pub static_gates: StaticGateReport,
     pub diff_metrics: DiffMetrics,
     pub blocking_findings: Vec<BlockingFinding>,
     pub doc_and_wording_findings: Vec<DocWordingFinding>,
@@ -414,8 +344,6 @@ pub struct ReviewReport {
     pub rejected_findings: Vec<RejectedFinding>,
     pub approach_findings: Vec<ApproachFinding>,
     pub approach_meta: ApproachMeta,
-    pub ui_findings: Vec<UiFinding>,
-    pub ui_meta: UiMeta,
     #[serde(default)]
     pub coverage: CoverageSummary,
     pub usage: UsageSummary,

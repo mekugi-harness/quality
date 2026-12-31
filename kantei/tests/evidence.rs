@@ -45,23 +45,14 @@ fn pinned_evidence_includes_old_callers_documents_and_bridges_without_checks() {
     let provider = root.join(".git/claude");
     fs::write(&provider, format!("#!/bin/sh\n{sentinel}\nexit 1\n")).unwrap();
     fs::set_permissions(provider, fs::Permissions::from_mode(0o755)).unwrap();
-    let config = format!(
-        r#"
+    let config = r#"
 [inference]
 backend = "claude"
 [diff]
 exclude_globs = ["skip/**"]
 [kagami]
 exclude_globs = ["ignored/**"]
-[[static_gates.checks]]
-name = "sentinel"
-command = "{sentinel}"
-[ui]
-command = "{sentinel}"
-ready_url = "http://127.0.0.1:5173"
-routes = ["/"]
-"#
-    );
+"#;
     let helpers = "fn already_dead() {}\nfn retired() {}\n";
     write_files(
         root,
@@ -94,7 +85,7 @@ routes = ["/"]
     write_files(
         root,
         &[
-            (".kantei.toml", &config),
+            (".kantei.toml", config),
             ("docs/guide.md", "# Guide\n\n## Install\n"),
             (
                 "src/main.rs",

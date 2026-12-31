@@ -8,18 +8,11 @@ mod doctor;
 mod git;
 mod kagami;
 mod pipeline;
-mod process;
 mod prompts;
-mod repro;
 mod runner;
 mod shard;
 mod stage_cache;
-mod static_gates;
-mod togi;
 mod types;
-mod ui;
-mod verification;
-mod worktree_pool;
 
 use crate::approach_gate::ApproachMode;
 use crate::auth::ServiceTier;
@@ -27,8 +20,7 @@ use crate::backend::Backend;
 use crate::config::InferenceConfig;
 use crate::pipeline::evidence::Evidence;
 use crate::pipeline::plan::{DiffOptions, ReviewPlan, TargetOptions};
-use crate::pipeline::{PreflightError, RunOptions, VerifyReproMode};
-use crate::repro::SandboxMode;
+use crate::pipeline::{PreflightError, RunOptions};
 use crate::types::{ReviewReport, Verdict};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -65,12 +57,12 @@ enum Commands {
         #[arg(long, value_enum, default_value = "markdown")]
         format: OutputFormat,
     },
-    /// Check host prerequisites (git, bun, auth, docker, Playwright/Chromium)
+    /// Check host prerequisites (Git, Bun and inference credentials)
     Doctor {
         /// Output format for the diagnostics report
         #[arg(long, value_enum, default_value = "markdown")]
         format: OutputFormat,
-        /// Path to the target git repository (used to resolve local Playwright packages)
+        /// Repository path to identify in the host diagnostics report
         #[arg(long, default_value = ".")]
         repo: PathBuf,
         /// Restrict backend readiness checks to a single inference backend (defaults to checking both)
@@ -95,36 +87,9 @@ struct RunArgs {
     /// JSON decision log for this change (keep outside the repository)
     #[arg(long)]
     decision_log: Option<PathBuf>,
-    /// Trusted red/green test results for the preceding round (outside the repo, never executed)
-    #[arg(long, requires = "decision_log")]
-    evidence: Option<PathBuf>,
     /// Output format for the review report
     #[arg(long, value_enum, default_value = "json")]
     format: OutputFormat,
-    /// Policy for running reproduction tests to prove findings
-    #[arg(long, value_enum, default_value = "never")]
-    verify_repro: ReproArg,
-    /// Seconds per differential repro attempt (head and base together), within the review deadline
-    #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u64).range(10..))]
-    repro_timeout: u64,
-    /// Isolation mode for reproduction tests and static gates
-    #[arg(long, value_enum, default_value = "auto")]
-    sandbox: SandboxArg,
-    /// Docker image used when running repro verification and static gates in container mode
-    #[arg(long, default_value = "ubuntu:24.04")]
-    sandbox_image: String,
-    /// Run the repository's configured static gates and applicable [togi] builds
-    #[arg(long)]
-    static_gates: bool,
-    /// Run the configured [ui] Playwright audit on production UI changes
-    #[arg(long)]
-    browser: bool,
-    /// Explicitly skip repository static gates and [togi] (the default)
-    #[arg(long, conflicts_with = "static_gates")]
-    no_static_gates: bool,
-    /// Explicitly skip browser checks (the default)
-    #[arg(long, conflicts_with = "browser")]
-    skip_browser: bool,
     /// Force the Approach Challenger architectural review stage on
     #[arg(long, conflicts_with = "no_approach")]
     approach: bool,
@@ -164,7 +129,7 @@ struct RunArgs {
     /// Maximum evidence turns per Falsifier before the final answer (overrides .kantei.toml [budgets]; default: 14)
     #[arg(long)]
     max_falsifier_steps: Option<usize>,
-    /// Target wall-clock budget in seconds for the post-preflight review pipeline (minimum 30; overrides .kantei.toml [budgets].timeout_secs and sets the default static-gate budget when [budgets].static_gates_timeout_secs is unset; default: 420)
+    /// Post-preflight review budget in seconds (minimum 30; overrides [budgets].timeout_secs; default: 420)
     #[arg(long)]
     timeout_secs: Option<u64>,
     /// Override the LLM API base URL (OpenAI/Codex base URL on openai, or ANTHROPIC_BASE_URL on claude)
@@ -184,26 +149,6 @@ enum OutputFormat {
     Json,
     /// Human-readable Markdown report
     Markdown,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum ReproArg {
-    /// Require repro tests for local control-flow findings; allow reachability traces for others
-    Auto,
-    /// Require an executed reproduction test for every blocking finding
-    Always,
-    /// Skip reproduction test execution and allow reachability traces
-    Never,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum SandboxArg {
-    /// Use container mode in CI (CI=true/1) and isolated git worktrees locally
-    Auto,
-    /// Run reproduction tests and static gates in disposable locked git worktrees (under ./.worktrees when gitignored, else the kantei cache dir)
-    Worktree,
-    /// Run reproduction tests inside a network-isolated Docker container
-    Container,
 }
 
 #[tokio::main]
@@ -271,14 +216,7 @@ async fn main() -> ExitCode {
                 diff,
                 pr_context,
                 decision_log,
-                evidence,
                 format,
-                verify_repro,
-                repro_timeout,
-                sandbox,
-                sandbox_image,
-                static_gates,
-                browser,
                 approach,
                 no_approach,
                 backend,
@@ -296,8 +234,6 @@ async fn main() -> ExitCode {
                 base_url,
                 claude_bin,
                 no_cache,
-                // The legacy skip flags only conflict with explicit opt-ins.
-                ..
             } = *args;
             let approach_mode = if approach {
                 ApproachMode::ForceOn
@@ -310,21 +246,6 @@ async fn main() -> ExitCode {
                 diff,
                 pr_context_path: pr_context,
                 decision_log_path: decision_log,
-                evidence_path: evidence,
-                repro_timeout: std::time::Duration::from_secs(repro_timeout),
-                verify_repro: match verify_repro {
-                    ReproArg::Auto => VerifyReproMode::Auto,
-                    ReproArg::Always => VerifyReproMode::Always,
-                    ReproArg::Never => VerifyReproMode::Never,
-                },
-                sandbox: match sandbox {
-                    SandboxArg::Auto => SandboxMode::Auto,
-                    SandboxArg::Worktree => SandboxMode::Worktree,
-                    SandboxArg::Container => SandboxMode::Container,
-                },
-                sandbox_image,
-                no_static_gates: !static_gates,
-                skip_browser: !browser,
                 approach_mode,
                 max_critic_steps,
                 max_xbound_steps,
@@ -450,16 +371,10 @@ fn render_markdown(r: &ReviewReport) -> String {
         }
     }
     out.push('\n');
-    if !r.diff_metrics.verified_finding_ids.is_empty() {
-        out.push_str(&format!(
-            "- External regression evidence (prior round): {}\n\n",
-            r.diff_metrics.verified_finding_ids.join(", ")
-        ));
-    }
     if let Some(change) = &r.diff_metrics.round_change {
         out.push_str(&format!("- {}\n\n", change.summary()));
         if change.redesign_required {
-            out.push_str("### Redesign required\n\nStop automatic fixes. Growth exceeded 15% without a repro for every prior blocker. Review the root cause and simpler alternatives before editing.\n\n");
+            out.push_str("### Redesign required\n\nStop automatic fixes. The fix grew by more than 15% after a blocking round. Review the root cause and simpler alternatives before editing.\n\n");
         }
     }
     if r.diff_metrics.circuit_breaker_triggered {
@@ -472,17 +387,6 @@ fn render_markdown(r: &ReviewReport) -> String {
             }
             out.push('\n');
         }
-    }
-    if !r.static_gates.checks.is_empty() {
-        out.push_str(&format!("### Static Gates ({})\n\n", r.static_gates.status));
-        for c in &r.static_gates.checks {
-            let icon = if c.passed { "PASS" } else { "FAIL" };
-            out.push_str(&format!(
-                "- **[{}] {}** (`{}`) — exit {}\n",
-                icon, c.name, c.command, c.exit_code
-            ));
-        }
-        out.push('\n');
     }
     let non_ok_diags: Vec<_> = r
         .coverage
@@ -605,37 +509,6 @@ fn render_markdown(r: &ReviewReport) -> String {
         }
         out.push('\n');
     }
-    if !r.ui_findings.is_empty() {
-        out.push_str("### UI & Browser Checks\n\n");
-        for u in &r.ui_findings {
-            out.push_str(&format!(
-                "- **{} [{} / {}]** {} @ {} — {}\n",
-                u.id, u.severity, u.kind, u.route, u.viewport, u.summary
-            ));
-            if let Some(source) = &u.source {
-                out.push_str(&format!("  - Source: `{source}`\n"));
-            }
-            if let Some(sel) = &u.selector {
-                out.push_str(&format!("  - Selector: `{sel}`\n"));
-            }
-            if let Some(det) = &u.details {
-                out.push_str(&format!("  - Details: {det}\n"));
-            }
-        }
-        out.push('\n');
-    }
-    if let Some(t) = r.ui_meta.togi.as_ref().filter(|t| t.status == "ran") {
-        out.push_str(&format!(
-            "- togi: {} states rendered, {} partly, {} blank, {} failed; {} finding(s) already in the base\n",
-            t.states_rendered, t.states_partial, t.states_blank, t.states_failed, t.existing_findings
-        ));
-        if let Some(err) = &t.base_error {
-            out.push_str(&format!(
-                "- togi could not check the base, so all findings are listed: {err}\n"
-            ));
-        }
-        out.push('\n');
-    }
     if !r.rejected_findings.is_empty() {
         out.push_str("## Rejected by Falsifier\n\n");
         for rej in &r.rejected_findings {
@@ -676,42 +549,6 @@ mod tests {
         }
         let flagged = decision_log::check_circuit_breaker(&log);
         assert!(flagged.iter().any(|f| f == "src/rewriter.rs"));
-    }
-
-    #[test]
-    fn test_sandbox_auto_uses_container_in_ci() {
-        assert_eq!(
-            repro::resolve_effective_sandbox(SandboxMode::Auto, true),
-            SandboxMode::Container
-        );
-        assert_eq!(
-            repro::resolve_effective_sandbox(SandboxMode::Auto, false),
-            SandboxMode::Worktree
-        );
-        assert_eq!(
-            repro::resolve_effective_sandbox(SandboxMode::Worktree, true),
-            SandboxMode::Worktree
-        );
-    }
-
-    #[test]
-    fn test_reachability_trace_policy_enforces_local_control_flow_repro() {
-        assert!(!pipeline::is_reachability_trace_allowed(
-            "local_control_flow",
-            VerifyReproMode::Auto
-        ));
-        assert!(pipeline::is_reachability_trace_allowed(
-            "cross_file_contract",
-            VerifyReproMode::Auto
-        ));
-        assert!(!pipeline::is_reachability_trace_allowed(
-            "cross_file_contract",
-            VerifyReproMode::Always
-        ));
-        assert!(pipeline::is_reachability_trace_allowed(
-            "local_control_flow",
-            VerifyReproMode::Never
-        ));
     }
 
     #[test]
@@ -761,10 +598,6 @@ mod tests {
             },
             routing: RoutingInfo::default(),
             verdict: Verdict::CircuitBreaker,
-            static_gates: StaticGateReport {
-                status: "not_configured".to_string(),
-                checks: Vec::new(),
-            },
             diff_metrics: DiffMetrics {
                 circuit_breaker_triggered: true,
                 circuit_breaker_files: vec!["src/parser.rs".to_string()],
@@ -778,8 +611,6 @@ mod tests {
             rejected_findings: Vec::new(),
             approach_findings: Vec::new(),
             approach_meta: ApproachMeta::default(),
-            ui_findings: Vec::new(),
-            ui_meta: UiMeta::default(),
             coverage: CoverageSummary::default(),
             usage: UsageSummary::default(),
         };
@@ -792,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cli_doctor_and_skip_browser_flags() {
+    fn test_cli_doctor_and_backend_flags() {
         assert!(Cli::try_parse_from(["kantei", "doctor"]).is_ok());
         assert!(
             Cli::try_parse_from(["kantei", "doctor", "--format", "json", "--repo", "."]).is_ok()
@@ -810,7 +641,6 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["kantei", "doctor", "--backend", "openai"]).is_ok());
         assert!(Cli::try_parse_from(["kantei", "doctor", "--ui"]).is_err());
-        assert!(Cli::try_parse_from(["kantei", "run", "--skip-browser"]).is_ok());
         assert!(
             Cli::try_parse_from([
                 "kantei",
@@ -823,71 +653,12 @@ mod tests {
             .is_ok()
         );
         assert!(Cli::try_parse_from(["kantei", "run", "--kagami-bin", "/usr/bin/kagami"]).is_err());
-        assert!(Cli::try_parse_from(["kantei", "run", "--repro-timeout", "9"]).is_err());
-    }
-
-    #[test]
-    fn test_render_markdown_ui_section_only_when_non_empty() {
-        let mut report = ReviewReport {
-            schema_version: "0.9".to_string(),
-            target: crate::types::TargetInfo {
-                repo: ".".to_string(),
-                base_ref: "main".to_string(),
-                head_ref: "HEAD".to_string(),
-                base_sha: "1234567890".to_string(),
-                head_sha: "abcdef1234".to_string(),
-            },
-            routing: crate::types::RoutingInfo {
-                backend: "openai".to_string(),
-                critic_model: "gpt-6.1-terra".to_string(),
-                critic_effort: "xhigh".to_string(),
-                falsifier_model: "gpt-6.1-terra".to_string(),
-                falsifier_effort: "xhigh".to_string(),
-                auditor_model: "gpt-6.1-terra".to_string(),
-                auditor_effort: "low".to_string(),
-                service_tier: "fast".to_string(),
-            },
-            verdict: Verdict::Clean,
-            static_gates: crate::types::StaticGateReport {
-                status: "skipped".to_string(),
-                checks: vec![],
-            },
-            diff_metrics: DiffMetrics::default(),
-            blocking_findings: vec![],
-            doc_and_wording_findings: vec![],
-            perf_findings: vec![],
-            test_quality_findings: vec![],
-            bloat_candidates: vec![],
-            rejected_findings: vec![],
-            approach_findings: vec![],
-            approach_meta: crate::types::ApproachMeta::default(),
-            ui_findings: vec![],
-            ui_meta: crate::types::UiMeta::default(),
-            coverage: crate::types::CoverageSummary::default(),
-            usage: crate::types::UsageSummary::default(),
-        };
-        assert!(!render_markdown(&report).contains("### UI & Browser Checks"));
-        report.ui_findings.push(crate::types::UiFinding {
-            id: "UI-001".to_string(),
-            kind: "horizontal_overflow".to_string(),
-            severity: "medium".to_string(),
-            route: "/".to_string(),
-            viewport: "mobile (390x844)".to_string(),
-            summary: "Horizontal overflow detected".to_string(),
-            selector: None,
-            details: Some("scrollWidth=440px".to_string()),
-            source: Some("web/src/list.tsx:7".to_string()),
-        });
-        let md = render_markdown(&report);
-        assert!(md.contains("Source: `web/src/list.tsx:7`"));
-        assert!(md.contains("### UI & Browser Checks"));
-        assert!(md.contains("UI-001"));
     }
 
     #[test]
     fn test_render_markdown_perf_section_only_when_non_empty() {
         let mut report = ReviewReport {
-            schema_version: "0.9".to_string(),
+            schema_version: pipeline::SCHEMA_VERSION.to_string(),
             target: crate::types::TargetInfo {
                 repo: ".".to_string(),
                 base_ref: "main".to_string(),
@@ -906,10 +677,6 @@ mod tests {
                 service_tier: "fast".to_string(),
             },
             verdict: Verdict::Clean,
-            static_gates: crate::types::StaticGateReport {
-                status: "skipped".to_string(),
-                checks: vec![],
-            },
             diff_metrics: DiffMetrics::default(),
             blocking_findings: vec![],
             doc_and_wording_findings: vec![],
@@ -919,8 +686,6 @@ mod tests {
             rejected_findings: vec![],
             approach_findings: vec![],
             approach_meta: crate::types::ApproachMeta::default(),
-            ui_findings: vec![],
-            ui_meta: crate::types::UiMeta::default(),
             coverage: crate::types::CoverageSummary::default(),
             usage: crate::types::UsageSummary::default(),
         };
@@ -1118,7 +883,7 @@ mod tests {
     }
 
     #[test]
-    fn test_review_report_v09_serialization_and_coverage_markdown() {
+    fn test_review_report_serialization_and_coverage_markdown() {
         let report = ReviewReport {
             schema_version: pipeline::SCHEMA_VERSION.to_string(),
             target: crate::types::TargetInfo {
@@ -1137,10 +902,6 @@ mod tests {
                 ServiceTier::Default,
             ),
             verdict: Verdict::Clean,
-            static_gates: crate::types::StaticGateReport {
-                status: "skipped".to_string(),
-                checks: vec![],
-            },
             diff_metrics: DiffMetrics::default(),
             blocking_findings: vec![],
             doc_and_wording_findings: vec![],
@@ -1150,8 +911,6 @@ mod tests {
             rejected_findings: vec![],
             approach_findings: vec![],
             approach_meta: crate::types::ApproachMeta::default(),
-            ui_findings: vec![],
-            ui_meta: crate::types::UiMeta::default(),
             coverage: crate::types::CoverageSummary {
                 shards_total: 2,
                 shards_completed: 2,
@@ -1187,7 +946,7 @@ mod tests {
             },
         };
         let json: serde_json::Value = serde_json::to_value(&report).unwrap();
-        assert_eq!(json["schema_version"], "1.0");
+        assert_eq!(json["schema_version"], "2.0");
         assert_eq!(json["routing"]["backend"], "claude");
         assert_eq!(json["routing"]["critic_model"], "opus");
         assert_eq!(json["routing"]["critic_effort"], "high");
@@ -1249,7 +1008,7 @@ mod tests {
     #[test]
     fn test_render_markdown_test_quality_section_only_when_non_empty() {
         let mut report = ReviewReport {
-            schema_version: "0.9".to_string(),
+            schema_version: pipeline::SCHEMA_VERSION.to_string(),
             target: crate::types::TargetInfo {
                 repo: ".".to_string(),
                 base_ref: "main".to_string(),
@@ -1266,10 +1025,6 @@ mod tests {
                 ServiceTier::Fast,
             ),
             verdict: Verdict::Clean,
-            static_gates: crate::types::StaticGateReport {
-                status: "skipped".to_string(),
-                checks: vec![],
-            },
             diff_metrics: DiffMetrics::default(),
             blocking_findings: vec![],
             doc_and_wording_findings: vec![],
@@ -1279,8 +1034,6 @@ mod tests {
             rejected_findings: vec![],
             approach_findings: vec![],
             approach_meta: crate::types::ApproachMeta::default(),
-            ui_findings: vec![],
-            ui_meta: crate::types::UiMeta::default(),
             coverage: crate::types::CoverageSummary::default(),
             usage: crate::types::UsageSummary::default(),
         };

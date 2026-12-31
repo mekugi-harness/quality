@@ -28,7 +28,7 @@ contract. Contributions are licensed under the [MIT license](LICENSE).
 - [Kantei](kantei/README.md) owns the Git snapshots, review orchestration and
   [evidence rules](kantei/docs/CONTRACT-cli-and-output.md). After runtime or Bun changes, run
   `(cd kantei && bun install --frozen-lockfile && bun run build)`.
-  Commit updated `kantei/src/dist/` bundles separately.
+  Commit updates to the `kantei/src/dist/` bundle separately.
 - [Togi](togi/README.md) owns rendering and layout checks. Pair each defect
   fixture in `togi/src/fixtures.rs` with a near miss. For a false positive,
   add the failing near miss first. Judge new findings on a real build
@@ -37,7 +37,7 @@ contract. Contributions are licensed under the [MIT license](LICENSE).
   and commit `togi/runtime/dist/snapshot.js` separately. Bun applies the
   happy-dom patch on install. When upgrading, retest the patch with the
   snapshot tests, not just a replay of previously captured HTML.
-- [togi-report](togi-report/src/lib.rs) defines the JSON that Togi writes and Kantei reads.
+- [togi-report](togi-report/src/lib.rs) defines the JSON that `togi check --format json` writes.
   Keep the rendering engine out of this library.
 
 ## CI selection
@@ -51,7 +51,7 @@ in `Cargo.lock`. For example:
 | `kagami/src/main.rs` | Kagami | Kagami |
 | Kagami library | Kagami, Kantei | Kagami, Kantei |
 | Togi worker | Togi | Togi |
-| `togi-report` schema | togi-report, Togi, Kantei | Togi, Kantei |
+| `togi-report` schema | togi-report, Togi | Togi |
 | Kagami integration test | Kagami | None |
 | Documentation or version only | None | None |
 

@@ -1,6 +1,5 @@
 use crate::auth::{self, ResolvedAuth};
 use crate::backend::Backend;
-use crate::{togi, ui};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -92,33 +91,6 @@ pub fn run_doctor(
             checks.push(claude_auth_check);
             checks.push(aggregate);
         }
-    }
-
-    checks.push(check_docker());
-
-    let browser = ui::preflight_browser(repo);
-    for c in browser.checks {
-        checks.push(DoctorCheck {
-            name: c.name,
-            passed: c.passed,
-            detail: c.detail,
-            remediation: c.remediation,
-        });
-    }
-
-    // Only repositories that configure togi need it.
-    let head = crate::git::rev_parse(repo, "HEAD").ok().flatten();
-    let config = head.and_then(|sha| crate::config::load_kantei_config(repo, &sha).ok());
-    if config.is_some_and(|c| c.togi.is_some()) {
-        let found = togi::version("togi");
-        checks.push(DoctorCheck {
-            name: "togi".to_string(),
-            passed: found.is_ok(),
-            remediation: found
-                .is_err()
-                .then(|| togi::INSTALL_REMEDIATION.to_string()),
-            detail: found.unwrap_or_else(|err| format!("{err:#}")),
-        });
     }
 
     let ok = compute_doctor_ok(&checks, backend);
@@ -388,71 +360,6 @@ fn check_auth_claude(exe: Option<&Path>, profile: Option<&str>) -> DoctorCheck {
     }
 }
 
-fn check_docker() -> DoctorCheck {
-    let ver = match Command::new("docker").arg("--version").output() {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
-        Ok(out) => {
-            return DoctorCheck {
-                name: "docker".to_string(),
-                passed: false,
-                detail: format!(
-                    "docker --version failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ),
-                remediation: Some("Install Docker and start the Docker daemon".to_string()),
-            };
-        }
-        Err(e) => {
-            return DoctorCheck {
-                name: "docker".to_string(),
-                passed: false,
-                detail: format!("docker not found: {e}"),
-                remediation: Some("Install Docker and start the Docker daemon".to_string()),
-            };
-        }
-    };
-
-    let daemon = Command::new("timeout")
-        .args(["5", "docker", "info", "--format", "{{.ServerVersion}}"])
-        .output()
-        .or_else(|_| {
-            Command::new("docker")
-                .args(["info", "--format", "{{.ServerVersion}}"])
-                .output()
-        });
-
-    match daemon {
-        Ok(out) if out.status.success() => {
-            let server = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            DoctorCheck {
-                name: "docker".to_string(),
-                passed: true,
-                detail: format!("{ver} (daemon {server})"),
-                remediation: None,
-            }
-        }
-        Ok(out) => DoctorCheck {
-            name: "docker".to_string(),
-            passed: false,
-            detail: format!(
-                "{ver}, but daemon unavailable: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
-            remediation: Some(
-                "Start the Docker daemon (e.g. 'sudo systemctl start docker')".to_string(),
-            ),
-        },
-        Err(e) => DoctorCheck {
-            name: "docker".to_string(),
-            passed: false,
-            detail: format!("{ver}, failed to query daemon: {e}"),
-            remediation: Some(
-                "Start the Docker daemon (e.g. 'sudo systemctl start docker')".to_string(),
-            ),
-        },
-    }
-}
-
 pub fn render_doctor_markdown(report: &DoctorReport) -> String {
     let mut out = String::new();
     let status = if report.ok { "OK" } else { "FAILED" };
@@ -515,7 +422,6 @@ mod tests {
             mk_check("claude_bin", false),
             mk_check("auth_claude", false),
             mk_check("auth", true),
-            mk_check("docker", true),
         ];
         assert!(compute_doctor_ok(&only_openai, None));
 
@@ -527,7 +433,6 @@ mod tests {
             mk_check("claude_bin", true),
             mk_check("auth_claude", true),
             mk_check("auth", true),
-            mk_check("docker", true),
         ];
         assert!(compute_doctor_ok(&only_claude, None));
 
@@ -539,7 +444,6 @@ mod tests {
             mk_check("claude_bin", true),
             mk_check("auth_claude", false),
             mk_check("auth", false),
-            mk_check("docker", true),
         ];
         assert!(!compute_doctor_ok(&neither, None));
 
@@ -579,11 +483,6 @@ mod tests {
         assert!(decoded.checks.iter().any(|c| c.name == "auth_claude"));
         assert!(decoded.checks.iter().any(|c| c.name == "auth"));
         assert!(!decoded.checks.iter().any(|c| c.name == "kagami"));
-        assert!(decoded.checks.iter().any(|c| c.name == "docker"));
-        assert!(decoded.checks.iter().any(|c| c.name == "playwright_core"));
-        assert!(decoded.checks.iter().any(|c| c.name == "chromium_binary"));
-        assert!(decoded.checks.iter().any(|c| c.name == "chromium_libs"));
-        assert!(decoded.checks.iter().any(|c| c.name == "chromium_launch"));
         for secret_var in [
             "OPENAI_API_KEY",
             "ANTHROPIC_API_KEY",

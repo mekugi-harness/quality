@@ -309,13 +309,6 @@ impl ChangedBoundarySummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TargetSymbolNewness {
-    NewInHead { symbols: Vec<String> },
-    ExistedOnBase { symbols: Vec<String> },
-    Unknown,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceHopCitation {
     pub raw: String,
     pub file: String,
@@ -1167,9 +1160,8 @@ fn read_git_blobs_batch(
     Ok(loaded)
 }
 
-/// Load the module declarations for one pinned tree. Do not apply project
-/// ignores or configured test globs here: the proof gate must see production
-/// imports even if the review itself excludes those files.
+/// Classify tests against every module declaration in this pinned tree,
+/// including imports in files excluded from review.
 pub fn rust_test_files(repo: &Path, revision: &str) -> Result<HashSet<String>, String> {
     run_with_cancel_timeout(DEFAULT_KAGAMI_TIMEOUT, |cancel| {
         let (_, mut files) = list_git_tree_at_ref(repo, revision, cancel)?;
@@ -3140,158 +3132,6 @@ impl KagamiIndex {
         })
     }
 
-    pub fn classify_target_symbol_newness(
-        &self,
-        target_file: &str,
-        target_lines: [usize; 2],
-        base_target_file: Option<&str>,
-    ) -> TargetSymbolNewness {
-        if self.inner.base_sha == self.inner.head_sha {
-            return TargetSymbolNewness::Unknown;
-        }
-        let norm_head = normalize_path(target_file);
-        if norm_head.is_empty() || (target_lines[0] == 0 && target_lines[1] == 0) {
-            return TargetSymbolNewness::Unknown;
-        }
-        let Ok(head_idx) = self.resolve_ref(false) else {
-            return TargetSymbolNewness::Unknown;
-        };
-        let lo = if target_lines[0] == 0 {
-            target_lines[1]
-        } else if target_lines[1] == 0 {
-            target_lines[0]
-        } else {
-            target_lines[0].min(target_lines[1])
-        }
-        .max(1);
-        let hi = target_lines[0].max(target_lines[1]).max(lo);
-
-        let overlapping: Vec<&kagami::model::Symbol> = head_idx
-            .graph
-            .symbols
-            .iter()
-            .filter(|s| {
-                s.file == norm_head
-                    && !s.is_test
-                    && !is_non_code_boundary_kind(s.kind)
-                    && s.span.start_line <= hi
-                    && s.span.end_line >= lo
-            })
-            .collect();
-        if overlapping.is_empty() {
-            return TargetSymbolNewness::Unknown;
-        }
-
-        let enclosing: Vec<&kagami::model::Symbol> = overlapping
-            .iter()
-            .copied()
-            .filter(|s| s.span.start_line <= lo && s.span.end_line >= hi)
-            .collect();
-        let selected: Vec<&kagami::model::Symbol> = if !enclosing.is_empty() {
-            let min_width = enclosing
-                .iter()
-                .map(|s| s.span.end_line.saturating_sub(s.span.start_line))
-                .min()
-                .unwrap_or(usize::MAX);
-            enclosing
-                .into_iter()
-                .filter(|s| s.span.end_line.saturating_sub(s.span.start_line) == min_width)
-                .collect()
-        } else {
-            overlapping
-        };
-
-        let Ok(base_idx) = self.resolve_ref(true) else {
-            return TargetSymbolNewness::Unknown;
-        };
-        let norm_base = base_target_file
-            .map(normalize_path)
-            .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| norm_head.clone());
-
-        let base_keys: HashSet<(&str, SymbolKind, &str)> = base_idx
-            .graph
-            .symbols
-            .iter()
-            .filter(|s| s.file == norm_base && !s.is_test && !is_non_code_boundary_kind(s.kind))
-            .map(|s| {
-                let scope = base_idx.mod_scope(s);
-                (s.qualified_name.as_str(), s.kind, scope)
-            })
-            .collect();
-
-        let mut existed = Vec::new();
-        let mut new_only = Vec::new();
-        let mut head_file_sym_keys: Option<HashSet<(&str, &str, SymbolKind)>> = None;
-        let mut moved_candidate = false;
-        for sym in selected {
-            let scope = head_idx.mod_scope(sym);
-            if base_keys.contains(&(sym.qualified_name.as_str(), sym.kind, scope)) {
-                existed.push(sym.qualified_name.clone());
-            } else {
-                // Guard against cross-file symbol moves: only treat a vanished same-name symbol
-                // from another base file as a move when its source tokens corroborate a move
-                // (so an unrelated deletion of `xml::parse` does not block `json::parse`).
-                let head_keys = head_file_sym_keys.get_or_insert_with(|| {
-                    head_idx
-                        .graph
-                        .symbols
-                        .iter()
-                        .filter(|s| !s.is_test && !is_non_code_boundary_kind(s.kind))
-                        .map(|s| (s.file.as_str(), s.name.as_str(), s.kind))
-                        .collect()
-                });
-                let head_tokens = git_span_tokens(
-                    &self.inner.repo,
-                    &self.inner.head_sha,
-                    &sym.file,
-                    sym.span.start_line,
-                    sym.span.end_line,
-                );
-                let vanished_from_other_base_file = base_idx.graph.symbols.iter().any(|bs| {
-                    bs.file != norm_base
-                        && !bs.is_test
-                        && bs.kind == sym.kind
-                        && (bs.qualified_name == sym.qualified_name || bs.name == sym.name)
-                        && !head_keys.contains(&(bs.file.as_str(), bs.name.as_str(), bs.kind))
-                        && match (
-                            &head_tokens,
-                            git_span_tokens(
-                                &self.inner.repo,
-                                &self.inner.base_sha,
-                                &bs.file,
-                                bs.span.start_line,
-                                bs.span.end_line,
-                            ),
-                        ) {
-                            (Some(ht), Some(bt)) => token_jaccard(ht, &bt) >= 0.45,
-                            // Fail closed if we could not read source text for comparison
-                            _ => true,
-                        }
-                });
-                if vanished_from_other_base_file {
-                    moved_candidate = true;
-                } else {
-                    new_only.push(sym.qualified_name.clone());
-                }
-            }
-        }
-        existed.sort();
-        existed.dedup();
-        new_only.sort();
-        new_only.dedup();
-
-        if !existed.is_empty() {
-            TargetSymbolNewness::ExistedOnBase { symbols: existed }
-        } else if moved_candidate {
-            TargetSymbolNewness::Unknown
-        } else if !new_only.is_empty() {
-            TargetSymbolNewness::NewInHead { symbols: new_only }
-        } else {
-            TargetSymbolNewness::Unknown
-        }
-    }
-
     pub fn head_error(&self) -> Option<&str> {
         self.inner.head.as_ref().err().map(String::as_str)
     }
@@ -4168,52 +4008,6 @@ fn strip_unmatched_leading_brackets(mut start: usize, end: usize, evidence: &str
         }
     }
     (start, &evidence[start..end])
-}
-
-fn git_span_tokens(
-    repo: &Path,
-    git_ref: &str,
-    rel_path: &str,
-    start_line: usize,
-    end_line: usize,
-) -> Option<HashSet<String>> {
-    let out = git::local_command(repo)
-        .args(["cat-file", "-p", &format!("{git_ref}:{rel_path}")])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let lo = start_line.saturating_sub(1);
-    let hi = end_line.max(start_line);
-    let mut tokens = HashSet::new();
-    for line in text.lines().skip(lo).take(hi.saturating_sub(lo)) {
-        for tok in line
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .filter(|t| !t.is_empty())
-        {
-            tokens.insert(tok.to_string());
-        }
-    }
-    if tokens.is_empty() {
-        None
-    } else {
-        Some(tokens)
-    }
-}
-
-fn token_jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
-    if a.is_empty() && b.is_empty() {
-        return 1.0;
-    }
-    let inter = a.intersection(b).count();
-    let union = a.len() + b.len() - inter;
-    if union == 0 {
-        0.0
-    } else {
-        inter as f64 / union as f64
-    }
 }
 
 fn is_single_quoted_path_candidate(candidate: &str) -> bool {
@@ -6039,56 +5833,6 @@ struct PreexistingDeadType {
     }
 
     #[test]
-    fn test_classify_target_symbol_newness_distinguishes_new_and_existing_symbols_in_same_file() {
-        let repo = TempGitRepo::new("target-newness");
-        repo.write(
-            "Cargo.toml",
-            "[package]\nname = \"newdemo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-        );
-        repo.write(
-            "src/lib.rs",
-            "pub fn existing_fn(x: i32) -> i32 {\n    x + 1\n}\n",
-        );
-        let base_sha = repo.commit_all("base");
-
-        repo.write(
-            "src/lib.rs",
-            concat!(
-                "pub fn existing_fn(x: i32) -> i32 {\n",
-                "    x + 2\n",
-                "}\n\n",
-                "pub fn brand_new_endpoint(x: i32) -> i32 {\n",
-                "    x * 3\n",
-                "}\n",
-            ),
-        );
-        let head_sha = repo.commit_all("head");
-
-        let scope = KagamiDiffScope::from_paths(&["src/lib.rs".to_string()]);
-        let (idx, _pf) = KagamiIndex::build(
-            repo.path().to_path_buf(),
-            head_sha,
-            base_sha,
-            &scope,
-            KanteiKagamiConfig::default(),
-            DEFAULT_KAGAMI_TIMEOUT,
-        );
-
-        assert_eq!(
-            idx.classify_target_symbol_newness("src/lib.rs", [5, 7], None),
-            TargetSymbolNewness::NewInHead {
-                symbols: vec!["brand_new_endpoint".to_string()],
-            }
-        );
-        assert_eq!(
-            idx.classify_target_symbol_newness("src/lib.rs", [1, 3], None),
-            TargetSymbolNewness::ExistedOnBase {
-                symbols: vec!["existing_fn".to_string()],
-            }
-        );
-    }
-
-    #[test]
     fn test_corroborate_reachability_trace_accepts_real_hops_and_rejects_hallucinated_hops() {
         let repo = TempGitRepo::new("trace-corroboration");
         repo.write("go.mod", "module demo\n\ngo 1.22\ngo 1.23\n");
@@ -6216,7 +5960,7 @@ struct PreexistingDeadType {
     }
 
     #[test]
-    fn test_review_hardening_moved_symbols_sql_comments_line_binding_and_path_delimiters() {
+    fn test_review_hardening_sql_comments_line_binding_and_path_delimiters() {
         // 1. Deleted SQL comment (`-- note` => `--- note` in diff) must not cut off hunk parsing
         let sql_diff = concat!(
             "diff --git a/src/query.rs b/src/query.rs\n",
@@ -6263,23 +6007,10 @@ struct PreexistingDeadType {
             "xbound={xbound_trunc}"
         );
 
-        // 3. Moved symbol between existing files must return Unknown (not NewInHead)
-        let repo = TempGitRepo::new("moved-and-trace-hardening");
+        let repo = TempGitRepo::new("trace-hardening");
         repo.write(
             "Cargo.toml",
             "[package]\nname = \"movedemo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-        );
-        repo.write(
-            "src/legacy.rs",
-            concat!(
-                "pub fn parse_count(s: &str) -> usize {\n",
-                "    let trimmed = s.trim();\n",
-                "    trimmed.len()\n",
-                "}\n\n",
-                "pub fn parse(xml_doc: &str) -> bool {\n",
-                "    xml_doc.starts_with(\"<xml\") && xml_doc.ends_with(\"</xml>\")\n",
-                "}\n",
-            ),
         );
         repo.write(
             "src/wire.rs",
@@ -6304,68 +6035,22 @@ struct PreexistingDeadType {
         );
         repo.write(
             "src/main.rs",
-            "mod legacy;\nmod parser;\nmod wire;\nfn main() { let _ = parser::dispatch(); }\n",
+            "mod parser;\nmod wire;\nfn main() { let _ = parser::dispatch(); }\n",
         );
         repo.write(
             "src/ui views/view.ts",
             "export function render() {\n  return 1;\n}\n",
         );
-        let base_sha = repo.commit_all("base");
-
-        // Move parse_count from src/legacy.rs into existing src/parser.rs;
-        // remove unrelated xml `parse` from src/legacy.rs and add unrelated json `parse` to src/parser.rs.
-        repo.write(
-            "src/legacy.rs",
-            "pub fn remaining_legacy() -> usize { 0 }\n",
-        );
-        repo.write(
-            "src/parser.rs",
-            concat!(
-                "use crate::wire::dispatch_wire as send_request;\n\n",
-                "pub fn dispatch() -> usize {\n",
-                "    let a = 1;\n",
-                "    let b = a + 1;\n",
-                "    let c = b + 1;\n",
-                "    let d = c + 1;\n",
-                "    send_request(d)\n",
-                "}\n\n",
-                "// gap 1\n// gap 2\n// gap 3\n\n",
-                "pub fn finish() -> usize {\n",
-                "    2\n",
-                "}\n\n",
-                "pub fn parse_count(s: &str) -> usize {\n",
-                "    let trimmed = s.trim();\n",
-                "    trimmed.len()\n",
-                "}\n\n",
-                "pub fn parse(json_bytes: &[u8]) -> Option<u64> {\n",
-                "    json_bytes.first().map(|byte| (*byte as u64) * 10)\n",
-                "}\n",
-            ),
-        );
         let head_sha = repo.commit_all("head");
 
-        let scope = repo.diff_scope(&base_sha, &head_sha);
+        let scope = KagamiDiffScope::default();
         let (idx, _pf) = KagamiIndex::build(
             repo.path().to_path_buf(),
+            head_sha.clone(),
             head_sha,
-            base_sha,
             &scope,
             KanteiKagamiConfig::default(),
             DEFAULT_KAGAMI_TIMEOUT,
-        );
-
-        // Genuine cross-file moved function parse_count must NOT be treated as NewInHead
-        assert_eq!(
-            idx.classify_target_symbol_newness("src/parser.rs", [19, 22], None),
-            TargetSymbolNewness::Unknown
-        );
-
-        // Unrelated deletion (`legacy::parse`) + independent addition (`parser::parse`) MUST stay NewInHead
-        assert_eq!(
-            idx.classify_target_symbol_newness("src/parser.rs", [24, 26], None),
-            TargetSymbolNewness::NewInHead {
-                symbols: vec!["parse".to_string()],
-            }
         );
 
         // Symbol cited at an unrelated line in the same file must be rejected

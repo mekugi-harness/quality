@@ -3,10 +3,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CACHE_SCHEMA_VERSION: u32 = 1;
+const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct StageCache {
-    enabled: bool,
     dir: Option<PathBuf>,
 }
 
@@ -33,22 +35,17 @@ pub struct StageCacheKeyInput<'a> {
 
 impl StageCache {
     pub fn new(enabled: bool) -> Self {
-        let dir = if enabled { default_cache_dir() } else { None };
-        Self { enabled, dir }
-    }
-
-    #[cfg(test)]
-    pub fn with_dir(dir: PathBuf) -> Self {
-        Self {
-            enabled: true,
-            dir: Some(dir),
-        }
+        let dir = enabled.then(kantei_cache_root).flatten().map(|root| {
+            let stages = root.join("stages");
+            if stages.is_dir() {
+                prune_if_due(&stages, &root.join(".last-prune"));
+            }
+            stages
+        });
+        Self { dir }
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
-        if !self.enabled {
-            return None;
-        }
         let path = self.entry_path(key)?;
         let raw = std::fs::read_to_string(path).ok()?;
         let parsed: CachedStageEntry = serde_json::from_str(&raw).ok()?;
@@ -61,9 +58,6 @@ impl StageCache {
     }
 
     pub fn put(&self, key: &str, stage: &str, text: &str) {
-        if !self.enabled {
-            return;
-        }
         let Some(path) = self.entry_path(key) else {
             return;
         };
@@ -114,15 +108,7 @@ pub fn compute_cache_key(input: &StageCacheKeyInput<'_>) -> String {
     format!("{:016x}{:016x}", h1.finish(), h2.finish())
 }
 
-pub fn hash_str(input: &str) -> String {
-    let mut h1 = Fnv1a64::new(0xcbf2_9ce4_8422_2325);
-    let mut h2 = Fnv1a64::new(0x8422_2325_cbf2_9ce4);
-    h1.update_field(input.as_bytes());
-    h2.update_field_rev(input.as_bytes());
-    format!("{:016x}{:016x}", h1.finish(), h2.finish())
-}
-
-pub(crate) fn kantei_cache_root() -> Option<PathBuf> {
+fn kantei_cache_root() -> Option<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
         let trimmed = xdg.trim();
         if !trimmed.is_empty() {
@@ -137,15 +123,27 @@ pub(crate) fn kantei_cache_root() -> Option<PathBuf> {
     Some(Path::new(trimmed).join(".cache").join("kantei"))
 }
 
-fn default_cache_dir() -> Option<PathBuf> {
-    Some(kantei_cache_root()?.join("stages"))
-}
-
-pub(crate) fn prune_stages_dir(dir: &Path, max_age: Duration, max_bytes: u64) {
+fn prune_if_due(dir: &Path, marker: &Path) {
+    let now = SystemTime::now();
+    if let Ok(meta) = std::fs::symlink_metadata(marker) {
+        if !meta.is_file()
+            || meta
+                .modified()
+                .ok()
+                .and_then(|t| now.duration_since(t).ok())
+                .is_some_and(|age| age < PRUNE_INTERVAL)
+        {
+            return;
+        }
+        if let Ok(file) = std::fs::File::open(marker) {
+            let _ = file.set_modified(now);
+        }
+    } else {
+        let _ = std::fs::File::create_new(marker);
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let now = SystemTime::now();
     let mut survivors: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
     let mut total_bytes: u64 = 0;
 
@@ -158,7 +156,7 @@ pub(crate) fn prune_stages_dir(dir: &Path, max_age: Duration, max_bytes: u64) {
             continue;
         }
         let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-        if now.duration_since(mtime).is_ok_and(|age| age > max_age) {
+        if now.duration_since(mtime).is_ok_and(|age| age > MAX_AGE) {
             let _ = std::fs::remove_file(&path);
             continue;
         }
@@ -167,10 +165,10 @@ pub(crate) fn prune_stages_dir(dir: &Path, max_age: Duration, max_bytes: u64) {
         survivors.push((path, size, mtime));
     }
 
-    if total_bytes > max_bytes {
+    if total_bytes > MAX_BYTES {
         survivors.sort_by_key(|(_, _, mtime)| *mtime);
         for (path, size, _) in survivors {
-            if total_bytes <= max_bytes {
+            if total_bytes <= MAX_BYTES {
                 break;
             }
             if std::fs::remove_file(&path).is_ok() {
@@ -220,7 +218,9 @@ mod tests {
     fn test_stage_cache_roundtrip_and_key_sensitivity() {
         let dir = std::env::temp_dir().join(format!("kantei-stage-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let cache = StageCache::with_dir(dir.clone());
+        let cache = StageCache {
+            dir: Some(dir.clone()),
+        };
 
         let base_in = StageCacheKeyInput {
             base_sha: "aaaa",

@@ -8,32 +8,24 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-pub fn load(
-    path: &Path,
-    evidence: Option<&Path>,
-    repo: &Path,
-    target: &TargetInfo,
-) -> Result<DecisionLog> {
+pub fn load(path: &Path, repo: &Path, target: &TargetInfo) -> Result<DecisionLog> {
     // Diff hunks and lookup tools can both read pinned trees, even for
     // snapshots of untracked files. Redacting the log prompt is not enough.
     let root = git::toplevel(repo)?;
-    for (flag, file) in [("--decision-log", Some(path)), ("--evidence", evidence)] {
-        let Some(file) = file else { continue };
-        let absolute = if file.try_exists()? {
-            file.canonicalize()?
-        } else {
-            std::path::absolute(file)?
-        };
-        if let Ok(relative) = absolute.strip_prefix(&root) {
-            let name = relative
-                .to_str()
-                .context("expected UTF-8 review input path")?;
-            for sha in [&target.base_sha, &target.head_sha] {
-                ensure!(
-                    git::tree_entry(repo, sha, name)?.is_empty(),
-                    "{flag} is in the review; keep logs and evidence outside the repository"
-                );
-            }
+    let absolute = if path.try_exists()? {
+        path.canonicalize()?
+    } else {
+        std::path::absolute(path)?
+    };
+    if let Ok(relative) = absolute.strip_prefix(&root) {
+        let name = relative
+            .to_str()
+            .context("expected UTF-8 review input path")?;
+        for sha in [&target.base_sha, &target.head_sha] {
+            ensure!(
+                git::tree_entry(repo, sha, name)?.is_empty(),
+                "--decision-log is in the review; keep logs outside the repository"
+            );
         }
     }
     if !path.exists() {
@@ -216,7 +208,7 @@ pub fn append_round_entries(
 }
 
 /// Only completed reviews advance the baseline. An empty diff can be
-/// a complete rollback, and must still consume matched regression proof.
+/// a complete rollback and should clear the previous blocking round.
 pub fn record(
     path: Option<&Path>,
     log: &mut DecisionLog,
@@ -232,8 +224,6 @@ pub fn record(
     };
     let target = &report.target;
     let metrics = &report.diff_metrics;
-    // Use the final report so that every blocker, including a static
-    // gate, has exactly the ID that the consumer received.
     let now = OffsetDateTime::now_utc().format(&Rfc3339)?;
     let mut entries: Vec<_> = report
         .blocking_findings
@@ -245,7 +235,7 @@ pub fn record(
             file: f.file.clone(),
             summary: f.summary.clone(),
             outcome: "reported".to_string(),
-            had_repro: f.proof.proof_type == "repro_test" && f.proof.verified,
+            had_repro: false,
             prod_loc_added: metrics.prod_lines_added,
             recorded_at: now.clone(),
         })

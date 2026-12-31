@@ -12,19 +12,14 @@ use crate::kagami::{
     ChangedBoundarySummary, DEFAULT_KAGAMI_TIMEOUT, KagamiDiffScope, KagamiIndex, KagamiPreflight,
 };
 use crate::prompts;
-use crate::repro::{self, ReproProposal, SandboxMode};
 use crate::runner::{self, RepoReadContext, StageConfig};
 use crate::shard::{self, ShardCandidate};
 use crate::stage_cache::{StageCache, StageCacheKeyInput, compute_cache_key};
-use crate::static_gates;
-use crate::togi;
 use crate::types::{
     ApproachGateDecision, ApproachMeta, BloatCandidate, BlockingFinding, CoverageSummary,
     DocWordingFinding, FindingProof, PerfFinding, RejectedFinding, ReviewReport, RoutingInfo,
-    StageDiagnostic, StaticGateReport, TargetInfo, TestQualityFinding, TogiMeta, UiMeta,
-    UsageSummary, Verdict,
+    StageDiagnostic, TargetInfo, TestQualityFinding, UsageSummary, Verdict,
 };
-use crate::ui::{self, UiRequirement};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -35,10 +30,9 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-pub const SCHEMA_VERSION: &str = "1.0";
+pub const SCHEMA_VERSION: &str = "2.0";
 const GLOBAL_LLM_CONCURRENCY: usize = 6;
 const FALSIFIER_CONCURRENCY: usize = 4;
-const REPRO_CONCURRENCY: usize = 2;
 
 #[derive(Debug)]
 pub struct PreflightError(pub String);
@@ -51,25 +45,11 @@ impl fmt::Display for PreflightError {
 
 impl std::error::Error for PreflightError {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VerifyReproMode {
-    Auto,
-    Always,
-    Never,
-}
-
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub diff: plan::DiffOptions,
     pub pr_context_path: Option<PathBuf>,
     pub decision_log_path: Option<PathBuf>,
-    pub evidence_path: Option<PathBuf>,
-    pub verify_repro: VerifyReproMode,
-    pub repro_timeout: Duration,
-    pub sandbox: SandboxMode,
-    pub sandbox_image: String,
-    pub no_static_gates: bool,
-    pub skip_browser: bool,
     pub approach_mode: ApproachMode,
     pub inference: InferenceConfig,
     pub base_url: Option<String>,
@@ -92,18 +72,6 @@ pub(crate) fn compute_stage_deadlines(
     let critic_budget = Duration::from_secs(critic_secs).min(total_budget);
     let critic_deadline = review_start + critic_budget;
     (critic_deadline, run_deadline)
-}
-
-pub(crate) fn compute_static_gates_budget(
-    configured_timeout_secs: Option<u64>,
-    cli_timeout_secs: Option<u64>,
-    effective_timeout_secs: u64,
-) -> Duration {
-    let secs = configured_timeout_secs
-        .or(cli_timeout_secs)
-        .unwrap_or_else(|| config::DEFAULT_STATIC_GATES_TIMEOUT_SECS.min(effective_timeout_secs))
-        .max(1);
-    Duration::from_secs(secs)
 }
 
 #[derive(Debug, Deserialize)]
@@ -177,11 +145,7 @@ struct FalsifierResponse {
     #[serde(default, deserialize_with = "default_on_null")]
     proof_type: String,
     #[serde(default, deserialize_with = "default_on_null")]
-    repro_infeasible_reason: String,
-    #[serde(default, deserialize_with = "default_on_null")]
     evidence: String,
-    #[serde(default, deserialize_with = "default_on_null")]
-    test_patch: String,
 }
 
 impl FalsifierResponse {
@@ -189,12 +153,6 @@ impl FalsifierResponse {
         let response: Self = serde_json::from_str(extract_json_object(raw))?;
         match (response.decision.as_str(), response.proof_type.as_str()) {
             ("rejected", _) => {}
-            ("survived", "repro_test") => {
-                anyhow::ensure!(
-                    !response.test_patch.trim().is_empty(),
-                    "repro_test requires a non-empty test_patch"
-                );
-            }
             ("survived", "reachability_trace") => {
                 anyhow::ensure!(
                     !response.evidence.trim().is_empty(),
@@ -221,15 +179,6 @@ struct AuditorCandidate {
 #[derive(Debug, Deserialize)]
 struct AuditorResponse {
     bloat_candidates: Vec<AuditorCandidate>,
-}
-
-/// Enforces ADR-0002 proof policy for reachability_trace vs repro_test.
-pub fn is_reachability_trace_allowed(channel: &str, mode: VerifyReproMode) -> bool {
-    match mode {
-        VerifyReproMode::Always => false,
-        VerifyReproMode::Auto => channel != "local_control_flow",
-        VerifyReproMode::Never => true,
-    }
 }
 
 /// A pause never masks incomplete coverage or discards reviewed blockers.
@@ -511,17 +460,11 @@ fn build_auxiliary_prompt_plans(
 }
 
 fn stage_sort_key(stage: &str) -> (u8, usize, &str) {
-    if stage == "static_gates" {
-        return (0, 0, stage);
-    }
     if stage == "kagami" {
         return (1, 0, stage);
     }
     if stage == "diff_preflight" {
         return (2, 0, stage);
-    }
-    if stage == "submodule_preflight" {
-        return (2, 1, stage);
     }
     if stage == "shard_overflow" {
         return (2, 2, stage);
@@ -548,10 +491,6 @@ fn stage_sort_key(stage: &str) -> (u8, usize, &str) {
     if let Some(rest) = stage.strip_prefix("falsifier_") {
         let idx = rest.parse::<usize>().unwrap_or(usize::MAX);
         return (7, idx, stage);
-    }
-    if let Some(rest) = stage.strip_prefix("repro_") {
-        let idx = rest.parse::<usize>().unwrap_or(usize::MAX);
-        return (8, idx, stage);
     }
     if stage == "approach" {
         return (9, 0, stage);
@@ -587,178 +526,37 @@ fn build_xbound_prefix(
     )
 }
 
-pub(crate) fn is_foreign_os_file(file: &str, content_sample: Option<&str>, host_os: &str) -> bool {
-    let lower_path = file.to_ascii_lowercase();
-    let filename = lower_path.rsplit('/').next().unwrap_or(&lower_path);
-    let has_seg = |needle: &str| {
-        lower_path.split('/').any(|s| s == needle)
-            || filename.starts_with(&format!("{needle}_"))
-            || filename.starts_with(&format!("{needle}-"))
-            || filename.contains(&format!("_{needle}."))
-            || filename.contains(&format!("-{needle}."))
-            || filename.contains(&format!("_{needle}_"))
-    };
-
-    if host_os != "macos"
-        && (has_seg("macos")
-            || has_seg("darwin")
-            || has_seg("osx")
-            || filename.ends_with(".mm")
-            || filename.ends_with(".m"))
-    {
-        return true;
-    }
-    if host_os != "windows"
-        && (has_seg("windows")
-            || has_seg("win32")
-            || has_seg("win64")
-            || filename.ends_with("_win.rs"))
-    {
-        return true;
-    }
-    if host_os != "linux" && has_seg("linux") {
-        return true;
-    }
-
-    if let Some(sample) = content_sample {
-        let header: String = sample.lines().take(40).collect::<Vec<_>>().join("\n");
-        let h_lower = header.to_ascii_lowercase();
-        if host_os != "macos"
-            && (h_lower.contains("#![cfg(target_os = \"macos\")]")
-                || h_lower.contains("//go:build darwin")
-                || h_lower.contains("// +build darwin")
-                || header.contains("#ifdef __APPLE__")
-                || header.contains("#if defined(__APPLE__)"))
-        {
-            return true;
-        }
-        if host_os != "windows"
-            && (h_lower.contains("#![cfg(target_os = \"windows\")]")
-                || h_lower.contains("//go:build windows")
-                || h_lower.contains("// +build windows")
-                || header.contains("#ifdef _WIN32")
-                || header.contains("#if defined(_WIN32)"))
-        {
-            return true;
-        }
-        if host_os != "linux"
-            && (h_lower.contains("#![cfg(target_os = \"linux\")]")
-                || h_lower.contains("//go:build linux")
-                || h_lower.contains("// +build linux")
-                || header.contains("#ifdef __linux__")
-                || header.contains("#if defined(__linux__)"))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn is_foreign_os_target(repo: &std::path::Path, head_sha: &str, file: &str) -> bool {
-    let host_os = std::env::consts::OS;
-    if is_foreign_os_file(file, None, host_os) {
-        return true;
-    }
-    let sample = git::git_stdout(repo, &["show", &format!("{head_sha}:{file}")]).ok();
-    is_foreign_os_file(file, sample.as_deref(), host_os)
-}
-
-#[allow(clippy::too_many_arguments)]
 fn verify_reachability_trace(
-    repo: &std::path::Path,
+    repo: &Path,
     base_sha: &str,
     head_sha: &str,
-    channel: &str,
     cand_file: &str,
     raw_evidence: &str,
-    infeasible_reason: &str,
-    verify_repro: VerifyReproMode,
     kagami: &KagamiIndex,
-) -> (String, bool, String, Option<String>) {
-    let allowed = is_reachability_trace_allowed(channel, verify_repro)
-        || (verify_repro == VerifyReproMode::Auto
-            && is_foreign_os_target(repo, head_sha, cand_file));
-    if !allowed {
-        return (
-            "reachability_trace".to_string(),
-            false,
-            raw_evidence.to_string(),
-            Some(format!(
-                "channel {channel} requires an executable repro_test under current --verify-repro mode"
-            )),
-        );
-    }
-    if verify_repro == VerifyReproMode::Auto
-        && (infeasible_reason.is_empty()
-            || !prompts::REPRO_INFEASIBLE_REASONS.contains(&infeasible_reason))
-    {
-        return (
-            "reachability_trace".to_string(),
-            false,
-            raw_evidence.to_string(),
-            Some("trace requires a valid repro_infeasible_reason".to_string()),
-        );
-    }
+) -> Result<FindingProof, String> {
     if !git::file_exists_at_ref(repo, head_sha, cand_file)
         && !git::file_exists_at_ref(repo, base_sha, cand_file)
     {
-        return (
-            "reachability_trace".to_string(),
-            false,
-            raw_evidence.to_string(),
-            Some(format!(
-                "cited file {cand_file} does not exist at base or head"
-            )),
-        );
+        return Err(format!(
+            "cited file {cand_file} does not exist at base or head"
+        ));
     }
     let corr = kagami.corroborate_reachability_trace(raw_evidence, cand_file);
     if !corr.valid || corr.hops_checked == 0 {
-        return (
-            "reachability_trace".to_string(),
-            false,
-            raw_evidence.to_string(),
-            Some(corr.rejection_reason.unwrap_or_else(|| {
-                "reachability_trace has no corroborated source citations".to_string()
-            })),
-        );
+        return Err(corr.rejection_reason.unwrap_or_else(|| {
+            "reachability_trace has no corroborated source citations".to_string()
+        }));
     }
     let evidence = if corr.summary.is_empty() {
         raw_evidence.to_string()
     } else {
         format!("{}\n{}", raw_evidence.trim_end(), corr.summary)
     };
-    let evidence = if verify_repro == VerifyReproMode::Auto {
-        format!("Repro infeasible: {infeasible_reason}\n{evidence}")
-    } else {
-        evidence
-    };
-    ("reachability_trace".to_string(), false, evidence, None)
-}
-
-fn format_repro_failure_note(reason: &str, evidence: &str) -> String {
-    let lines: Vec<_> = evidence
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if lines.is_empty() {
-        return reason.to_string();
-    }
-    // A runner's final lines can be just test counts. Keep the diagnostic first.
-    let start = lines
-        .iter()
-        .position(|line| {
-            let lower = line.to_ascii_lowercase();
-            lower.contains("error:") || lower.starts_with("error[") || lower.contains("panicked at")
-        })
-        .unwrap_or_else(|| lines.len().saturating_sub(4));
-    let joined = lines[start..(start + 4).min(lines.len())].join(" | ");
-    const MAX_LEN: usize = 320;
-    let snippet = match joined.char_indices().nth(MAX_LEN) {
-        Some((idx, _)) => format!("{}...", &joined[..idx]),
-        None => joined,
-    };
-    format!("{reason}; output: {snippet}")
+    Ok(FindingProof {
+        proof_type: "reachability_trace".to_string(),
+        verified: true,
+        evidence,
+    })
 }
 
 fn build_manifest(files: &[git::ChangedFile], generated_set: &HashSet<String>) -> String {
@@ -1411,15 +1209,15 @@ async fn finish_auxiliary<T: Default>(
     (T::default(), diagnostic)
 }
 
-enum Stage23Result {
+enum FalsifierResult {
     Promoted(Box<BlockingFinding>),
     Rejected(RejectedFinding),
     TimedOut,
 }
 
-struct Stage23TaskOutput {
+struct FalsifierTaskOutput {
     cand_idx: usize,
-    result: Stage23Result,
+    result: FalsifierResult,
     had_stage_error: bool,
     diagnostics: Vec<StageDiagnostic>,
 }
@@ -1457,7 +1255,6 @@ async fn finish_by<T>(
 }
 
 pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
-    crate::worktree_pool::prune_kantei_caches_if_due();
     let (target, mut kantei_cfg) = opts.diff.resolve()?;
     let base_sha = target.base_sha.clone();
     let head_sha = target.head_sha.clone();
@@ -1550,28 +1347,15 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let diffs = git::diff_by_file(&repo, &base_sha, &head_sha)?;
     let mut metrics = git::compute_metrics(&files, &diffs);
     let mut dlog = match &opts.decision_log_path {
-        Some(p) => decision_log::load(p, opts.evidence_path.as_deref(), &repo, &target)
+        Some(p) => decision_log::load(p, &repo, &target)
             .map_err(|err| PreflightError(format!("invalid review inputs: {err:#}")))?,
         None => Default::default(),
     };
-    if let Some(path) = &opts.evidence_path {
-        metrics.verified_finding_ids =
-            crate::verification::apply(path, &mut snapshots, &target, &mut dlog)
-                .map_err(|err| PreflightError(format!("invalid --evidence: {err:#}")))?;
-    }
     let cb_files = decision_log::check_circuit_breaker(&dlog);
     if !cb_files.is_empty() {
         metrics.circuit_breaker_triggered = true;
         metrics.circuit_breaker_files = cb_files;
     }
-    let default_static_gates = StaticGateReport {
-        status: if opts.no_static_gates {
-            "skipped".to_string()
-        } else {
-            "not_configured".to_string()
-        },
-        checks: Vec::new(),
-    };
     let default_approach_meta = ApproachMeta {
         status: if opts.approach_mode == ApproachMode::ForceOff {
             "disabled".to_string()
@@ -1595,7 +1379,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             target,
             routing,
             verdict,
-            static_gates: default_static_gates,
             diff_metrics: metrics,
             blocking_findings: Vec::new(),
             doc_and_wording_findings: Vec::new(),
@@ -1605,8 +1388,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             rejected_findings: Vec::new(),
             approach_findings: Vec::new(),
             approach_meta: default_approach_meta,
-            ui_findings: Vec::new(),
-            ui_meta: UiMeta::default(),
             coverage: CoverageSummary::default(),
             usage: UsageSummary::default(),
         };
@@ -1664,8 +1445,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         effective_timeout_secs,
     );
 
-    // Reject uncovered diffs before starting browsers, checks or either
-    // graph. Planning only needs the pinned diff and repository markers.
+    // Reject uncovered diffs before indexing the pinned trees.
     let shard_repo = repo.clone();
     let shard_head = head_sha.clone();
     let shard_cfg = kantei_cfg.diff.clone();
@@ -1680,105 +1460,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         kantei_cfg.diff.max_truncated_prod_files,
         opts.diff.allow_oversized_diff,
     )?;
-
-    // Stage 0: Fail-fast UI preflight & audit + deterministic static gates BEFORE spending LLM tokens.
-    // Stage 0 runs on its own bounded preflight budgets so slow gates cannot starve kagami or LLM stages.
-    let (mut ui_findings, mut ui_meta) = if !ui::has_prod_ui_changes(&files) {
-        (Vec::new(), UiRequirement::SkippedNoUiChanges.skipped_meta())
-    } else if opts.skip_browser {
-        (Vec::new(), UiRequirement::SkippedByFlag.skipped_meta())
-    } else {
-        let ui_cfg = kantei_cfg.validate_ui()?;
-        match ui::evaluate_ui_requirement(&files, ui_cfg, opts.skip_browser) {
-            UiRequirement::Required(cfg) => {
-                let repo_c = repo.clone();
-                let preflight =
-                    tokio::task::spawn_blocking(move || ui::preflight_browser(&repo_c)).await?;
-                if !preflight.all_ok() {
-                    return Err(PreflightError(preflight.format_stage0_error()).into());
-                }
-                let pw_path = preflight
-                    .playwright_path
-                    .clone()
-                    .ok_or_else(|| PreflightError(preflight.format_stage0_error()))?;
-                let chromium_path = preflight.chromium_path.clone();
-                let repo_c2 = repo.clone();
-                let hsha = head_sha.clone();
-                let ui_budget =
-                    Duration::from_secs(90).min(Duration::from_secs(effective_timeout_secs));
-                tokio::task::spawn_blocking(move || {
-                    ui::run_ui_audit(
-                        &repo_c2,
-                        &hsha,
-                        &cfg,
-                        &pw_path,
-                        chromium_path.as_deref(),
-                        ui_budget,
-                    )
-                })
-                .await??
-            }
-            other => (Vec::new(), other.skipped_meta()),
-        }
-    };
-
-    if let Some(cfg) = kantei_cfg.togi.clone() {
-        let skipped = |status: &str| TogiMeta {
-            status: status.to_string(),
-            ..TogiMeta::default()
-        };
-        ui_meta.togi = Some(if !ui::has_prod_ui_changes(&files) {
-            skipped("skipped_no_ui_changes")
-        } else if opts.no_static_gates {
-            skipped("skipped_by_flag")
-        } else {
-            togi::version("togi").map_err(|err| {
-                PreflightError(format!(
-                    "[togi] is configured but togi is unavailable: {err:#}\n{}\nPass --no-static-gates to review without it",
-                    togi::INSTALL_REMEDIATION
-                ))
-            })?;
-            let (togi_repo, togi_base, togi_head) =
-                (repo.clone(), base_sha.clone(), head_sha.clone());
-            let (findings, meta) = tokio::task::spawn_blocking(move || {
-                togi::run(&togi_repo, &togi_base, &togi_head, &cfg, "togi")
-            })
-            .await??;
-            ui_findings.extend(findings);
-            meta
-        });
-    }
-    for (i, finding) in ui_findings.iter_mut().enumerate() {
-        finding.id = format!("UI-{:03}", i + 1);
-    }
-
-    let sg_repo = repo.clone();
-    let sg_head = head_sha.clone();
-    let sg_files = files.clone();
-    let sg_cfg = kantei_cfg.static_gates.clone();
-    let sg_skip = opts.no_static_gates;
-    let sg_sandbox = opts.sandbox;
-    let sg_sandbox_image = opts.sandbox_image.clone();
-    let sg_cache = StageCache::new(!opts.no_cache);
-    let sg_deadline = std::time::Instant::now()
-        + compute_static_gates_budget(
-            kantei_cfg.budgets.static_gates_timeout_secs,
-            opts.timeout_secs,
-            effective_timeout_secs,
-        );
-    let checks = tokio::task::spawn_blocking(move || {
-        static_gates::run_static_gates(
-            &sg_repo,
-            &sg_head,
-            &sg_files,
-            &sg_cfg,
-            sg_skip,
-            sg_sandbox,
-            &sg_sandbox_image,
-            sg_deadline,
-            &sg_cache,
-        )
-    });
 
     let prep_repo = repo.clone();
     let prep_target = target.clone();
@@ -1797,39 +1478,13 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             &generated,
             growth_focus,
         );
-        let submodules = repro::detect_uninitialized_submodules(&prep_repo);
-        (
-            index,
-            evidence,
-            scope.head_to_base,
-            gate,
-            diffs,
-            generated,
-            submodules,
-        )
+        (index, evidence, gate, diffs, generated)
     };
 
-    let (checks, analysis) = tokio::join!(checks, tokio::task::spawn_blocking(analyze));
-    let static_gates_outcome = checks?;
-    let (
-        kagami,
-        kagami_preflight,
-        head_to_base,
-        gate_eval,
-        diffs,
-        generated_set,
-        uninit_repo_submodules,
-    ) = analysis?;
-    let mut had_stage_error = static_gates_outcome.infra_error;
+    let (kagami, kagami_preflight, gate_eval, diffs, generated_set) =
+        tokio::task::spawn_blocking(analyze).await?;
+    let mut had_stage_error = false;
     let mut stage_diagnostics = Vec::new();
-    if static_gates_outcome.infra_error {
-        stage_diagnostics.push(StageDiagnostic::new(
-            "static_gates",
-            "error",
-            "static gates hit infrastructure or timeout error",
-        ));
-    }
-
     let stage_cache = Arc::new(StageCache::new(
         !opts.no_cache && kagami_preflight.diagnostic.status == "ok",
     ));
@@ -1837,14 +1492,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     if let Some(warn_diag) = diff_warning {
         eprintln!("kantei preflight warning: {}", warn_diag.message);
         stage_diagnostics.push(warn_diag);
-    }
-    if !uninit_repo_submodules.is_empty() {
-        let msg = format!(
-            "uninitialized submodule(s) in repository ({}); repro verification will skip compilation if builds depend on them — run `git submodule update --init`",
-            uninit_repo_submodules.join(", ")
-        );
-        eprintln!("kantei preflight warning: {msg}");
-        stage_diagnostics.push(StageDiagnostic::new("submodule_preflight", "warning", msg));
     }
     let kagami_dead = Arc::new(
         kagami_preflight
@@ -2589,14 +2236,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         capped_candidates.push(cand);
     }
 
-    // Pipelined Stage 2 -> Stage 3 per deduplicated candidate via JoinSet
-    let trace_only = opts.verify_repro == VerifyReproMode::Never;
-    let proof_instructions = if trace_only {
-        prompts::TRACE_PROOF
-    } else {
-        prompts::REPRO_PROOF
-    };
-    let falsifier_schema_str = serde_json::to_string(&prompts::falsifier_schema(trace_only))?;
+    // Falsify each deduplicated candidate in its own context.
+    let falsifier_schema_str = serde_json::to_string(&prompts::falsifier_schema())?;
     let mut correctness_dlog = dlog.clone();
     correctness_dlog.last_review = None;
     correctness_dlog
@@ -2609,18 +2250,15 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let decision_log_json = serde_json::to_string_pretty(&correctness_dlog)?;
 
     let falsifier_sem = Arc::new(Semaphore::new(FALSIFIER_CONCURRENCY));
-    let repro_sem = Arc::new(Semaphore::new(REPRO_CONCURRENCY));
     let shard_prefixes_arc = Arc::new(shard_prefixes);
     let xbound_prefix_arc = Arc::new(xbound_prefix);
     let shard_turn_states_arc = Arc::new(s1a.shard_turn_states);
     let xbound_turn_state_arc = Arc::new(s1b.turn_state);
-    let head_to_base_arc = Arc::new(head_to_base);
 
-    let mut stage23_set: JoinSet<Stage23TaskOutput> = JoinSet::new();
+    let mut falsifier_set: JoinSet<FalsifierTaskOutput> = JoinSet::new();
     for (cand_idx, cand) in capped_candidates.into_iter().enumerate() {
         let f_sem = Arc::clone(&falsifier_sem);
         let l_sem = Arc::clone(&llm_sem);
-        let r_sem = Arc::clone(&repro_sem);
         let rctx = Arc::clone(&read_ctx);
         let auth = auth.clone();
         let f_model = falsifier_model.clone();
@@ -2633,13 +2271,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let xb_prefix = Arc::clone(&xbound_prefix_arc);
         let s_turn_states = Arc::clone(&shard_turn_states_arc);
         let xb_turn_state = Arc::clone(&xbound_turn_state_arc);
-        let head_to_base_c = Arc::clone(&head_to_base_arc);
-        let verify_repro = opts.verify_repro;
-        let repro_timeout = opts.repro_timeout;
-        let sandbox = opts.sandbox;
-        let sandbox_image = opts.sandbox_image.clone();
-
-        stage23_set.spawn(async move {
+        falsifier_set.spawn(async move {
 
             let head_sha_c = &rctx.head_sha;
             let (diff_prefix, cache_key, inherited_turn_state) = match cand.origin_shard_id {
@@ -2659,9 +2291,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 let _f_permit = match f_sem.acquire_owned().await {
                     Ok(p) => p,
                     Err(e) => {
-                        return Stage23TaskOutput {
+                        return FalsifierTaskOutput {
                             cand_idx,
-                            result: Stage23Result::Rejected(RejectedFinding {
+                            result: FalsifierResult::Rejected(RejectedFinding {
                                 id: String::new(),
                                 file: cand.file,
                                 summary: cand.summary,
@@ -2680,9 +2312,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 let _l_permit = match l_sem.clone().acquire_owned().await {
                     Ok(p) => p,
                     Err(e) => {
-                        return Stage23TaskOutput {
+                        return FalsifierTaskOutput {
                             cand_idx,
-                            result: Stage23Result::Rejected(RejectedFinding {
+                            result: FalsifierResult::Rejected(RejectedFinding {
                                 id: String::new(),
                                 file: cand.file,
                                 summary: cand.summary,
@@ -2702,9 +2334,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     .saturating_duration_since(std::time::Instant::now())
                     .as_millis() as u64;
                 if rem_ms < 5_000 {
-                    return Stage23TaskOutput {
+                    return FalsifierTaskOutput {
                         cand_idx,
-                        result: Stage23Result::TimedOut,
+                        result: FalsifierResult::TimedOut,
                         had_stage_error: true,
                         diagnostics: vec![StageDiagnostic::new(
                             format!("falsifier_{cand_idx}"),
@@ -2715,17 +2347,17 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 }
                 let fcfg = StageConfig {
                     stage: format!("falsifier_{cand_idx}"),
-                    auth: auth.clone(),
-                    model: f_model.clone(),
+                    auth,
+                    model: f_model,
                     service_tier,
-                    thinking_effort: f_effort.clone(),
+                    thinking_effort: f_effort,
                     max_steps: max_f_steps,
                     timeout_ms: rem_ms,
                     prefix_ready: None,
                     initial_turn_state: inherited_turn_state,
                 };
                 let f_input = format!(
-                    "{diff_prefix}\n\n=== STAGE ROLE ===\n{}\n{proof_instructions}\n\nCandidate #{cand_idx}:\n- channel: {}\n- category: {}\n- severity: {}\n- file: {}:{}-{}\n- summary: {}\n- critic_evidence: {}\n\nPR Context (intent, non-goals, stacked-PR boundaries):\n{}\n\nDecision Log (prior rounds):\n{dlog_str}\n\nReturn ONLY a raw JSON object matching this schema:\n{fschema}",
+                    "{diff_prefix}\n\n=== STAGE ROLE ===\n{}\n\nCandidate #{cand_idx}:\n- channel: {}\n- category: {}\n- severity: {}\n- file: {}:{}-{}\n- summary: {}\n- critic_evidence: {}\n\nPR Context (intent, non-goals, stacked-PR boundaries):\n{}\n\nDecision Log (prior rounds):\n{dlog_str}\n\nReturn ONLY a raw JSON object matching this schema:\n{fschema}",
                     prompts::FALSIFIER_INSTRUCTIONS,
                     cand.channel,
                     cand.category,
@@ -2756,9 +2388,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             let out = match falsifier_res {
                 Ok(o) => o,
                 Err(e) => {
-                    return Stage23TaskOutput {
+                    return FalsifierTaskOutput {
                         cand_idx,
-                        result: Stage23Result::Rejected(RejectedFinding {
+                        result: FalsifierResult::Rejected(RejectedFinding {
                             id: String::new(),
                             file: cand.file,
                             summary: cand.summary,
@@ -2784,9 +2416,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     } else {
                         format!("invalid falsifier JSON: {e}")
                     };
-                    return Stage23TaskOutput {
+                    return FalsifierTaskOutput {
                         cand_idx,
-                        result: Stage23Result::Rejected(RejectedFinding {
+                        result: FalsifierResult::Rejected(RejectedFinding {
                             id: String::new(),
                             file: cand.file,
                             summary: cand.summary,
@@ -2819,9 +2451,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 } else {
                     parsed.rejection_reason
                 };
-                return Stage23TaskOutput {
+                return FalsifierTaskOutput {
                     cand_idx,
-                    result: Stage23Result::Rejected(RejectedFinding {
+                    result: FalsifierResult::Rejected(RejectedFinding {
                         id: String::new(),
                         file: cand.file,
                         summary: cand.summary,
@@ -2833,210 +2465,26 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 };
             }
 
-            let (proof_type, verified, evidence, demote_reason) = if parsed.proof_type == "repro_test" {
-                match verify_repro {
-                    VerifyReproMode::Never => (
-                        "repro_test".to_string(),
-                        false,
-                        parsed.evidence,
-                        Some("test execution disabled; a reachability trace is required".to_string()),
-                    ),
-                    VerifyReproMode::Auto | VerifyReproMode::Always => {
-                        // Concurrent Cargo runs take separate slots and rebuild
-                        // the same dependencies. Reuse the first slot instead.
-                        let slots = if cand.file.ends_with(".rs") { REPRO_CONCURRENCY } else { 1 };
-                        let _r_permit = match r_sem.acquire_many_owned(slots as u32).await {
-                            Ok(p) => p,
-                            Err(e) => {
-                                task_diags.push(StageDiagnostic::new(
-                                    format!("repro_{cand_idx}"),
-                                    "error",
-                                    format!("repro semaphore closed: {e}"),
-                                ));
-                                return Stage23TaskOutput {
-                                    cand_idx,
-                                    result: Stage23Result::Rejected(RejectedFinding {
-                                        id: String::new(),
-                                        file: cand.file,
-                                        summary: cand.summary,
-                                        rejection_reason: "unverified_repro".to_string(),
-                                        notes: format!("Repro semaphore closed: {e}"),
-                                    }),
-                                    had_stage_error: true,
-                                    diagnostics: task_diags,
-                                };
-                            }
-                        };
-                        let norm_cand_file = shard::normalize_repo_path(&cand.file);
-                        let remaining_budget = || run_deadline
-                            .saturating_duration_since(std::time::Instant::now())
-                            .saturating_sub(Duration::from_secs(5))
-                            .min(repro_timeout);
-                        let verify_patch = |test_patch, budget| {
-                            let proposal = ReproProposal {
-                                finding_id: format!("C-{:03}", cand_idx + 1),
-                                target_file: cand.file.clone(),
-                                target_lines: cand.lines,
-                                base_target_file: head_to_base_c.get(&norm_cand_file).cloned(),
-                                test_patch,
-                            };
-                            let ctx = Arc::clone(&rctx);
-                            let image = sandbox_image.clone();
-                            tokio::task::spawn_blocking(move || {
-                                repro::verify_repro(
-                                    &ctx.repo,
-                                    &ctx.base_sha,
-                                    &ctx.head_sha,
-                                    &proposal,
-                                    sandbox,
-                                    &image,
-                                    budget,
-                                    Some(&ctx.kagami),
-                                )
-                            })
-                        };
-                        let repro_budget = remaining_budget();
-                        let mut outcome = if repro_budget < Duration::from_secs(5) {
-                            repro::ReproOutcome {
-                                verified: false,
-                                infra_error: true,
-                                failure_kind: repro::ReproFailureKind::Timeout,
-                                evidence: String::new(),
-                                failure_reason: Some(
-                                    "repro timeout budget exhausted before head verification".into(),
-                                ),
-                            }
-                        } else {
-                            match verify_patch(parsed.test_patch.clone(), repro_budget).await {
-                                Ok(o) => o,
-                                Err(e) => repro::ReproOutcome {
-                                    verified: false,
-                                    infra_error: true,
-                                    failure_kind: repro::ReproFailureKind::RunnerInfra,
-                                    evidence: String::new(),
-                                    failure_reason: Some(format!("repro join error: {e}")),
-                                },
-                            }
-                        };
-                        // Allow one bounded repair turn when git apply fails, compilation fails,
-                        // or a repro test hangs/OOMs instead of failing cleanly via assertion.
-                        if !outcome.verified
-                            && matches!(
-                                outcome.failure_kind,
-                                repro::ReproFailureKind::PatchApply
-                                    | repro::ReproFailureKind::CompileError
-                                    | repro::ReproFailureKind::Timeout
-                                    | repro::ReproFailureKind::OomKilled
-                            )
-                            && let Ok(Some((repair_permit, repair_rem_ms))) =
-                                runner::acquire_stage_slot(&l_sem, run_deadline, Duration::from_secs(20)).await
-                        {
-                            let repair_cfg = StageConfig {
-                                stage: format!("falsifier_{cand_idx}"),
-                                auth: auth.clone(),
-                                model: f_model.clone(),
-                                service_tier,
-                                thinking_effort: f_effort.clone(),
-                                max_steps: 4,
-                                timeout_ms: repair_rem_ms.min(60_000),
-                                prefix_ready: None,
-                                initial_turn_state: out.turn_state.clone(),
-                            };
-                            let failure_summary = outcome
-                                .failure_reason
-                                .as_deref()
-                                .unwrap_or("repro failed on head");
-                            let repair_input = match outcome.failure_kind {
-                                repro::ReproFailureKind::PatchApply => format!(
-                                    "Your previous repro test_patch for candidate #{cand_idx} ({}:{}) failed git apply:\n{failure_summary}\n\nPrevious test_patch:\n{}\n\nInspect the exact target lines with tools.read_file and return ONLY a corrected raw JSON object matching the Falsifier schema with a valid unified diff in test_patch (accurate @@ line counts and context lines).\nSchema:\n{fschema}",
-                                    cand.file, cand.lines[0], parsed.test_patch
-                                ),
-                                repro::ReproFailureKind::CompileError => format!(
-                                    "Your previous repro test_patch for candidate #{cand_idx} ({}:{}) failed to compile ({failure_summary}).\n\nCompiler/test output:\n{}\n\nPrevious test_patch:\n{}\n\nInspect the package symbols, imports, and types with tools.read_file/tools.rg and return ONLY a corrected raw JSON object matching the Falsifier schema with a valid unified diff in test_patch that compiles cleanly and fails on the defect.\nSchema:\n{fschema}",
-                                    cand.file, cand.lines[0], outcome.evidence, parsed.test_patch
-                                ),
-                                repro::ReproFailureKind::Timeout | repro::ReproFailureKind::OomKilled => format!(
-                                    "Your previous repro test_patch for candidate #{cand_idx} ({}:{}) triggered an external runner timeout or OOM kill ({failure_summary}). Kantei rejects external timeouts and OOM kills as unverified_repro.\n\nTest output:\n{}\n\nPrevious test_patch:\n{}\n\nRewrite test_patch so the test fails cleanly and quickly (<5s) via an assertion, panic, or short in-test watchdog timeout / bounded check instead of hanging or exhausting memory. Return ONLY a corrected raw JSON object matching the Falsifier schema.\nSchema:\n{fschema}",
-                                    cand.file, cand.lines[0], outcome.evidence, parsed.test_patch
-                                ),
-                                _ => unreachable!(),
-                            };
-                            let reply = runner::run_stage(
-                                &repair_cfg,
-                                Arc::clone(&rctx),
-                                prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
-                                repair_input,
-                                true,
-                                runner::ToolProfile::FullReadOnly,
-                                format!("kantei-{head_sha_c}-f{cand_idx}-repair"),
-                            )
-                            .await;
-                            drop(repair_permit);
-                            if let Ok(rep_out) = reply
-                                && let Ok(rep_parsed) = FalsifierResponse::parse(&rep_out.text)
-                                && rep_parsed.decision == "survived"
-                                && rep_parsed.proof_type == "repro_test"
-                            {
-                                let retry_budget = remaining_budget();
-                                if retry_budget >= Duration::from_secs(10)
-                                    && let Ok(retry) = verify_patch(rep_parsed.test_patch, retry_budget).await
-                                {
-                                    outcome = retry;
-                                }
-                            }
-                        }
-                        if outcome.verified {
-                            ("repro_test".to_string(), true, outcome.evidence, None)
-                        } else {
-                            let base_reason = outcome
-                                .failure_reason
-                                .as_deref()
-                                .unwrap_or("repro failed");
-                            let note = format_repro_failure_note(base_reason, &outcome.evidence);
-                            if outcome.infra_error {
-                                task_err = true;
-                                task_diags.push(StageDiagnostic::new(
-                                    format!("repro_{cand_idx}"),
-                                    "error",
-                                    note.clone(),
-                                ));
-                            }
-                            (
-                                "repro_test".to_string(),
-                                false,
-                                outcome.evidence,
-                                Some(note),
-                            )
-                        }
-                    }
-                }
-            } else {
-                if verify_repro != VerifyReproMode::Always
-                    && let Some(err) = rctx.kagami.head_error()
-                {
-                    task_err = true;
-                    task_diags.push(StageDiagnostic::new(
-                        format!("repro_{cand_idx}"), "error",
-                        format!("cannot corroborate trace: {err}"),
-                    ));
-                }
-                verify_reachability_trace(
-                    &rctx.repo,
-                    &rctx.base_sha,
-                    &rctx.head_sha,
-                    &cand.channel,
-                    &cand.file,
-                    &parsed.evidence,
-                    &parsed.repro_infeasible_reason,
-                    verify_repro,
-                    &rctx.kagami,
-                )
-            };
-
-            if let Some(reason_note) = demote_reason {
-                return Stage23TaskOutput {
+            if let Some(err) = rctx.kagami.head_error() {
+                task_err = true;
+                task_diags.push(StageDiagnostic::new(
+                    format!("falsifier_{cand_idx}"), "error",
+                    format!("cannot corroborate trace: {err}"),
+                ));
+            }
+            let proof = match verify_reachability_trace(
+                &rctx.repo,
+                &rctx.base_sha,
+                &rctx.head_sha,
+                &cand.file,
+                &parsed.evidence,
+                &rctx.kagami,
+            ) {
+                Ok(proof) => proof,
+                Err(reason_note) => {
+                return FalsifierTaskOutput {
                     cand_idx,
-                    result: Stage23Result::Rejected(RejectedFinding {
+                    result: FalsifierResult::Rejected(RejectedFinding {
                         id: String::new(),
                         file: cand.file,
                         summary: cand.summary,
@@ -3046,7 +2494,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     had_stage_error: task_err,
                     diagnostics: task_diags,
                 };
-            }
+                }
+            };
 
             let finding = BlockingFinding {
                 id: String::new(),
@@ -3056,54 +2505,50 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 file: cand.file,
                 lines: cand.lines,
                 summary: cand.summary,
-                proof: FindingProof {
-                    proof_type,
-                    verified,
-                    evidence,
-                },
+                proof,
                 falsifier_notes: parsed.notes,
             };
-            Stage23TaskOutput {
+            FalsifierTaskOutput {
                 cand_idx,
-                result: Stage23Result::Promoted(Box::new(finding)),
+                result: FalsifierResult::Promoted(Box::new(finding)),
                 had_stage_error: task_err,
                 diagnostics: task_diags,
             }
         });
     }
 
-    let mut stage23_results = Vec::new();
-    while let Some(joined) = stage23_set.join_next().await {
+    let mut falsifier_results = Vec::new();
+    while let Some(joined) = falsifier_set.join_next().await {
         match joined {
-            Ok(item) => stage23_results.push(item),
+            Ok(item) => falsifier_results.push(item),
             Err(e) => {
                 had_stage_error = true;
                 stage_diagnostics.push(StageDiagnostic::new(
-                    "falsifier_repro",
+                    "falsifier",
                     "error",
-                    format!("stage 2/3 join error: {e}"),
+                    format!("falsifier join error: {e}"),
                 ));
             }
         }
     }
 
     // Sort deterministically by candidate index before assigning F-001..N and R-001..N
-    stage23_results.sort_by_key(|r| r.cand_idx);
+    falsifier_results.sort_by_key(|r| r.cand_idx);
 
-    let mut blocking_findings = static_gates_outcome.blocking_findings;
+    let mut blocking_findings = Vec::new();
 
-    for item in stage23_results {
+    for item in falsifier_results {
         if item.had_stage_error {
             had_stage_error = true;
         }
         stage_diagnostics.extend(item.diagnostics);
         match item.result {
-            Stage23Result::Promoted(finding) => blocking_findings.push(*finding),
-            Stage23Result::Rejected(mut rej) => {
+            FalsifierResult::Promoted(finding) => blocking_findings.push(*finding),
+            FalsifierResult::Rejected(mut rej) => {
                 rej.id = format!("R-{:03}", rejected_findings.len() + 1);
                 rejected_findings.push(rej);
             }
-            Stage23Result::TimedOut => {}
+            FalsifierResult::TimedOut => {}
         }
     }
 
@@ -3186,7 +2631,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         target,
         routing,
         verdict,
-        static_gates: static_gates_outcome.report,
         diff_metrics: metrics,
         blocking_findings,
         doc_and_wording_findings: adv.doc_findings,
@@ -3196,8 +2640,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         rejected_findings,
         approach_findings,
         approach_meta,
-        ui_findings,
-        ui_meta,
         coverage,
         usage: total_usage,
     };
@@ -3225,23 +2667,17 @@ mod tests {
     #[test]
     fn falsifier_requires_concrete_proof_only_for_survivors() {
         let rejected = FalsifierResponse::parse(r#"{"decision":"rejected"}"#).unwrap();
-        assert!(rejected.test_patch.is_empty());
+        assert!(rejected.evidence.is_empty());
         for raw in [
             r#"{}"#,
             r#"{"decision":"rejected","notes":17}"#,
             r#"{"decision":"unknown"}"#,
             r#"{"decision":"survived","proof_type":null}"#,
             r#"{"decision":"survived","proof_type":"reachability_trace","evidence":null}"#,
-            r#"{"decision":"survived","proof_type":"repro_test","evidence":"bug"}"#,
-            r#"{"decision":"survived","proof_type":"repro_test","test_patch":null}"#,
-            r#"{"decision":"survived","proof_type":"repro_test","test_patch":" \n"}"#,
+            r#"{"decision":"survived","proof_type":"unknown","evidence":"bug"}"#,
         ] {
             assert!(FalsifierResponse::parse(raw).is_err(), "{raw}");
         }
-        let repro = FalsifierResponse::parse(
-            r#"{"decision":"survived","proof_type":"repro_test","test_patch":"diff","evidence":null}"#,
-        ).unwrap();
-        assert_eq!(repro.test_patch, "diff");
     }
 
     #[test]
@@ -3670,7 +3106,6 @@ mod tests {
             StageDiagnostic::new("xbound_critic", "ok", ""),
             StageDiagnostic::new("shard_critic_2", "ok", ""),
             StageDiagnostic::new("kagami", "ok", "indexed 10 files"),
-            StageDiagnostic::new("static_gates", "ok", ""),
             ok_diag,
         ];
         sort_stage_diagnostics(&mut diags);
@@ -3678,7 +3113,6 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "static_gates",
                 "kagami",
                 "shard_critic_0",
                 "shard_critic_2",
@@ -3858,68 +3292,21 @@ mod tests {
             DEFAULT_KAGAMI_TIMEOUT,
         );
 
-        let (_pt, _v, ev, demote_ok) = verify_reachability_trace(
-            &dir,
-            &head_sha,
-            &head_sha,
-            "security",
-            "src/auth.rs",
-            "src/main.rs:2 (main) -> src/auth.rs:1 (check_req) -> auth bypassed",
-            "missing_local_toolchain",
-            VerifyReproMode::Auto,
-            &kagami,
-        );
+        let verify = |trace: &str| {
+            verify_reachability_trace(&dir, &head_sha, &head_sha, "src/auth.rs", trace, &kagami)
+        };
+        let proof =
+            verify("src/main.rs:2 (main) -> src/auth.rs:1 (check_req) -> auth bypassed").unwrap();
+        assert!(proof.verified);
         assert!(
-            demote_ok.is_none(),
-            "expected valid trace, got {demote_ok:?}"
+            proof
+                .evidence
+                .contains("[kagami corroboration: checked 2 hop(s), 2 symbol(s) verified on head")
         );
-        assert!(
-            ev.contains("[kagami corroboration: checked 2 hop(s), 2 symbol(s) verified on head")
-        );
-        assert!(ev.contains("missing_local_toolchain"));
-        for reason in ["", "too_much_work"] {
-            let (_, _, _, rejection) = verify_reachability_trace(
-                &dir,
-                &head_sha,
-                &head_sha,
-                "cross_file_contract",
-                "src/main.rs",
-                "src/main.rs:2 (main)",
-                reason,
-                VerifyReproMode::Auto,
-                &kagami,
-            );
-            assert!(rejection.is_some(), "a citation alone is insufficient");
-        }
-
-        let (_, _, _, unsupported) = verify_reachability_trace(
-            &dir,
-            &head_sha,
-            &head_sha,
-            "cross_file_contract",
-            "src/auth.rs",
-            "The client will call the wrong endpoint.",
-            "cross_runtime_boundary",
-            VerifyReproMode::Auto,
-            &kagami,
-        );
-        assert!(
-            unsupported.is_some(),
-            "uncited prose is not a reachability trace"
-        );
-
-        let (_pt, _v, _ev, demote_hallucinated) = verify_reachability_trace(
-            &dir,
-            &head_sha,
-            &head_sha,
-            "security",
-            "src/auth.rs",
-            "src/main.rs:2 (main) -> src/auth.rs:1 (nonexistent_guard) -> auth bypassed",
-            "missing_local_toolchain",
-            VerifyReproMode::Auto,
-            &kagami,
-        );
-        let reason = demote_hallucinated.expect("hallucinated symbol hop must be rejected");
+        assert!(verify("The client will call the wrong endpoint.").is_err());
+        let reason =
+            verify("src/main.rs:2 (main) -> src/auth.rs:1 (nonexistent_guard) -> auth bypassed")
+                .unwrap_err();
         assert!(reason.contains("nonexistent_guard"), "reason={reason}");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -3943,53 +3330,6 @@ mod tests {
         let (clamped_hi, run_hi) = compute_stage_deadlines(start, Duration::from_secs(200), 1.5);
         assert_eq!(clamped_hi.duration_since(start).as_secs(), 180);
         assert_eq!(run_hi.duration_since(clamped_hi).as_secs(), 20);
-    }
-
-    #[test]
-    fn test_compute_static_gates_budget_precedence() {
-        assert_eq!(
-            compute_static_gates_budget(None, None, 420),
-            Duration::from_secs(300)
-        );
-        assert_eq!(
-            compute_static_gates_budget(None, None, 120),
-            Duration::from_secs(120)
-        );
-        assert_eq!(
-            compute_static_gates_budget(None, Some(900), 900),
-            Duration::from_secs(900)
-        );
-        assert_eq!(
-            compute_static_gates_budget(Some(180), Some(900), 900),
-            Duration::from_secs(180)
-        );
-    }
-
-    #[test]
-    fn test_is_foreign_os_file_detects_platform_specific_targets() {
-        assert!(is_foreign_os_file(
-            "codex-rs/exec-track/macos_interpose.c",
-            None,
-            "linux"
-        ));
-        assert!(is_foreign_os_file("pkg/sys/pty_darwin.go", None, "linux"));
-        assert!(is_foreign_os_file("pkg/sys/win32_handle.rs", None, "linux"));
-        assert!(!is_foreign_os_file(
-            "codex-rs/exec-track/macos_interpose.c",
-            None,
-            "macos"
-        ));
-        assert!(!is_foreign_os_file("src/core/parser.rs", None, "linux"));
-        assert!(is_foreign_os_file(
-            "src/platform.rs",
-            Some("#![cfg(target_os = \"macos\")]\npub fn init() {}\n"),
-            "linux"
-        ));
-        assert!(!is_foreign_os_file(
-            "src/platform.rs",
-            Some("#![cfg(target_os = \"linux\")]\npub fn init() {}\n"),
-            "linux"
-        ));
     }
 
     #[test]
@@ -4299,32 +3639,5 @@ mod tests {
             extract_json_object(opening_line_with_string_ticks),
             "{\"evidence\":\"a```b\"}"
         );
-    }
-
-    #[test]
-    fn test_format_repro_failure_note_preserves_and_truncates_tail() {
-        assert_eq!(
-            format_repro_failure_note("repro failed", "   \n  "),
-            "repro failed"
-        );
-        assert_eq!(
-            format_repro_failure_note(
-                "repro timed out after 90s on head (exit 124)",
-                "l1\nl2\n  l3 \n\nl4\nl5\nl6\n"
-            ),
-            "repro timed out after 90s on head (exit 124); output: l3 | l4 | l5 | l6"
-        );
-        let loader = format_repro_failure_note(
-            "repro failed to compile on head",
-            "error: Cannot find module './lib.ts'\n\n0 pass\n1 fail\n1 error\nRan 1 test\n",
-        );
-        assert!(loader.contains("Cannot find module './lib.ts'"), "{loader}");
-        let long_utf8 = "é".repeat(400);
-        let formatted = format_repro_failure_note("repro compile error", &long_utf8);
-        assert!(formatted.starts_with("repro compile error; output: "));
-        assert!(formatted.ends_with("..."));
-        let expected_prefix = "repro compile error; output: ";
-        let suffix = &formatted[expected_prefix.len()..];
-        assert_eq!(suffix.chars().count(), 323); // 320 chars + "..."
     }
 }

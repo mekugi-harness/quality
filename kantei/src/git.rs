@@ -351,8 +351,6 @@ pub fn is_generated_or_artifact(path: &str, extra_globs: &[String]) -> bool {
         || lower.ends_with(".min.css")
         || lower == "dist/runtime.mjs"
         || lower.ends_with("/dist/runtime.mjs")
-        || lower == "dist/ui_probe.mjs"
-        || lower.ends_with("/dist/ui_probe.mjs")
         || lower.ends_with(".zst")
         || lower.ends_with(".pb.go")
         || base.contains(".generated.")
@@ -535,7 +533,7 @@ fn parse_diff_git_header_b_path(line: &str) -> Option<String> {
     None
 }
 
-/// Reuse the same pinned classification for planning, proof and growth.
+/// Reuse the same pinned classification for planning and growth.
 pub struct Snapshots<'a> {
     pub repo: &'a Path,
     rust_tests: HashMap<String, Result<HashSet<String>, String>>,
@@ -564,25 +562,6 @@ impl<'a> Snapshots<'a> {
             .as_ref()
             .map(|paths| paths.contains(path))
             .map_err(|msg| anyhow::anyhow!("{msg}"))
-    }
-
-    /// Require every changed side to be in the requested class. Disabling
-    /// rename detection preserves both sides of cross-boundary moves.
-    pub fn changes_only(&mut self, from: &str, to: &str, tests: bool) -> Result<bool> {
-        let changes = diff_stdout(
-            self.repo,
-            &["--no-renames", "--name-status", "-z", from, to, "--"],
-        )?;
-        let mut fields = changes.split_terminator('\0');
-        while let Some(status) = fields.next() {
-            let path = fields.next().context("missing path in Git name-status")?;
-            if (status != "A" && self.is_test(from, path)? != tests)
-                || (status != "D" && self.is_test(to, path)? != tests)
-            {
-                return Ok(false);
-            }
-        }
-        Ok(!changes.is_empty())
     }
 
     pub fn changed_files(&mut self, base_sha: &str, head_sha: &str) -> Result<Vec<ChangedFile>> {
@@ -870,7 +849,6 @@ mod tests {
         assert!(is_generated_or_artifact("web/static/app.min.js", &[]));
         assert!(is_generated_or_artifact("web/static/app.min.css", &[]));
         assert!(is_generated_or_artifact("src/dist/runtime.mjs", &[]));
-        assert!(is_generated_or_artifact("src/dist/ui_probe.mjs", &[]));
         assert!(is_generated_or_artifact("assets/model.zst", &[]));
         assert!(is_generated_or_artifact("proto/api.pb.go", &[]));
         assert!(is_generated_or_artifact("web/src/api.generated.ts", &[]));

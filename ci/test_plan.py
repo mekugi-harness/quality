@@ -77,9 +77,9 @@ class PlanTest(unittest.TestCase):
         self.touch("kagami/src/graph/mod.rs")
         self.expect(["kagami", "kantei"])
 
-    def test_schema_checks_both_consumers_but_does_not_build_kagami(self):
+    def test_schema_only_rebuilds_togi(self):
         self.touch("togi-report/src/lib.rs")
-        self.expect(["kantei", "togi"], ["kantei", "togi", "togi-report"])
+        self.expect(["togi"], ["togi", "togi-report"])
 
     def test_embedded_runtimes_and_git_range(self):
         self.touch("togi/runtime/dist/snapshot.js")

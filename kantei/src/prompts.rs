@@ -115,14 +115,9 @@ Check in order:
 4. Is it a banned category (speculative internal guard, style nit, synthetic parser/regex corner case)? Note: realistic shell quoting, argument escaping, and whitespace-in-path bugs are NOT banned and must be evaluated on real reachability. -> reject with banned_category or complexity_not_justified.
 
 ONLY if the defect is genuinely real and survives falsification:
-- Set decision = "survived"."#;
-
-pub const TRACE_PROOF: &str = r#"Use proof_type = "reachability_trace" for every surviving finding, including local control flow. Give a concrete entry_point -> call_path -> failing_state trace in evidence. Verify every hop at head and cite each symbol with its full repository-relative path:line. Leave test_patch and repro_infeasible_reason empty. Do not propose tests."#;
-
-pub const REPRO_PROOF: &str = r#"- The SAME test patch runs on fresh head and base checkouts. Inspect both before writing it. Predict each result: the test must fail on head and pass on base. For changed behavior, assert a shared invariant (e.g. combined results agree with independent operations), not that a new feature already works on base. Never skip the assertion, branch on revision or assert source text.
-- Exercise a real consumer in its own package with representative inputs and stable patch context. For JS/TS prefer a standalone sibling .test.ts with bun:test and relative imports; assume no node_modules or aliases. Check that the entry point is actually exported on base. Only for a genuinely new symbol may a missing import suffice; the host verifies absence, not just a changed signature.
-- If channel is "local_control_flow" (or unit-testable), provide proof_type = "repro_test" with a minimal unified diff (test_patch) adding a targeted failing test. The test MUST fail cleanly and quickly (<5s) via an assertion or panic: for infinite-loop, hang, or unbounded-allocation (`performance_cliff`) defects, run the repro call with a short in-test watchdog/deadline or bounded check and fail the test explicitly, because external test-runner timeouts and OOM kills are rejected as `unverified_repro`.
-- If non-unit-testable (cross-runtime wire contract, OS/PTY/signal race, CI workflow, external security boundary), provide proof_type = "reachability_trace" with a concrete entry_point -> call_path -> failing_state trace. Verify every hop at head and cite the symbol with its full repository-relative path:line. Never shorten paths, even on repeated citations. Set repro_infeasible_reason to the applicable reason from the schema and explain the constraint in evidence. Use "" for other proof types."#;
+- Set decision = "survived" and proof_type = "reachability_trace" (also for local control flow).
+- Give a concrete entry_point -> call_path -> failing_state trace in evidence. Verify every hop at head and cite the symbol with its full repository-relative path:line. Never shorten paths, even on repeated citations.
+- If useful, include a concise manual reproduction sketch in notes. It is not proof. Never execute a test or claim to have run one."#;
 
 pub const AUDITOR_INSTRUCTIONS: &str = r#"You are the Subtractive Auditor stage of kantei. Your sole mandate is to identify newly introduced code bloat that can be deleted or simplified without breaking invariants.
 
@@ -215,31 +210,16 @@ pub fn advisory_critic_schema() -> Value {
     })
 }
 
-pub const REPRO_INFEASIBLE_REASONS: &[&str] = &[
-    "",
-    "cross_runtime_boundary",
-    "non_deterministic_os_race",
-    "ci_or_infra_config",
-    "missing_local_toolchain",
-];
-
-pub fn falsifier_schema(trace_only: bool) -> Value {
-    let proofs: &[&str] = if trace_only {
-        &["", "reachability_trace"]
-    } else {
-        &["", "repro_test", "reachability_trace"]
-    };
+pub fn falsifier_schema() -> Value {
     json!({
         "type": "object", "additionalProperties": false,
-        "required": ["decision", "rejection_reason", "notes", "proof_type", "repro_infeasible_reason", "evidence", "test_patch"],
+        "required": ["decision", "rejection_reason", "notes", "proof_type", "evidence"],
         "properties": {
             "decision": { "type": "string", "enum": ["survived", "rejected"] },
             "rejection_reason": { "type": "string", "enum": ["", "unreachable", "already_enforced_at_boundary", "intentional_pr_scope", "contradicts_prior_round", "unverified_repro", "banned_category", "complexity_not_justified"] },
             "notes": { "type": "string" },
-            "proof_type": { "type": "string", "enum": proofs },
-            "repro_infeasible_reason": { "type": "string", "enum": REPRO_INFEASIBLE_REASONS },
-            "evidence": { "type": "string" },
-            "test_patch": { "type": "string" }
+            "proof_type": { "type": "string", "enum": ["", "reachability_trace"] },
+            "evidence": { "type": "string" }
         }
     })
 }

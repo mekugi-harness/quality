@@ -5,19 +5,6 @@ const check = process.argv.includes('--check');
 const repoRootPosix = resolve('.').replaceAll('\\', '/').replace(/\/+$/, '');
 const repoRootWinEscaped = repoRootPosix.replaceAll('/', '\\\\');
 
-const bundles = [
-  {
-    entry: 'runtime/main.ts',
-    outfile: 'src/dist/runtime.mjs',
-    external: ['bufferutil', 'utf-8-validate'],
-  },
-  {
-    entry: 'runtime/ui_probe.ts',
-    outfile: 'src/dist/ui_probe.mjs',
-    external: ['playwright-core'],
-  },
-];
-
 function stripCheckoutRoot(source: string): string {
   // Normalize Bun's CJS-wrapper __filename strings first so even JS-escaped non-ASCII
   // checkout paths (e.g. caf\xE9) become deterministic relative node_modules paths.
@@ -32,36 +19,36 @@ function stripCheckoutRoot(source: string): string {
   return out;
 }
 
-for (const spec of bundles) {
-  const result = await Bun.build({
-    entrypoints: [spec.entry],
-    target: 'bun',
-    format: 'esm',
-    minify: true,
-    external: spec.external,
-  });
-  if (!result.success) {
-    for (const log of result.logs) console.error(log);
-    throw new Error(`Bun.build failed for ${spec.entry}`);
+const entry = 'runtime/main.ts';
+const outfile = 'src/dist/runtime.mjs';
+const result = await Bun.build({
+  entrypoints: [entry],
+  target: 'bun',
+  format: 'esm',
+  minify: true,
+  external: ['bufferutil', 'utf-8-validate'],
+});
+if (!result.success) {
+  for (const log of result.logs) console.error(log);
+  throw new Error(`Bun.build failed for ${entry}`);
+}
+const artifact = result.outputs[0];
+if (!artifact) {
+  throw new Error(`Bun.build produced no output for ${entry}`);
+}
+const builtText = stripCheckoutRoot(await artifact.text());
+const built = Buffer.from(builtText, 'utf8');
+if (check) {
+  let existing: Buffer;
+  try {
+    existing = await readFile(outfile);
+  } catch {
+    throw new Error(`Missing ${outfile}; run bun run build`);
   }
-  const artifact = result.outputs[0];
-  if (!artifact) {
-    throw new Error(`Bun.build produced no output for ${spec.entry}`);
+  if (!built.equals(existing)) {
+    throw new Error(`Stale ${outfile}; run bun run build`);
   }
-  const builtText = stripCheckoutRoot(await artifact.text());
-  const built = Buffer.from(builtText, 'utf8');
-  if (check) {
-    let existing: Buffer;
-    try {
-      existing = await readFile(spec.outfile);
-    } catch {
-      throw new Error(`Missing ${spec.outfile}; run bun run build`);
-    }
-    if (!built.equals(existing)) {
-      throw new Error(`Stale ${spec.outfile}; run bun run build`);
-    }
-  } else {
-    await mkdir(dirname(spec.outfile), { recursive: true });
-    await Bun.write(spec.outfile, built);
-  }
+} else {
+  await mkdir(dirname(outfile), { recursive: true });
+  await Bun.write(outfile, built);
 }
