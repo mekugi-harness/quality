@@ -258,6 +258,14 @@ Run `just check kagami` to check the CLI and library, or
 - [ADR-0003: Canonical IR & Similarity](docs/ADR-0003-canonical-ir-and-similarity.md)
 - [ADR-0004: Deterministic Markdown Support](docs/ADR-0004-markdown-support.md)
 
+Proposed designs, not yet implemented:
+
+- [ADR-0005: Blast radius before edits](docs/ADR-0005-blast-radius.md)
+- [ADR-0006: Project-wide dead-code audits](docs/ADR-0006-dead.md)
+- [ADR-0007: Reusable helpers and similarity](docs/ADR-0007-similar.md)
+- [ADR-0008: Leftovers after a change](docs/ADR-0008-leftovers.md)
+- [ADR-0009: Agent workflow and evidence](docs/ADR-0009-agent-workflow.md)
+
 ## License
 
 Licensed under the [MIT License](../LICENSE).
