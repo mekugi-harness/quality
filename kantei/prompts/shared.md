@@ -44,7 +44,5 @@ available, `ref` is `head` (default) or `base`.
 
 ## Output
 
-Follow your assigned role. If the harness supplies a stage catalog,
-use only the role selected by the final `ACTIVE STAGE` line. Return
-only a raw JSON object matching the selected schema. Do not include
-Markdown fences or commentary.
+Follow your assigned role. Return only a JSON object matching the
+response schema, without Markdown fences or commentary.

@@ -1,4 +1,4 @@
-//! Optional, write-only diagnostics. A rollout is never a stage checkpoint.
+//! Write-only diagnostics. A rollout is never a stage checkpoint.
 use crate::auth::ResolvedAuth;
 use crate::git;
 use crate::pipeline::PreflightError;
@@ -14,6 +14,16 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::fs::{File, OpenOptions};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct TranscriptOptions {
+    /// Choose a new private JSONL file outside the repository instead of the state directory
+    #[arg(long, value_name = "PATH")]
+    transcript: Option<PathBuf>,
+    /// Do not save a rollout (default: $XDG_STATE_HOME/kantei/rollouts or ~/.local/state/kantei/rollouts)
+    #[arg(long, conflicts_with = "transcript")]
+    no_transcript: bool,
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct Transcript(Option<Arc<Rollout>>);
@@ -35,21 +45,73 @@ fn destination(path: &Path) -> Result<PathBuf> {
     Ok(dir.join(path.file_name().context("expected a file name")?))
 }
 
-impl Transcript {
+async fn default_path(
+    root: &Path,
+    command: &str,
+    target: &TargetInfo,
+    time: &str,
+) -> Result<PathBuf> {
+    let absolute = |key| {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let state = absolute("XDG_STATE_HOME")
+        .or_else(|| absolute("HOME").map(|h| h.join(".local/state")))
+        .context("no absolute XDG_STATE_HOME or HOME")?;
+    let dir = state.join("kantei/rollouts");
+    // Check the existing ancestor before creating even an empty directory.
+    // This also catches a state path symlinked into the reviewed tree.
+    let existing = dir
+        .ancestors()
+        .find(|p| p.exists())
+        .context("no state directory ancestor")?;
+    let suffix = dir.strip_prefix(existing)?;
+    ensure!(
+        !suffix
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+            && !existing.canonicalize()?.join(suffix).starts_with(root),
+        "keep transcripts outside the reviewed repository"
+    );
+    let mut builder = tokio::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder
+        .create(&dir)
+        .await
+        .with_context(|| format!("create {}", dir.display()))?;
+    Ok(dir.join(format!(
+        "{}-{command}-{:.12}-{}.jsonl",
+        time.replace(':', "-"),
+        target.head_sha,
+        std::process::id(),
+    )))
+}
+
+impl TranscriptOptions {
     pub async fn start(
-        path: Option<&Path>,
+        &self,
         repo: &Path,
         target: &TargetInfo,
         command: &str,
         reserved: &[Option<&Path>],
-    ) -> Result<Self> {
-        let Some(path) = path else {
-            return Ok(Self::default());
-        };
+    ) -> Result<Transcript> {
+        if self.no_transcript {
+            return Ok(Transcript::default());
+        }
         let open = async {
-            let path = destination(path)?;
+            // Use the same canonical prefix as the destination, including
+            // verbatim drive and UNC paths on Windows.
+            let root = git::toplevel(repo)?.canonicalize()?;
+            let time = OffsetDateTime::now_utc().format(&Rfc3339)?;
+            let path = match &self.transcript {
+                Some(path) => destination(path)?,
+                None => destination(&default_path(&root, command, target, &time).await?)?,
+            };
             ensure!(
-                !path.starts_with(git::toplevel(repo)?),
+                !path.starts_with(&root),
                 "keep transcripts outside the reviewed repository"
             );
             for other in reserved.iter().flatten() {
@@ -62,27 +124,76 @@ impl Transcript {
             opts.write(true).create_new(true);
             #[cfg(unix)]
             opts.mode(0o600);
-            let mut file = opts.open(path).await?;
+            let mut file = opts
+                .open(&path)
+                .await
+                .with_context(|| format!("create {}", path.display()))?;
             let start = json!({
                 "event":"start", "command":command, "version":env!("CARGO_PKG_VERSION"),
-                "started_at":OffsetDateTime::now_utc().format(&Rfc3339)?,
-                "base_sha":target.base_sha, "head_sha":target.head_sha,
+                "started_at":time, "base_sha":target.base_sha, "head_sha":target.head_sha,
             });
             file.write_all(format!("{start}\n").as_bytes()).await?;
             file.flush().await?;
-            Ok::<_, anyhow::Error>(file)
+            if self.transcript.is_none() {
+                eprintln!("kantei: transcript: {}", path.display());
+            }
+            Ok::<_, anyhow::Error>(Transcript(Some(Arc::new(Rollout {
+                start: Instant::now(),
+                file: Mutex::new(Some(file)),
+            }))))
         };
-        let file = open
-            .await
-            .map_err(|err| PreflightError(format!("--transcript {}: {err:#}", path.display())))?;
-        Ok(Self(Some(Arc::new(Rollout {
-            start: Instant::now(),
-            file: Mutex::new(Some(file)),
-        }))))
+        match open.await {
+            Ok(log) => Ok(log),
+            Err(err) => {
+                if let Some(path) = &self.transcript {
+                    return Err(PreflightError(format!(
+                        "--transcript {}: {err:#}",
+                        path.display()
+                    ))
+                    .into());
+                }
+                eprintln!("kantei: cannot save default transcript: {err:#}");
+                Ok(Transcript::default())
+            }
+        }
+    }
+}
+
+impl Transcript {
+    // Record the output contract, not the raw request: the envelope also
+    // contains credentials, repository content and routing state.
+    pub async fn request(&self, cfg: &StageConfig, key: &str, schema: &Value) {
+        self.write(&cfg.auth, || {
+            json!({
+                "event":"request", "stage":cfg.stage, "key":key,
+                "backend":cfg.auth.backend().as_str(), "model":cfg.model,
+                "effort":cfg.thinking_effort, "service_tier":cfg.service_tier.as_cli_str(),
+                "max_steps":cfg.max_steps,
+                "response_schema":schema,
+            })
+        })
+        .await;
     }
 
-    // Record only the provider's final text. The start envelope contains
-    // credentials, repository inputs and routing state, none of which belong here.
+    pub async fn turn(
+        &self,
+        cfg: &StageConfig,
+        key: &str,
+        input: u64,
+        cached: Option<u64>,
+        output: u64,
+        cumulative: bool,
+    ) {
+        self.write(&cfg.auth, || {
+            json!({
+                "event":"turn", "stage":cfg.stage, "key":key,
+                "input_tokens":input, "cached_input_tokens":cached,
+                "output_tokens":output, "cumulative":cumulative,
+            })
+        })
+        .await;
+    }
+
     pub async fn response(
         &self,
         cfg: &StageConfig,

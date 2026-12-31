@@ -74,7 +74,9 @@ before interpreting an empty list.
 
 Model reviews require Bun 1.2.0 or later and credentials for OpenAI
 (`codex login` or `OPENAI_API_KEY`) or Claude (`claude auth login` or
-`ANTHROPIC_API_KEY` with the `claude` CLI on `PATH`).
+`ANTHROPIC_API_KEY` with the `claude` CLI on `PATH`). By default, `run`
+and `challenge` save a private [transcript](docs/CONTRACT-cli-and-output.md#side-effect-guarantees) that may include source
+excerpts. Use `--no-transcript` to skip it.
 
 ```bash
 # Check prerequisites and whether at least one backend is ready
@@ -155,18 +157,15 @@ inference (`circuit_breaker`).
 even when the diff is too large for review and the command exits with
 code `2`. A warning alone leaves the exit code at `0`.
 
-To diagnose an incomplete review without repeating inference, pass
-`--transcript` when starting `run` or `challenge`. Use a new file outside
-the checkout. For example:
+To diagnose an incomplete review without repeating inference, open the
+JSONL file named on stderr. Match the failed stage's `request` schema to
+its `response` text. Even a malformed answer is saved before parsing.
 
-```sh
-state=$(mktemp -d)
-kantei run --base HEAD^ --head HEAD --transcript "$state/review.jsonl"
-```
-
-Find the stage named in the error and inspect its `text` in the
-[transcript](docs/CONTRACT-cli-and-output.md#side-effect-guarantees). This includes malformed responses even with `--no-cache`.
-Keep the file private. Findings can quote repository content.
+Kantei keeps these files in `$XDG_STATE_HOME/kantei/rollouts` or
+`~/.local/state/kantei/rollouts`. To save one elsewhere, pass
+`--transcript PATH` with a new filename outside the checkout.
+Protect these files and delete them when no longer needed.
+`--no-cache` does not disable transcripts.
 
 Evidence is advisory. Candidates still return `0`. If analysis fails,
 the command prints the reason and any usable evidence, then exits with
@@ -223,7 +222,9 @@ only a rate limit during the initial proposal can trigger a retry.
 A retry uses what remains of the original time budget.
 CLI flags override config values. If `--backend` switches providers, Kantei
 uses the new backend's defaults for any model settings not passed on the CLI.
-Without a configured backend, Kantei defaults to OpenAI.
+Without a configured backend, Kantei defaults to OpenAI. Both backends
+use the `default` service tier unless configured. To request priority
+service, pass `--service-tier fast`.
 Pass `-p <name>` / `--profile <name>` (or set `[inference].profile`) to
 select a harness profile: `${CODEX_HOME:-~/.codex}/<name>.config.toml` on
 OpenAI (including custom `[model_providers.<provider>]` `base_url`,

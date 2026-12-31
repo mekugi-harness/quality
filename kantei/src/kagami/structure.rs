@@ -1,5 +1,5 @@
-use super::{ChangedFileLines, ParseControl, SymbolKind};
-use kagami::lang::structure::{self, Fact};
+use super::{ChangedFileLines, SymbolKind};
+use kagami::lang::structure::{Fact, Syntax};
 use std::collections::{BTreeSet, HashSet};
 
 /// A bounded summary of syntax at added lines. Surface locations are
@@ -29,14 +29,12 @@ impl FileStructure {
         self.state_types.len() >= 3
     }
 
-    pub fn inspect(
-        path: &str,
-        src: &str,
-        changed: &ChangedFileLines,
-        control: ParseControl<'_>,
-    ) -> Option<Self> {
+    pub fn inspect(syntax: Syntax<'_>, changed: &ChangedFileLines) -> Option<Self> {
+        if changed.added_lines.is_empty() {
+            return None;
+        }
         let mut out = Self::default();
-        structure::visit(path, src, control, |line, fact| {
+        syntax.visit(|line, fact| {
             let Ok(i) = changed.added_lines.binary_search(&line) else {
                 return;
             };

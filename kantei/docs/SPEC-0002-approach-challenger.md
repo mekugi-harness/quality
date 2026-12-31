@@ -86,11 +86,14 @@ or omit evidence to fit. The shared repository rules are separate.
 
 [Stage A](../prompts/approach-challenger.md) sees the design context and can inspect files and callers.
 It does not receive raw unified diffs or the `git_diff` tool. It
-proposes at most two alternatives. Zero is a normal result.
+looks for duplicated or inferred facts and asks whether the component
+that knows the fact can deliver the required behavior directly.
+It proposes at most two alternatives. Zero is a normal result.
 
 Each proposal receives an independent [Stage B](../prompts/approach-steelman.md) review. This stage can
-read the diff and test sources. It looks for real constraints that
-justify the design, and rejects alternatives that break a contract,
+read the diff and test sources. It follows the same caller operation
+through both designs, checks retained work and distinguishes a second
+authority from a projection. It rejects alternatives that break a contract,
 move the same complexity elsewhere or amount to local fixes. Kantei
 publishes only upheld proposals. In `run`, a decision log can record
 a dropped proposal as `approach_dropped`. Only valid rejections count
@@ -127,6 +130,9 @@ Each `approach_findings` entry has an `A-` ID, `blocking: false` and:
 - `estimated_reduction`: `loc_reduction_pct`, `state_reduction_pct`,
   `eliminates_failure_class` and `rationale`. At least one percentage
   must be 50 or higher unless the alternative eliminates a failure class.
+  The rationale compares the same mechanism before and after or
+  explains why the failure cannot recur. Estimates are reviewer
+  judgments, not measurements by the tool.
 - `steelman_defense_considered`: nonempty `strongest_defense` and
   `why_alternative_still_wins`.
 

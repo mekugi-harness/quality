@@ -149,7 +149,7 @@ export function buildClaudeQueryOptions(
       : {}),
     persistSession: false,
     cwd: os.tmpdir(),
-    systemPrompt: start.instructions,
+    systemPrompt: [start.instructions, start.role_instructions].filter(Boolean).join('\n\n'),
     outputFormat: { type: 'json_schema', schema: start.response_schema },
     model: config.model,
     effort: (config.thinking_effort || 'high') as EffortLevel,
@@ -259,7 +259,8 @@ export async function runClaudeBackend(
     : undefined;
 
   const options = buildClaudeQueryOptions(start, config, mcpServer, queryAbort, preToolUseHook);
-  const q = query({ prompt: start.user_input, options });
+  const prompt = [start.user_input, start.stage_input].filter(Boolean).join('\n\n');
+  const q = query({ prompt, options });
   const closeOnAbort = () => q.close();
   queryAbort.signal.addEventListener('abort', closeOnAbort, { once: true });
 

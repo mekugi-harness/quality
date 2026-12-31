@@ -23,15 +23,21 @@ Only for a genuine defect that survives these checks, set `decision`
 to `survived` and `proof_type` to `reachability_trace`, including for
 local control flow.
 
-Give a concrete `entry_point -> call_path -> failing_state` trace in
-`evidence`. Verify each hop at head. Cite its symbol and full
-repository-relative `path:line` every time, including repeated paths.
-For a literal, such as a parser's node name in a string, cite the
-enclosing function as the symbol and describe the literal in prose.
-Use `path:start-end (identifier)` when a local binding or field needs
-more context. Include the actual use in the range. At least one hop
-must point to the candidate's file and overlap its reported lines on
-head. If that location cannot be verified, reject with `unverified_trace`.
+Give the ordered path from entry point to failing state in `evidence`.
+Each item represents one verified hop on head:
 
-A concise manual reproduction sketch may help in `notes`. It is not
-proof. Never execute a test or claim to have run one.
+- `file`: the full repository-relative path, including repeated paths.
+- `lines`: inclusive one-based start and end. Repeat the number for a
+  single line. Include the actual use of a local binding or field.
+- `symbol`: the exact definition or identifier, including the receiver
+  for a field. For literals, name the enclosing function. Use an empty
+  string for a text or configuration line with no code symbol.
+- `step`: explain how this hop leads to the next or causes the failure.
+
+At least one hop must overlap the reported lines in the candidate's
+file. If that location cannot be verified, reject with
+`unverified_trace`. Return an empty evidence array on rejection.
+
+Keep illustrative inputs and manual reproduction sketches in `notes`.
+They are not source locations. Never execute a test or claim to have
+run one.

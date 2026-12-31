@@ -18,8 +18,9 @@ not another reviewer's conversation. Reuse the common input prefix and
 provider cache where possible. Different providers are not required
 for independence.
 
-The built-in OpenAI default is `gpt-6.3-astra` at medium effort and fast
-tier. The Claude default is `opus` at high effort and default tier.
+Both backends use the `default` service tier unless explicitly configured.
+The built-in models are `gpt-6.3-astra` at medium effort for OpenAI and
+`opus` at high effort for Claude.
 The falsifier uses the primary model unless overridden. The challenger
 uses the primary model for both stages. See the [inference settings](CONTRACT-cli-and-output.md#repository-inference-defaults)
 for profile and repository defaults.
@@ -48,7 +49,8 @@ from the pinned head and [read-only Code Mode](ADR-0003-runtime-split-and-code-m
 
 ## 4. Proof and budgets
 
-Deduplicate candidates before falsification. Consider at most three
+Validate file and line ranges at the pinned head before deduplication.
+Deduplicate before falsification. Consider at most three
 `local_control_flow` candidates per file. All blocking channels need the
 same proof: a `reachability_trace` corroborated against the pinned head.
 Neither a proposed test nor a project convention suffices on its own.

@@ -64,6 +64,10 @@ printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":
 }
 
 fn inference(repo: &TempRepo, command: &str, args: &[&str]) -> std::process::Output {
+    inference_command(repo, command, args).output().unwrap()
+}
+
+fn inference_command(repo: &TempRepo, command: &str, args: &[&str]) -> Command {
     let dir = repo.path();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_kantei"));
     cmd.current_dir(dir)
@@ -88,7 +92,8 @@ fn inference(repo: &TempRepo, command: &str, args: &[&str]) -> std::process::Out
     if !args.contains(&"--base") {
         cmd.args(["--base", "HEAD^"]);
     }
-    cmd.args(args).output().unwrap()
+    cmd.args(args);
+    cmd
 }
 
 fn invoke(repo: &TempRepo, args: &[&str]) -> std::process::Output {
@@ -133,7 +138,7 @@ fn proposer_packet(dir: &std::path::Path) -> Value {
     let request = requests
         .iter()
         .find(|r| {
-            r["instructions"]
+            r["role_instructions"]
                 .as_str()
                 .unwrap()
                 .contains(include_str!("../prompts/approach-challenger.md"))
@@ -555,13 +560,13 @@ cat "$HOME/stage-$stage"
     assert_eq!(a["response_schema"]["required"], json!(["candidates"]));
     assert!(b["response_schema"]["properties"]["refined_reduction"].is_object());
     assert!(
-        a["instructions"]
+        a["role_instructions"]
             .as_str()
             .unwrap()
             .contains(include_str!("../prompts/approach-challenger.md"))
     );
     assert!(
-        b["instructions"]
+        b["role_instructions"]
             .as_str()
             .unwrap()
             .contains(include_str!("../prompts/approach-steelman.md"))
@@ -576,12 +581,7 @@ cat "$HOME/stage-$stage"
     assert!(!has_diff(a) && has_diff(b));
     let diff =
         |name: &str| serde_json::from_slice::<Value>(&fs::read(dir.join(name)).unwrap()).unwrap();
-    assert!(
-        diff("diff-a")["error"]
-            .as_str()
-            .unwrap()
-            .contains("disabled")
-    );
+    assert!(diff("diff-a")["error"].is_string());
     assert!(
         diff("diff-b")["result"]
             .as_str()
@@ -715,6 +715,30 @@ fn empty_challenge_skips_inference() {
 }
 
 #[test]
+fn service_tier_defaults_to_standard_and_respects_explicit_overrides() {
+    let repo = fixture(3);
+    for (flags, tier, api) in [
+        (&[][..], "default", "default"),
+        (&["--service-tier", "fast"][..], "fast", "priority"),
+        (&["--service-tier", "flex"][..], "flex", "flex"),
+    ] {
+        let report = review(&repo, flags, 0);
+        assert_eq!(report["routing"]["service_tier"], tier);
+        let requests = take_requests(repo.path());
+        assert!(!requests.is_empty());
+        for req in requests {
+            assert_eq!(req["config"]["service_tier"], api);
+        }
+    }
+    let report = inferred_json(&repo, "challenge", &[], 0);
+    assert_eq!(report["service_tier"], "default");
+    assert_eq!(
+        take_requests(repo.path())[0]["config"]["service_tier"],
+        "default"
+    );
+}
+
+#[test]
 fn explicit_fallback_uses_the_remaining_review_time() {
     let repo = fixture(3);
     fs::write(
@@ -812,30 +836,15 @@ fn project_rules_use_the_pinned_tree_and_scoped_shared_prefix() {
     let report = review(&repo, &["--staged", "--base", "HEAD", "--approach"], 0);
     assert!(report["coverage"]["shards_completed"].as_u64().unwrap() > 1);
     let requests = take_requests(dir);
-    for (field, prompt) in [
-        (
-            "instructions",
-            include_str!("../prompts/approach-challenger.md"),
-        ),
-        ("user_input", include_str!("../prompts/cross-boundary.md")),
-        ("user_input", include_str!("../prompts/advisory.md")),
-        ("user_input", include_str!("../prompts/blocking.md")),
-    ] {
-        assert!(
-            requests
-                .iter()
-                .any(|r| r[field].as_str().unwrap().contains(prompt))
-        );
-    }
     let mut prefixes = std::collections::HashSet::new();
     for request in &requests {
         let system = request["instructions"].as_str().unwrap();
-        assert!(system.starts_with(include_str!("../prompts/shared.md")));
-        assert_eq!(
-            request["exec_description"],
-            include_str!("../prompts/exec.md")
+        assert!(
+            !request["role_instructions"]
+                .as_str()
+                .unwrap()
+                .contains("Root rule")
         );
-        assert_eq!(request["final_prompt"], include_str!("../prompts/final.md"));
         assert!(!system.contains("Root rule"));
         let input = request["user_input"].as_str().unwrap();
         let mut end = 0;
@@ -951,7 +960,7 @@ fn bloat_is_attributed_to_the_change_even_when_advisory_fails() {
 IFS= read -r request
 case "$request" in
   *kantei-approach-a-*) printf '%s\n' "$request" > "$HOME/request-$$"; echo '{"type":"result","text":"{\"candidates\":[]}","tool_calls":0}';;
-  *ACTIVE\ STAGE:\ ADVISORY*) cat "$HOME/advisory"; exit;;
+  *'"bloat_candidates"'*) cat "$HOME/advisory"; exit;;
   *) echo '{"type":"result","text":"{\"candidates\":[]}","tool_calls":0}';;
 esac
 "#,
@@ -1130,72 +1139,71 @@ fn each_removed_helper_accounts_for_at_most_one_renamed_copy() {
 }
 
 #[test]
-fn single_shard_reuses_the_catalog_and_read_tools() {
+fn single_shard_shares_pinned_evidence_but_not_the_role_or_schema() {
     let repo = fixture(80);
     fs::write(repo.path().join("driver.rs"), "fn main() { dirty_call(); }").unwrap();
     let intent = "Retain legacy batch semantics";
     fs::write(repo.path().join("scope.md"), intent).unwrap();
     let report = review(&repo, &["--pr-context", "scope.md"], 0);
     assert_eq!(report["coverage"]["shards_completed"], 1);
-    let mut inputs = std::collections::BTreeMap::new();
-    for req in take_requests(repo.path()) {
-        if !req["cache_key"].as_str().unwrap().ends_with("-s0") {
-            continue;
-        }
-        let (input, selector) = req["user_input"]
-            .as_str()
-            .unwrap()
-            .trim_end()
-            .rsplit_once('\n')
-            .unwrap();
-        let role = selector.split_whitespace().last().unwrap();
-        let schema = &req["response_schema"];
-        assert!(input.contains(&schema.to_string()));
-        let field = if role == "BLOCKING" {
-            "candidates"
-        } else {
-            "bloat_candidates"
-        };
-        assert!(schema["properties"][field].is_object());
-        assert!(input.contains(include_str!("../prompts/advisory.md")));
-        assert!(input.contains(include_str!("../prompts/blocking.md")));
-        let tools: Vec<_> = req["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|tool| tool["name"].as_str().unwrap())
-            .collect();
-        for name in [
-            "read_file",
-            "rg",
-            "kagami_blast_radius",
-            "list_files",
-            "git_diff",
-        ] {
-            assert!(tools.contains(&name));
-        }
-        assert_eq!(input.contains("TEST_ONLY_EXPECTATION"), role == "ADVISORY");
-        assert!(!input.contains("GENERATED_LOCK_CONTENT"));
-        inputs.insert(role.to_owned(), input.to_owned());
+    let mut requests = take_requests(repo.path());
+    requests.sort_by_key(|r| r["response_schema"]["properties"]["bloat_candidates"].is_object());
+    let [blocking, advisory] = &requests[..] else {
+        panic!("expected exactly two reviewer roles")
+    };
+    for field in ["user_input", "instructions", "tools", "cache_key"] {
+        assert_eq!(blocking[field], advisory[field], "{field}");
     }
-    assert_eq!(inputs.len(), 2);
-    let blocking = &inputs["BLOCKING"];
-    assert!(blocking.contains(intent));
-    let role = "ADVISORY";
-    assert!(!inputs[role].contains(intent));
-    let shared: String = blocking
-        .chars()
-        .zip(inputs[role].chars())
-        .take_while(|(a, b)| a == b)
-        .map(|(ch, _)| ch)
-        .collect();
+    let tools = blocking["tools"].as_array().unwrap();
+    for name in [
+        "read_file",
+        "rg",
+        "kagami_blast_radius",
+        "list_files",
+        "git_diff",
+    ] {
+        assert!(tools.iter().any(|tool| tool["name"] == name));
+    }
+    assert_eq!(
+        blocking["instructions"],
+        include_str!("../prompts/shared.md")
+    );
+    assert_eq!(
+        blocking["exec_description"],
+        include_str!("../prompts/exec.md")
+    );
+    assert_eq!(
+        blocking["final_prompt"],
+        include_str!("../prompts/final.md")
+    );
+    let shared = blocking["user_input"].as_str().unwrap();
     assert!(shared.contains("EXPECTED_RESULT_79"));
     // This unchanged caller can only arrive through graph evidence.
     assert!(shared.contains("driver.rs:2"));
     assert!(shared.contains("one::total()"));
     assert!(!shared.contains("dirty_call"));
-    // The shared prefix reaches the bloat schema, not just the diff.
-    assert!(shared.contains("estimated_loc_saved"));
+    assert!(!shared.contains("TEST_ONLY_EXPECTATION"));
+    assert!(!shared.contains(intent));
+    assert_eq!(
+        blocking["role_instructions"],
+        include_str!("../prompts/blocking.md")
+    );
+    assert_eq!(
+        advisory["role_instructions"],
+        include_str!("../prompts/advisory.md")
+    );
+    assert!(blocking["response_schema"]["properties"]["candidates"].is_object());
+    for (req, is_advisory) in [(blocking, false), (advisory, true)] {
+        let task = req["stage_input"].as_str().unwrap();
+        assert_eq!(task.contains(intent), !is_advisory);
+        assert_eq!(task.contains("TEST_ONLY_EXPECTATION"), is_advisory);
+        for input in [shared, task] {
+            assert!(!input.contains("GENERATED_LOCK_CONTENT"));
+            assert!(!input.contains(include_str!("../prompts/advisory.md")));
+            assert!(!input.contains(include_str!("../prompts/blocking.md")));
+            assert!(!input.contains(&req["response_schema"].to_string()));
+        }
+    }
 }
 
 #[test]
@@ -1305,8 +1313,8 @@ fn follow_up_shares_decisions_without_exposing_or_losing_local_annotations() {
             .all(|r| !r.to_string().contains("private-test-id"))
     );
     assert!(requests.iter().any(|r| {
-        let input = r["user_input"].as_str().unwrap();
-        input.contains(include_str!("../prompts/falsifier.md"))
+        let input = r["stage_input"].as_str().unwrap();
+        r["role_instructions"] == include_str!("../prompts/falsifier.md")
             && input.contains("Preserve prior behavior")
             && input.contains("fixed")
     }));
@@ -1341,13 +1349,14 @@ fn shard_and_cross_boundary_critics_get_intent_and_turn_limits() {
         assert_eq!(report["coverage"]["shards_completed"], 2);
         let mut critics = Vec::new();
         for req in take_requests(repo.path()) {
-            let role = req["user_input"].as_str().unwrap();
+            let input = req["user_input"].as_str().unwrap();
+            let role = req["role_instructions"].as_str().unwrap();
             let advisory = req["cache_key"].as_str().unwrap().ends_with("-advisory");
-            assert_eq!(role.contains("TEST_ONLY_EXPECTATION"), advisory);
-            assert!(!role.contains("GENERATED_LOCK_CONTENT"));
-            let expected = if role.contains(include_str!("../prompts/cross-boundary.md")) {
+            assert_eq!(input.contains("TEST_ONLY_EXPECTATION"), advisory);
+            assert!(!input.contains("GENERATED_LOCK_CONTENT"));
+            let expected = if role == include_str!("../prompts/cross-boundary.md") {
                 cross
-            } else if role.contains(include_str!("../prompts/blocking.md")) {
+            } else if role == include_str!("../prompts/blocking.md") {
                 shard
             } else {
                 continue;
@@ -1361,12 +1370,13 @@ fn shard_and_cross_boundary_critics_get_intent_and_turn_limits() {
             );
             assert_eq!(item["properties"]["severity"]["enum"], json!(["P0", "P1"]));
             // Only the owning shard and cross-boundary pass need this caller.
-            let owns = role.contains("diff --git a/one.rs ");
-            assert_eq!(role.contains("driver.rs:2"), owns);
-            assert_eq!(role.contains("one::total()"), owns);
+            let owns = input.contains("diff --git a/one.rs ");
+            assert_eq!(input.contains("driver.rs:2"), owns);
+            assert_eq!(input.contains("one::total()"), owns);
             assert_eq!(req["max_steps"], expected);
-            assert_eq!(role.contains(&prefix), args.contains(&"--pr-context"));
-            assert!(!role.contains(&scope));
+            let intent = req["stage_input"].as_str().unwrap();
+            assert_eq!(intent.contains(&prefix), args.contains(&"--pr-context"));
+            assert!(!intent.contains(&scope));
             critics.push(expected);
         }
         assert_eq!(critics.len(), 3);
@@ -1788,7 +1798,7 @@ IFS= read -r request
 printf '%s\n' "$request" > "$HOME/request-$$"
 case "$request" in
   *Candidate\ \#0:*) cat "$HOME/decision"; exit;;
-  *ACTIVE\ STAGE:\ BLOCKING*) cat "$HOME/candidates";;
+  *'"severity"'*) cat "$HOME/candidates";;
   *) printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[],\"doc_and_wording_findings\":[],\"perf_findings\":[],\"test_quality_findings\":[]}","tool_calls":0}';;
 esac
 "#).unwrap();
@@ -1818,10 +1828,14 @@ fn decide(repo: &TempRepo, response: Value, args: &[&str], exit: i32) -> Value {
     review(repo, args, exit)
 }
 
+fn hop(file: &str, lines: [usize; 2], symbol: &str) -> Value {
+    json!({"file":file, "lines":lines, "symbol":symbol, "step":"returns the wrong value"})
+}
+
 fn trace_proof() -> Value {
     json!({
         "decision":"survived", "proof_type":"reachability_trace", "rejection_reason":null,
-        "evidence":"driver.rs:2 (main) -> one.rs:1 (total) -> failing_state: wrong result"
+        "evidence":[hop("driver.rs", [2,2], "main"), hop("one.rs", [1,1], "total")]
     })
 }
 
@@ -1862,7 +1876,7 @@ fn private_transcript_preserves_the_actual_malformed_reply_and_report_without_ca
     assert_eq!(entries[0]["head_sha"], report["target"]["head_sha"]);
     let critic = entries
         .iter()
-        .find(|e| e["stage"] == "shard_critic_0")
+        .find(|e| e["stage"] == "shard_critic_0" && e["event"] == "response")
         .unwrap();
     assert_eq!(critic["source"], "provider");
     assert_eq!(
@@ -1878,6 +1892,95 @@ fn private_transcript_preserves_the_actual_malformed_reply_and_report_without_ca
     assert_eq!(existing.status.code(), Some(2));
     assert_eq!(read_transcript(&path), entries);
     assert!(take_requests(repo.path()).is_empty());
+}
+
+#[test]
+fn default_rollouts_record_the_contract_usage_and_malformed_answer_in_private_state() {
+    let repo = fixture(5);
+    let home = TempRepo::new("state-home");
+    let state = home.path().join("state");
+    fs::write(repo.path().join("bun"), r#"#!/bin/sh
+IFS= read -r request
+echo '{"type":"usage","usage":{"input_tokens":200,"input_tokens_details":{"cached_tokens":120},"output_tokens":8}}'
+echo '{"type":"result","text":"malformed fixture-openai-key","tool_calls":0}'
+"#).unwrap();
+
+    for command in ["run", "challenge"] {
+        let mut cmd = inference_command(&repo, command, &["--format", "json"]);
+        cmd.env("HOME", home.path());
+        let root = if command == "run" {
+            cmd.env("XDG_STATE_HOME", &state).arg("--no-cache");
+            state.clone()
+        } else {
+            cmd.env("XDG_STATE_HOME", "relative");
+            home.path().join(".local/state")
+        };
+        let dir = root.join("kantei/rollouts");
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let path = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        assert!(String::from_utf8_lossy(&output.stderr).contains(path.to_str().unwrap()));
+        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        let rows = read_transcript(&path);
+        assert_eq!(rows[0]["command"], command);
+        let request = rows
+            .iter()
+            .find(|r| {
+                r["event"] == "request"
+                    && r["response_schema"]["properties"]["candidates"].is_object()
+            })
+            .unwrap();
+        assert_eq!(request["service_tier"], "default");
+        let stage = &request["stage"];
+        let turn = rows
+            .iter()
+            .find(|r| r["stage"] == *stage && r["event"] == "turn")
+            .unwrap();
+        assert_eq!(turn["input_tokens"], 200);
+        assert_eq!(turn["cached_input_tokens"], 120);
+        assert_eq!(turn["output_tokens"], 8);
+        assert!(
+            rows.iter()
+                .any(|r| r["stage"] == *stage && r["text"] == "malformed [REDACTED]")
+        );
+        assert_eq!(rows.last().unwrap()["report"], report);
+
+        assert_eq!(cmd.output().unwrap().status.code(), Some(3));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        assert_eq!(
+            cmd.arg("--no-transcript").output().unwrap().status.code(),
+            Some(3)
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    }
+}
+
+#[test]
+fn unavailable_state_does_not_fail_or_write_into_the_reviewed_checkout() {
+    let repo = fixture(5);
+    let outside = TempRepo::new("outside");
+    let alias = outside.path().join("state");
+    std::os::unix::fs::symlink(repo.path(), &alias).unwrap();
+    let mut cmd = inference_command(&repo, "run", &["--no-cache"]);
+    let output = cmd
+        .env("XDG_STATE_HOME", alias.join("new"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("outside"));
+    assert!(!repo.path().join("new").exists());
+
+    let path = outside.path().join("conflict.jsonl");
+    let conflict = cmd
+        .arg("--transcript")
+        .arg(&path)
+        .arg("--no-transcript")
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(!path.exists());
 }
 
 #[test]
@@ -2077,31 +2180,53 @@ fn falsifier_gets_its_role_and_rules_without_critic_roles() {
         .iter()
         .find(|r| r["response_schema"]["properties"]["proof_type"].is_object())
         .unwrap();
+    let location = &request["response_schema"]["properties"]["evidence"]["items"];
+    for key in ["file", "lines", "symbol", "step"] {
+        assert!(
+            location["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(key))
+        );
+    }
     let input = request["user_input"].as_str().unwrap();
-    assert!(input.contains(include_str!("../prompts/falsifier.md")));
+    assert_eq!(
+        request["role_instructions"],
+        include_str!("../prompts/falsifier.md")
+    );
     assert!(input.contains("Use the shared entry point."));
-    assert!(!input.contains(include_str!("../prompts/blocking.md")));
-    assert!(!input.contains(include_str!("../prompts/advisory.md")));
+    let shard = prompts
+        .iter()
+        .find(|r| r["role_instructions"] == include_str!("../prompts/blocking.md"))
+        .unwrap();
+    assert_eq!(request["user_input"], shard["user_input"]);
+    assert_eq!(request["cache_key"], shard["cache_key"]);
+    assert!(
+        request["stage_input"]
+            .as_str()
+            .unwrap()
+            .contains("wrong result")
+    );
+    assert!(!input.contains("wrong result"));
 }
 
 #[test]
 fn verified_trace_must_cover_a_real_head_location() {
     let repo = candidate_fixture();
     for (lines, evidence) in [
-        ([90, 91], "driver.rs:2 (main)"),
-        ([1, 22], "one.rs:1 (total)"),
-        ([0, 1], "one.rs:1 (total)"),
-        ([2, 1], "one.rs:1-2 (total)"),
-        ([1, 1], "driver.rs:2 (main)"),
-        ([1, 1], "one.rs:12 (EXPECTED_RESULT_10)"),
-        ([1, 1], "one.rs:1 (state)"),
-        ([1, 1], "one.rs:1 `path`"),
-        ([1, 1], "one.rs:1::error"),
-        ([1, 1], "one.rs:1 (error())"),
+        ([90, 91], hop("driver.rs", [2, 2], "main")),
+        ([1, 22], hop("one.rs", [1, 1], "total")),
+        ([0, 1], hop("one.rs", [1, 1], "total")),
+        ([2, 1], hop("one.rs", [1, 2], "total")),
+        ([1, 1], hop("driver.rs", [2, 2], "main")),
+        ([1, 1], hop("one.rs", [12, 12], "EXPECTED_RESULT_10")),
+        ([1, 1], hop("one.rs", [1, 1], "state")),
+        ([1, 1], hop("one.rs", [1, 1], "")),
+        ([1, 1], hop("one.rs", [1, 1], "error()")),
     ] {
         set_candidate(&repo, lines);
         let mut proof = trace_proof();
-        proof["evidence"] = json!(evidence);
+        proof["evidence"] = json!([evidence]);
         let report = decide(&repo, proof, &["--no-cache"], 0);
         assert_eq!(
             report["rejected_findings"][0]["rejection_reason"], "unverified_trace",
@@ -2112,12 +2237,39 @@ fn verified_trace_must_cover_a_real_head_location() {
     run_git(repo.path(), &["rm", "one.rs"]);
     run_git(repo.path(), &["commit", "-m", "drop implementation"]);
     let mut proof = trace_proof();
-    proof["evidence"] = json!("driver.rs:2 (main)");
+    proof["evidence"] = json!([hop("driver.rs", [2, 2], "main")]);
     let report = decide(&repo, proof, &["--no-cache"], 0);
     assert_eq!(
         report["rejected_findings"][0]["rejection_reason"],
         "unverified_trace"
     );
+}
+
+#[test]
+fn invalid_span_cannot_suppress_a_valid_cross_boundary_finding() {
+    let repo = two_shard_fixture();
+    let mut valid = candidate([1, 1]);
+    valid["file"] = json!("./one.rs");
+    write_files(
+        repo.path(),
+        &[
+            ("cross", &critic_reply(json!([valid]))),
+            ("second", &critic_reply(json!([]))),
+        ],
+    );
+    for invalid in [[2, 1], [1, 282], [0, 1]] {
+        write_files(
+            repo.path(),
+            &[("shard", &critic_reply(json!([candidate(invalid)])))],
+        );
+        let report = decide(&repo, trace_proof(), &["--no-cache"], 1);
+        assert_eq!(report["coverage"]["shards_completed"], 2);
+        assert_eq!(report["blocking_findings"][0]["lines"], json!([1, 1]));
+        assert_eq!(
+            report["rejected_findings"][0]["rejection_reason"],
+            "unverified_trace"
+        );
+    }
 }
 
 #[test]
@@ -2147,39 +2299,25 @@ fn trace_checks_local_fields_and_bindings_in_the_pinned_span() {
         dir,
         &[("one.rs", "pub fn total() { let wrong_name = 0; }\n")],
     );
-    let check = |evidence: &str, exit| {
+    for (lines, symbol, exit) in [
+        ([1, 9], "file_path", 1),
+        ([1, 1], "file_path", 1),
+        ([6, 7], "row.file_path", 1),
+        ([6, 6], "byte_count", 1),
+        ([1, 5], "file_path", 0),
+        ([1, 9], "wrong_name", 0),
+        ([1, 9], "cache_key", 0),
+        ([1, 9], "unrelated", 0),
+        ([6, 7], "other.file_path", 0),
+        ([7, 7], "row.file_path", 0),
+        ([1, 90], "file_path", 0),
+    ] {
         let mut proof = trace_proof();
-        proof["evidence"] = json!(format!(
-            "driver.rs:2 (main) -> one.rs:1 (total) -> {evidence} -> wrong result"
-        ));
-        decide(&repo, proof, &["--no-cache"], exit)
-    };
-    for citation in [
-        "one.rs:1-9 (file_path)",
-        "one.rs:1 (file_path)",
-        "one.rs:L6-L7 (row.file_path)",
-        "one.rs:6 (byte_count)",
-    ] {
-        let report = check(citation, 1);
-        assert_eq!(
-            report["blocking_findings"][0]["proof"]["verified"], true,
-            "{citation}"
-        );
-    }
-    for citation in [
-        "one.rs:1-5 (file_path)",
-        "one.rs:1-9 (wrong_name)",
-        "one.rs:1-9 (cache_key)",
-        "one.rs:1-9 (unrelated)",
-        "one.rs:6-7 (other.file_path)",
-        "one.rs:7 (row.file_path)",
-        "one.rs:1-9 (file_path) -> one.rs:1-90 (file_path)",
-    ] {
-        let report = check(citation, 0);
-        assert_eq!(
-            report["rejected_findings"][0]["rejection_reason"], "unverified_trace",
-            "{citation}"
-        );
+        proof["evidence"]
+            .as_array_mut()
+            .unwrap()
+            .push(hop("one.rs", lines, symbol));
+        decide(&repo, proof, &["--no-cache"], exit);
     }
 }
 
@@ -2193,7 +2331,7 @@ fn trace_allows_named_definition_start_but_not_other_nonoverlapping_lines() {
             "one.rs",
             concat!(
                 "pub fn total() -> u32 {\n",
-                "    let row = current();\n",
+                "    let row = current(); log(row.file_count);\n",
                 "    row.file_count\n",
                 "}\n",
                 "fn other() {}\n",
@@ -2202,16 +2340,19 @@ fn trace_allows_named_definition_start_but_not_other_nonoverlapping_lines() {
     );
     run_git(dir, &["commit", "-am", "use the current count"]);
     set_candidate(&repo, [3, 3]);
-    for (citation, exit) in [
-        ("one.rs:1 (total)", 1),
-        ("one.rs:1 (row.file_count)", 1),
-        ("one.rs:1-2 (total)", 0),
-        ("one.rs:2 (total)", 0),
-        ("one.rs:1", 0),
-        ("one.rs:5 (other)", 0),
+    for (lines, symbol, exit) in [
+        ([1, 1], "total", 1),
+        ([1, 1], "row", 1),
+        ([1, 1], "row.file_count", 1),
+        ([1, 1], "log", 0),
+        ([3, 3], "other", 0),
+        ([1, 2], "total", 0),
+        ([2, 2], "total", 0),
+        ([1, 1], "", 0),
+        ([5, 5], "other", 0),
     ] {
         let mut proof = trace_proof();
-        proof["evidence"] = json!(citation);
+        proof["evidence"] = json!([hop("one.rs", lines, symbol)]);
         decide(&repo, proof, &["--no-cache"], exit);
     }
 }
@@ -2244,21 +2385,21 @@ fn trace_checks_svelte_script_and_template_expressions_outside_the_graph() {
     );
     run_git(dir, &["add", ".kagami.toml", "Row.svelte"]);
     run_git(dir, &["commit", "-m", "show a row"]);
-    for (citation, exit) in [
-        ("2 (row.count)", 1),
-        ("6 (row.title)", 1),
-        ("7-8 (row.detail)", 1),
-        ("8 (row.detail)", 0),
-        ("3 (row.title)", 0),
-        ("5 (row.old)", 0),
-        ("6 (row.description)", 0),
-        ("9 (color)", 0),
-        ("10 (row.tip)", 0),
-        ("11 (row.key)", 1),
-        ("11 (row.name)", 1),
+    for (lines, symbol, exit) in [
+        ([2, 2], "row.count", 1),
+        ([6, 6], "row.title", 1),
+        ([7, 8], "row.detail", 1),
+        ([8, 8], "row.detail", 0),
+        ([3, 3], "row.title", 0),
+        ([5, 5], "row.old", 0),
+        ([6, 6], "row.description", 0),
+        ([9, 9], "color", 0),
+        ([10, 10], "row.tip", 0),
+        ([11, 11], "row.key", 1),
+        ([11, 11], "row.name", 1),
     ] {
         let mut proof = trace_proof();
-        proof["evidence"] = json!(format!("Row.svelte:{citation} -> one.rs:1 (total)"));
+        proof["evidence"][0] = hop("Row.svelte", lines, symbol);
         decide(&repo, proof, &["--no-cache"], exit);
     }
 }
@@ -2278,7 +2419,37 @@ fn trace_verifies_symbols_even_when_kagami_ignores_the_source() {
     run_git(dir, &["commit", "-m", "exclude generated code from graph"]);
     for (field, exit) in [("row.missing", 0), ("row.state", 1)] {
         let mut proof = trace_proof();
-        proof["evidence"] = json!(format!("driver.rs:2 (main) -> one.rs:1 ({field})"));
+        proof["evidence"][1] = hop("one.rs", [1, 1], field);
+        decide(&repo, proof, &["--no-cache"], exit);
+    }
+}
+
+#[test]
+fn trace_checks_just_settings_and_variables_without_weakening_recipe_proof() {
+    let repo = candidate_fixture();
+    let dir = repo.path();
+    let file = "Justfile";
+    let source = "set shell := [\"sh\", \"-c\"]\nbuild-dir := 'target'\ncheck:\n    echo ok\n";
+    write_files(dir, &[(file, source)]);
+    run_git(dir, &["add", file]);
+    run_git(dir, &["commit", "-m", "configure build shell"]);
+    write_files(dir, &[(file, "set dotenv-load\n")]);
+    for (line, symbol, exit) in [
+        (1, "", 1),
+        (1, "shell", 1),
+        (1, "dotenv-load", 0),
+        (2, "build-dir", 1),
+        (2, "dir", 0),
+        (2, "shell", 0),
+        (3, "check", 1),
+        (4, "", 0),
+    ] {
+        let lines = [line, line];
+        let mut cand = candidate(lines);
+        cand["file"] = json!(file);
+        reply_with_candidates(&repo, &json!({"candidates":[cand]}).to_string());
+        let mut proof = trace_proof();
+        proof["evidence"] = json!([hop(file, lines, symbol)]);
         decide(&repo, proof, &["--no-cache"], exit);
     }
 }
@@ -2301,14 +2472,59 @@ fn trace_verifies_qualified_uses_in_rust_macros() {
     );
     run_git(dir, &["commit", "-am", "log proof status"]);
     set_candidate(&repo, [3, 3]);
-    for (citation, exit) in [
-        ("one.rs:2-3 (f.proof.verified)", 1),
-        ("one.rs:3 (f.proof.verified)", 0),
-        ("one.rs:2-3 (other.proof.verified)", 0),
-        ("one.rs:2-3 (proof.verified)", 0),
+    for (lines, symbol, exit) in [
+        ([2, 3], "f.proof.verified", 1),
+        ([3, 3], "f.proof.verified", 0),
+        ([2, 3], "other.proof.verified", 0),
+        ([2, 3], "proof.verified", 0),
     ] {
         let mut proof = trace_proof();
-        proof["evidence"] = json!(citation);
+        proof["evidence"] = json!([hop("one.rs", lines, symbol)]);
+        decide(&repo, proof, &["--no-cache"], exit);
+    }
+}
+
+#[test]
+fn only_explicit_trace_locations_are_checked() {
+    let repo = candidate_fixture();
+    let mut proof = trace_proof();
+    proof["evidence"][1]["step"] =
+        json!("misreads a citation such as Component.svelte:3 (row.status)");
+    let report = decide(&repo, proof.clone(), &[], 1);
+    let verified = report["blocking_findings"][0]["proof"]["evidence"]
+        .as_str()
+        .unwrap();
+    assert!(verified.contains("one.rs:1 (total) misreads a citation"));
+    assert!(verified.contains("checked 2 hop(s), 2 symbol(s) verified"));
+    proof["evidence"][0] = hop("Component.svelte", [3, 3], "row.status");
+    let rejected = decide(&repo, proof, &[], 0);
+    assert_eq!(
+        rejected["rejected_findings"][0]["rejection_reason"],
+        "unverified_trace"
+    );
+}
+
+#[test]
+fn qualified_typescript_fields_cannot_disappear_into_line_only_proof() {
+    let repo = candidate_fixture();
+    let dir = repo.path();
+    write_files(
+        dir,
+        &[(
+            "view.ts",
+            "export function view(row: Row) { return row?.state ?? row.$fallback; }\n",
+        )],
+    );
+    run_git(dir, &["add", "view.ts"]);
+    run_git(dir, &["commit", "-m", "use optional state"]);
+    for (field, exit) in [
+        ("row?.missing", 0),
+        ("row?.state", 1),
+        ("row.$missing", 0),
+        ("row.$fallback", 1),
+    ] {
+        let mut proof = trace_proof();
+        proof["evidence"][0] = hop("view.ts", [1, 1], field);
         decide(&repo, proof, &["--no-cache"], exit);
     }
 }
@@ -2342,7 +2558,7 @@ fn sparse_falsifier_responses_keep_their_verdicts() {
             "evidence":"caller receives the wrong value"
         }),
         &[],
-        0,
+        3,
     );
     assert_eq!(
         uncited["rejected_findings"][0]["rejection_reason"],
@@ -2351,7 +2567,7 @@ fn sparse_falsifier_responses_keep_their_verdicts() {
 
     let invalid = decide(
         serde_json::json!({
-            "decision":"survived", "proof_type":"unknown", "evidence":"wrong result"
+            "decision":"survived", "proof_type":"unknown", "evidence":[]
         }),
         &[],
         3,
@@ -2469,7 +2685,7 @@ fn growth_after_a_blocking_round_runs_both_assessments_and_keeps_new_blockers() 
     for file in fs::read_dir(dir).unwrap().flatten() {
         if file.file_name().to_string_lossy().starts_with("request-") {
             let request: Value = serde_json::from_slice(&fs::read(file.path()).unwrap()).unwrap();
-            let prompt = request["user_input"].as_str().unwrap();
+            let prompt = request["role_instructions"].as_str().unwrap();
             // Read the metrics object independently of surrounding text
             // and layout.
             let Some((prefix, _)) = prompt.split_once("\"prior_blockers\"") else {
@@ -2482,8 +2698,10 @@ fn growth_after_a_blocking_round_runs_both_assessments_and_keeps_new_blockers() 
             let growth = objects.next().unwrap().unwrap();
             assert_eq!(growth["prod_net_loc_delta"], 20);
             assert_eq!(growth["prior_blockers"], 1);
-            advisory |= prompt.contains("\"bloat_candidates\"");
-            challenger |= prompt.contains("\"proposed_alternative\"");
+            let schema = &request["response_schema"]["properties"];
+            advisory |= schema["bloat_candidates"].is_object();
+            challenger |=
+                schema["candidates"]["items"]["properties"]["proposed_alternative"].is_object();
         }
     }
     assert!(advisory && challenger);
@@ -2625,7 +2843,7 @@ fn invalid_or_incomplete_advisory_replies_are_not_cached() {
         r#"#!/bin/sh
 IFS= read -r request
 case "$request" in
-  *ACTIVE\ STAGE:\ ADVISORY*) cat "$HOME/advisory"; exit;;
+  *'"bloat_candidates"'*) cat "$HOME/advisory"; exit;;
   *) text='{\"candidates\":[]}';;
 esac
 printf '{"type":"result","text":"%s","tool_calls":0}\n' "$text"

@@ -148,9 +148,10 @@ Check `diagnostic.status` and the process exit code together.
 - `--decision-log <path>` tells `run` to carry decisions across rounds.
   Use a fixed base and a separate file per change outside the repository.
   Preflight rejects paths present in either reviewed tree.
-- `--transcript <path>` opts in to a private [JSONL record](#side-effect-guarantees)
-  for `run` or `challenge`. Give a new filename in an existing directory
-  outside the checkout, separate from the decision log and PR context.
+- `--transcript <path>` overrides the default [JSONL record](#side-effect-guarantees) for `run` or
+  `challenge`. Give a new filename in an existing directory outside the
+  checkout, separate from the decision log and PR context. Use
+  `--no-transcript` instead to disable recording.
 - `--approach` / `--no-approach`: Override `[approach].mode` for
   `kantei run`. Choose `auto` (default), `always` or `off` in the
   reviewed `.kantei.toml`. An invalid mode is a configuration error
@@ -182,9 +183,9 @@ Check `diagnostic.status` and the process exit code together.
   for OpenAI and `opus` for Claude. `--falsifier-model` overrides the
   correctness falsifier in `run` only.
 - `--thinking-effort` defaults to `medium` for OpenAI and `high` for Claude.
-- `--service-tier <fast|default|flex>` defaults to `fast` for OpenAI,
-  `default` for a custom OpenAI provider and `default` for Claude.
-  Claude rejects `flex` with exit `2`.
+- `--service-tier <fast|default|flex>` uses `default` for both providers
+  unless configured. OpenAI maps `fast` to `priority`. Claude rejects
+  `flex` with exit `2`.
 - `--base-url` overrides the API endpoint. `--claude-bin` selects the
   Claude CLI executable.
 
@@ -192,8 +193,9 @@ Check `diagnostic.status` and the process exit code together.
 
 Use the same target flags as `run` (`--repo`, `--base`, `--head`,
 `--staged`, `--working-tree`, `--patch`), `--pr-context`, `--timeout-secs`
-and `--transcript`, plus the primary model and backend options. Both
-stages use the primary model. This command ignores `[approach].mode`;
+and either transcript option, plus the primary model and backend
+options. Both stages use the primary model. This command ignores
+`[approach].mode`;
 it does not use shards, critics, correctness falsifiers, checkpoints
 or a decision log.
 
@@ -279,17 +281,26 @@ inference. Repository config cannot set the API URL or Claude executable.
   runs in memory without writing a `.kagami` index.
 - `run` can write and prune stage checkpoints in the user cache unless
   `--no-cache` is set. `plan`, `evidence` and `challenge` do not use them.
-- `--transcript` creates a new file (mode `0600` on Unix) without
-  overwriting existing paths. The `start` row identifies the command,
-  time and pinned revisions. Each `response` row has the stage, request
-  key, backend, model, elapsed milliseconds, source (`provider` or
-  `cache`), budget status and final `text` before parsing. The `report`
-  row holds the resulting JSON report, including diagnostics, even on
-  incomplete reviews. Interrupted runs may contain only earlier rows.
-  Kantei omits input prompts, raw tool exchanges, provider settings and
-  routing tokens. It masks known provider credentials. Review text can
-  contain sensitive source excerpts. Protect and remove the file when
-  finished. Transcripts are never read as checkpoints or decisions.
+- By default, `run` and `challenge` create a new JSONL file in
+  `$XDG_STATE_HOME/kantei/rollouts` (fallback:
+  `~/.local/state/kantei/rollouts`) and print its path on stderr.
+  New files use mode `0600` on Unix. Kantei never overwrites a file
+  or stores a transcript in the checkout. Failure to open the default
+  path produces a warning. Failure to open an explicit `--transcript`
+  path stops the command before inference. A later write error stops
+  recording, not the review.
+- The `start` row identifies the command, time and pinned revisions.
+  Provider stages log a `request` with the expected schema, model,
+  effort and service tier. Each `turn` records reported token counts.
+  A cumulative count replaces earlier
+  counts for that call. Each `response` records the stage, request key,
+  backend, model, elapsed milliseconds, source (`provider` or `cache`),
+  budget status and final `text` before parsing. The `report` row holds
+  the JSON report, even on incomplete reviews. Interrupted runs may
+  contain only earlier rows. Kantei omits input prompts, tool exchanges
+  and routing tokens. It masks known provider credentials. Review text
+  can contain sensitive source excerpts. Protect and remove these
+  files when finished. They are never read as checkpoints or decisions.
 - A completed review updates the specified decision log, including
   a complete rollback with an empty diff. An incomplete review or a
   pre-inference hard stop leaves the prior round intact.
@@ -325,7 +336,7 @@ when no previous round can be compared.
     "critic_effort": "medium",
     "falsifier_model": "gpt-6.3-astra",
     "falsifier_effort": "medium",
-    "service_tier": "fast"
+    "service_tier": "default"
   },
   "verdict": "blocking",
   "diff_metrics": {
@@ -536,15 +547,22 @@ rule violations (`advisory_critic`). Its response cannot relabel
 deterministic rows. Failed or missing responses leave them intact.
 
 - **No proof, no block:** A blocker needs a `reachability_trace`
-  corroborated against the pinned head and Kagami graph. At least
-  one hop must cover the reported location. For removed code, report
-  a surviving affected caller or contract, not a deleted span. Cite
-  `path:line (symbol)` or `path:start-end (symbol)`. For a local
+  corroborated against the pinned head and Kagami graph. Kantei
+  rejects a missing file or invalid line range before deduplication
+  or per-file limits. At least one hop must cover the reported
+  location. For removed code, report
+  a surviving affected caller or contract, not a deleted span. The
+  falsifier supplies a full repository path, inclusive line pair,
+  symbol and explanation per hop. Kantei checks the locations, not
+  file-like strings in explanations or examples. It renders verified
+  hops as `path:line (symbol)` or `path:start-end (symbol)` in the
+  report's `proof.evidence` string. For a local
   identifier that the graph cannot resolve, Kantei can check the
   identifier token in the cited source range, including in supported
   source files excluded from the graph. A single line at the start of
-  an indexed definition can stand for its span. This check does not
-  create new graph edges. Uncorroborated traces are rejected with
+  an indexed definition can stand for its span. A cited local must
+  occur at the reported location to establish coverage this way.
+  This check creates no graph edges. Uncorroborated traces fail with
   `unverified_trace`.
 - **Advisory channels:** Documentation, performance, test quality,
   bloat and approach findings never block. Severe performance cliffs

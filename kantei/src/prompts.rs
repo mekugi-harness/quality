@@ -13,6 +13,16 @@ pub const GROWTH_REVIEW: &str = include_str!("../prompts/growth.md");
 pub const EXEC_DESCRIPTION: &str = include_str!("../prompts/exec.md");
 pub const FINAL_PROMPT: &str = include_str!("../prompts/final.md");
 
+/// Stable snapshot evidence comes first; stage-specific evidence and the
+/// trusted reviewer role are separate messages. The schema is provider data.
+#[derive(serde::Serialize)]
+pub struct StagePrompt {
+    pub user_input: String,
+    pub stage_input: String,
+    pub role_instructions: String,
+    pub response_schema: Value,
+}
+
 pub const CHANNELS: &[&str] = &[
     "cross_file_contract",
     "concurrency_lifecycle",
@@ -141,7 +151,22 @@ pub fn falsifier_schema() -> Value {
             "rejection_reason": { "type": "string", "enum": ["", "unreachable", "already_enforced_at_boundary", "intentional_pr_scope", "contradicts_prior_round", "unverified_trace", "banned_category", "complexity_not_justified"] },
             "notes": { "type": "string" },
             "proof_type": { "type": "string", "enum": ["", "reachability_trace"] },
-            "evidence": { "type": "string" }
+            "evidence": {
+                "type": "array",
+                "items": {
+                    "type": "object", "additionalProperties": false,
+                    "required": ["file", "lines", "symbol", "step"],
+                    "properties": {
+                        "file": { "type": "string", "minLength": 1 },
+                        "lines": {
+                            "type": "array", "minItems": 2, "maxItems": 2,
+                            "items": { "type": "integer", "minimum": 1 }
+                        },
+                        "symbol": { "type": "string" },
+                        "step": { "type": "string", "minLength": 1 }
+                    }
+                }
+            }
         }
     })
 }

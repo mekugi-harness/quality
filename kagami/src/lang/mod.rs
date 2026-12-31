@@ -212,76 +212,105 @@ fn syntax_tree(
     parse_with_control(&mut parser, src, control).ok()
 }
 
-/// Find an exact identifier in an inclusive, one-based source span.
-/// This looks at syntax, not graph resolution: locals and fields can be
-/// present even when their type or declaration lives outside the graph.
-/// No match is returned for unsupported grammars or an interrupted parse.
-pub fn identifier_line(
-    rel_path: &str,
-    src: &str,
-    query: &str,
-    span: &Span,
-    control: ParseControl<'_>,
-) -> Option<usize> {
-    let name = query.rsplit([':', '.']).next().filter(|s| !s.is_empty())?;
-    if !src.contains(name) || control.is_cancelled() {
-        return None;
+fn build_line_starts(src: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (i, b) in src.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(i + 1);
+        }
     }
-    let lang = crate::walker::detect_language(std::path::Path::new(rel_path))?;
-    let projected;
-    let (lang, src) = if lang == Language::Svelte {
-        projected = svelte::typescript_source(rel_path, src, control)?;
-        (Language::TypeScript, projected.as_str())
-    } else {
-        (lang, src)
-    };
-    let tree = syntax_tree(lang, rel_path, src, control)?;
-    src.match_indices(name).find_map(|(start, _)| {
-        let end = start + name.len();
-        let mut node = tree.root_node().descendant_for_byte_range(start, end)?;
-        let line = node.start_position().row + 1;
-        let kind = node.kind();
-        if node.byte_range() != (start..end)
-            || !(span.start_line..=span.end_line).contains(&line)
-            || !(kind.ends_with("identifier")
-                || matches!(
-                    kind,
-                    "shorthand_property_identifier_pattern" | "name" | "variable_name"
-                ))
-        {
-            return None;
-        }
-        if name == query {
-            return Some(line);
-        }
-        // A formatted receiver can span several lines. In a Rust macro the
-        // access is a chain of sibling tokens, not a field expression.
-        let matches = |start: Node<'_>| {
-            start.start_position().row + 1 >= span.start_line
-                && src[start.start_byte()..end]
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .eq(query.chars())
+    starts
+}
+
+/// Syntax lookup for locals and fields without graph nodes.
+/// Parse one file once, including Svelte's line-preserving projection.
+pub struct IdentifierLookup {
+    src: String,
+    starts: Vec<usize>,
+    tree: Tree,
+}
+
+impl IdentifierLookup {
+    pub fn parse(rel_path: &str, src: String, control: ParseControl<'_>) -> Option<Self> {
+        let lang = crate::walker::detect_language(std::path::Path::new(rel_path))?;
+        let (lang, src) = if lang == Language::Svelte {
+            (
+                Language::TypeScript,
+                svelte::typescript_source(rel_path, &src, control)?,
+            )
+        } else {
+            (lang, src)
         };
-        let parent = node.parent()?;
-        if parent.kind() == "token_tree" {
-            while let Some(op) = node
-                .prev_sibling()
-                .filter(|n| matches!(n.kind(), "." | "::"))
-            {
-                node = op.prev_sibling()?;
-            }
-            return matches(node).then_some(line);
-        }
-        node = parent;
-        while node.end_byte() == end {
-            if matches(node) {
-                return Some(line);
-            }
-            node = node.parent()?;
-        }
-        None
-    })
+        let tree = syntax_tree(lang, rel_path, &src, control)?;
+        let starts = build_line_starts(&src);
+        Some(Self { src, starts, tree })
+    }
+
+    /// Yield exact identifier occurrences in an inclusive, one-based span.
+    pub fn lines<'a>(&'a self, query: &'a str, span: Span) -> impl Iterator<Item = usize> + 'a {
+        let name = query.rsplit([':', '.']).next().unwrap_or_default();
+        let src = &self.src;
+        let start = span
+            .start_line
+            .checked_sub(1)
+            .and_then(|i| self.starts.get(i))
+            .copied()
+            .unwrap_or(src.len());
+        let end = self.starts.get(span.end_line).copied().unwrap_or(src.len());
+        src.get(start..end)
+            .unwrap_or_default()
+            .match_indices(name)
+            .take_while(move |_| !name.is_empty())
+            .filter_map(move |(offset, _)| {
+                let start = start + offset;
+                let end = start + name.len();
+                let mut node = self
+                    .tree
+                    .root_node()
+                    .descendant_for_byte_range(start, end)?;
+                let line = node.start_position().row + 1;
+                let kind = node.kind();
+                if node.byte_range() != (start..end)
+                    || !(kind.ends_with("identifier")
+                        || matches!(
+                            kind,
+                            "shorthand_property_identifier_pattern" | "name" | "variable_name"
+                        ))
+                {
+                    return None;
+                }
+                if name == query {
+                    return Some(line);
+                }
+                // A formatted receiver can span several lines. In a Rust macro the
+                // access is a chain of sibling tokens, not a field expression.
+                let matches = |start: Node<'_>| {
+                    start.start_position().row + 1 >= span.start_line
+                        && src[start.start_byte()..end]
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .eq(query.chars())
+                };
+                let parent = node.parent()?;
+                if parent.kind() == "token_tree" {
+                    while let Some(op) = node
+                        .prev_sibling()
+                        .filter(|n| matches!(n.kind(), "." | "::"))
+                    {
+                        node = op.prev_sibling()?;
+                    }
+                    return matches(node).then_some(line);
+                }
+                node = parent;
+                while node.end_byte() == end {
+                    if matches(node) {
+                        return Some(line);
+                    }
+                    node = node.parent()?;
+                }
+                None
+            })
+    }
 }
 
 pub fn extract_file(
@@ -325,23 +354,53 @@ pub fn extract_file_with_options(
     md_cfg: &MarkdownConfig,
     control: ParseControl<'_>,
 ) -> Result<FileExtract> {
+    extract_observing(rel_path, lang, src, blake3_hex, md_cfg, control, |_| {})
+}
+
+// Observe only the initial source tree, never recovery parses,
+// embedded snippets, module-only scans or generated fragments.
+type OnTree<'a> = &'a mut dyn FnMut(&Tree);
+
+pub(crate) fn extract_observing(
+    rel_path: &str,
+    lang: Language,
+    src: &str,
+    blake3_hex: String,
+    md_cfg: &MarkdownConfig,
+    control: ParseControl<'_>,
+    mut observe: impl FnMut(structure::Syntax<'_>),
+) -> Result<FileExtract> {
     if control.is_cancelled() {
         return Err(CancelledError.into());
     }
+    let on_tree: OnTree<'_> = &mut |tree| {
+        observe(structure::Syntax {
+            root: tree.root_node(),
+            src,
+            control,
+        })
+    };
     let mut ext = match lang {
         Language::Php | Language::Swift => {
-            php_swift::extract(rel_path, src, blake3_hex, lang, control)
+            php_swift::extract(rel_path, src, blake3_hex, lang, control, on_tree)
         }
-        Language::Go => go::extract_with_control(rel_path, src, blake3_hex, control),
-        Language::Rust => rust::extract_with_control(rel_path, src, blake3_hex, control),
-        Language::TypeScript => {
-            ts_js::extract_with_control(rel_path, src, blake3_hex, Language::TypeScript, 0, control)
-        }
-        Language::JavaScript => {
-            ts_js::extract_with_control(rel_path, src, blake3_hex, Language::JavaScript, 0, control)
-        }
+        Language::Go => go::extract_observing(rel_path, src, blake3_hex, control, on_tree),
+        Language::Rust => rust::extract_items(rel_path, src, blake3_hex, control, false, on_tree),
+        Language::TypeScript | Language::JavaScript => ts_js::extract_with_context_inner(
+            rel_path,
+            src,
+            blake3_hex,
+            lang,
+            ts_js::path_is_tsx(rel_path),
+            0,
+            None,
+            control,
+            on_tree,
+        ),
         Language::Svelte => svelte::extract_with_control(rel_path, src, blake3_hex, control),
-        Language::Bash => bash::extract_with_control(rel_path, src, blake3_hex, 0, None, control),
+        Language::Bash => {
+            bash::extract_observing(rel_path, src, blake3_hex, 0, None, control, on_tree)
+        }
         Language::Just => justfile::extract_with_control(rel_path, src, blake3_hex, control),
         Language::JsonSchema => extract_json_schema(rel_path, src, blake3_hex),
         Language::Markdown => {
