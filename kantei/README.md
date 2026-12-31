@@ -72,7 +72,7 @@ matching pair, even if both functions already existed. Check the
 [evidence limits](docs/CONTRACT-cli-and-output.md#offline-evidence)
 before interpreting an empty list.
 
-A full review also requires Bun 1.2.0 or later and credentials for OpenAI
+Model reviews require Bun 1.2.0 or later and credentials for OpenAI
 (`codex login` or `OPENAI_API_KEY`) or Claude (`claude auth login` or
 `ANTHROPIC_API_KEY` with the `claude` CLI on `PATH`).
 
@@ -99,6 +99,24 @@ export drops active tickets even if no existing behavior changed:
 ```bash
 kantei run --base HEAD^ --head HEAD --pr-context handoff.md --format markdown
 ```
+
+### Check the design without a full review
+
+Use `kantei challenge` before polishing a large change. It asks whether
+a simpler design could solve the same problem, then checks each proposal
+against the real diff, callers, tests and repository rules.
+
+```sh
+kantei challenge --staged
+kantei challenge --base main --head HEAD --format json
+```
+
+This command skips the correctness and advisory critics, so it can
+assess a change that exceeds the shard limit. It runs even if
+`[approach].mode` is `off`. It reports design alternatives, not a
+correctness verdict. Findings return `0`; a failed assessment returns
+`3`. See the [challenge contract](docs/CONTRACT-cli-and-output.md#standalone-architectural-challenge-kantei-challenge)
+for machine-readable results.
 
 ### Follow-up reviews
 
@@ -128,10 +146,10 @@ inference (`circuit_breaker`).
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Clean review, successful plan or evidence, or passing host checks |
+| `0` | Clean review or successful challenge, plan, evidence or doctor |
 | `1` | `blocking`, `redesign_required`, `circuit_breaker` or failed doctor |
 | `2` | Configuration or preflight error |
-| `3` | `incomplete` verdict or runtime/infra error (fail-closed) |
+| `3` | Incomplete review, failed assessment or runtime error |
 
 `kantei plan` prints the [coverage plan](docs/CONTRACT-cli-and-output.md#offline-review-plan)
 even when the diff is too large for review and the command exits with
@@ -186,7 +204,9 @@ All fields are optional. The falsifier uses the primary model unless you
 set `falsifier_model`.
 Set `fallback_backend` (or `--fallback-backend`) to automatically retry on an
 alternate provider with its default model/effort/tier if the primary backend
-returns a `429` rate/usage-limit error before any shard completes.
+returns a `429` rate/usage-limit error before any shard completes. In
+`challenge`, this applies only to the initial proposal. A retry uses
+what remains of the original time budget.
 CLI flags override config values. If `--backend` switches providers, Kantei
 uses the new backend's defaults for any model settings not passed on the CLI.
 Without a configured backend, Kantei defaults to OpenAI.
@@ -231,12 +251,13 @@ timeout_secs = 420
 ## Limits & Side Effects
 
 - **Git snapshots leave the checkout and index unchanged.** With
-  `--staged` or `--working-tree`, `plan`, `evidence`, and `run` create
-  unreferenced Git objects using a temporary index. Git applies its
-  usual clean filters when staging working files.
+  `--staged` or `--working-tree`, `plan`, `evidence`, `challenge` and
+  `run` create unreferenced Git objects using a temporary index. Git
+  applies its usual clean filters when staging working files.
 - **Stage cache:** Completed reviewer results can be reused for identical
   inputs under `$XDG_CACHE_HOME/kantei/stages` (default
   `~/.cache/kantei/stages`). Use `--no-cache` to bypass it.
+  `challenge` does not use these checkpoints.
 - **Review budget:** `--timeout-secs` starts after sharding and Kagami
   analysis. Blocking critics get the first inference slots. Falsifiers
   use the remaining review time.

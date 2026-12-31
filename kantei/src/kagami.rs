@@ -337,6 +337,8 @@ pub struct KagamiDiffScope {
     pub head_to_base: HashMap<String, String>,
     pub changed_lines_by_file: HashMap<String, ChangedFileLines>,
     pub(crate) inspect_structure: bool,
+    // Challenge packets use only boundaries, similar pairs and newly dead code.
+    pub(crate) approach_only: bool,
     // Only 'run' needs caller excerpts. Respect the diff exclusions even
     // for unchanged callers that can still provide graph connectivity.
     pub(crate) review_excludes: Option<Vec<String>>,
@@ -1757,6 +1759,30 @@ impl KagamiIndex {
             }
         };
         let dead_ms = t_dead.elapsed().as_millis();
+
+        if scope.approach_only {
+            let diag = if errors.is_empty() {
+                StageDiagnostic::new(
+                    "kagami",
+                    "ok",
+                    format!(
+                        "indexed {files_indexed} files ({symbol_count} symbols) in {build_ms}ms; boundaries {bound_ms}ms, dead {dead_ms}ms, similar {sim_ms}ms"
+                    ),
+                )
+            } else {
+                StageDiagnostic::new("kagami", "error", errors.join("; "))
+            };
+            return (
+                index,
+                KagamiPreflight {
+                    structure,
+                    boundaries,
+                    dead,
+                    similar,
+                    ..KagamiPreflight::empty(diag, "architecture only")
+                },
+            );
+        }
 
         let t_unchanged = Instant::now();
         let unchanged_budget = post_index_pass_budget(timeout, t0.elapsed());

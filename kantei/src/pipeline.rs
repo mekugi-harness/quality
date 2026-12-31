@@ -1,3 +1,4 @@
+pub mod challenge;
 pub mod evidence;
 pub mod inference;
 pub mod plan;
@@ -1190,6 +1191,15 @@ struct ReviewSnapshot {
     pr_context_path: Option<PathBuf>,
 }
 
+enum ReviewKind {
+    Full {
+        generated: HashSet<String>,
+        mode: ApproachMode,
+        growth_focus: Option<String>,
+    },
+    Challenge,
+}
+
 struct PreparedReview {
     approach: Arc<ApproachPlan>,
     evidence: KagamiPreflight,
@@ -1201,13 +1211,7 @@ struct PreparedReview {
 }
 
 impl ReviewSnapshot {
-    fn prepare(
-        self,
-        generated: HashSet<String>,
-        mode: ApproachMode,
-        growth_focus: Option<String>,
-        budget: ApproachBudget,
-    ) -> Result<PreparedReview> {
+    fn prepare(self, kind: ReviewKind, budget: ApproachBudget) -> Result<PreparedReview> {
         let Self {
             repo,
             target,
@@ -1221,9 +1225,25 @@ impl ReviewSnapshot {
                 .with_context(|| format!("read pr_context {}", p.display()))?,
             None => String::new(),
         };
+        let approach_only = matches!(kind, ReviewKind::Challenge);
+        let (generated, mode, growth_focus) = match kind {
+            ReviewKind::Full {
+                generated,
+                mode,
+                growth_focus,
+            } => (generated, mode, growth_focus),
+            ReviewKind::Challenge => (
+                git::generated_files(&files, &config.diff.exclude_globs),
+                ApproachMode::Always,
+                None,
+            ),
+        };
         let mut scope = KagamiDiffScope::from_changed_files(&files, &generated, &diffs);
         scope.inspect_structure = mode != ApproachMode::Off;
-        scope.review_excludes = Some(config.diff.exclude_globs.clone());
+        scope.approach_only = approach_only;
+        if !approach_only {
+            scope.review_excludes = Some(config.diff.exclude_globs.clone());
+        }
         let (index, mut evidence) = analyze_diff(&repo, &target, &scope, config.kagami);
         let gate = approach_gate::evaluate_gate_for_diff(
             mode,
@@ -1240,7 +1260,11 @@ impl ReviewSnapshot {
             &files,
             &config.instructions,
         );
-        let bloat_candidates = index.bloat_candidates(&scope, &mut evidence);
+        let bloat_candidates = if approach_only {
+            Vec::new()
+        } else {
+            index.bloat_candidates(&scope, &mut evidence)
+        };
         let read_ctx = Arc::new(RepoReadContext::new(
             repo,
             target.base_sha,
@@ -1253,6 +1277,7 @@ impl ReviewSnapshot {
             read_ctx,
             &pr_context,
             gate,
+            &files,
             &evidence,
             &config.diff.exclude_globs,
             budget,
@@ -1370,21 +1395,14 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         });
     let redesign_required = growth_focus.is_some();
 
-    let effective_max_critic_steps = opts
-        .max_critic_steps
-        .or(kantei_cfg.budgets.max_critic_steps)
-        .unwrap_or(config::DEFAULT_MAX_CRITIC_STEPS)
-        .max(1);
+    let effective_max_critic_steps = kantei_cfg.budgets.critic_steps(opts.max_critic_steps);
     let effective_max_xbound_steps = opts
         .max_xbound_steps
         .or(kantei_cfg.budgets.max_xbound_steps)
         .unwrap_or_else(|| effective_max_critic_steps.max(config::DEFAULT_MAX_XBOUND_STEPS))
         .max(1);
-    let effective_max_falsifier_steps = opts
-        .max_falsifier_steps
-        .or(kantei_cfg.budgets.max_falsifier_steps)
-        .unwrap_or(config::DEFAULT_MAX_FALSIFIER_STEPS)
-        .max(1);
+    let effective_max_falsifier_steps =
+        kantei_cfg.budgets.falsifier_steps(opts.max_falsifier_steps);
     let effective_timeout_secs = opts.review.timeout(&kantei_cfg.budgets);
     let critic_fraction = kantei_cfg
         .budgets
@@ -1431,7 +1449,14 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         mut bloat_candidates,
         prod_paths,
     } = tokio::task::spawn_blocking(move || {
-        snapshot.prepare(generated, approach_mode, growth_focus, approach_budget)
+        snapshot.prepare(
+            ReviewKind::Full {
+                generated,
+                mode: approach_mode,
+                growth_focus,
+            },
+            approach_budget,
+        )
     })
     .await??;
     let read_ctx = Arc::clone(&approach.read_ctx);
@@ -1585,7 +1610,14 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     // + Stage 1c (Advisory Critic) + Approach A->B.
     // Retries once on `fallback_backend` if the primary backend hits a 429 rate/usage limit
     // before any shard completes (0 shards completed).
-    let (adv_handle, approach_handle, s1a, mut s1b, run_deadline) = loop {
+    let review_start = std::time::Instant::now();
+    let (critic_deadline, run_deadline) = compute_stage_deadlines(
+        review_start,
+        Duration::from_secs(effective_timeout_secs),
+        critic_fraction,
+    );
+    let approach_deadline = approach.deadline(review_start);
+    let (adv_handle, approach_handle, s1a, mut s1b) = loop {
         let auth = &provider.auth;
         let routing = &provider.routing;
         let service_tier = provider.service_tier;
@@ -1603,13 +1635,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let (tx, prefix_ready) = tokio::sync::watch::channel(None);
         let mut shard_ready =
             (shards_total == 1 && auth.backend() == Backend::Openai).then_some(tx);
-
-        // Each backend attempt gets its full budget after preflight and prompt prep.
-        let (critic_deadline, run_deadline) = compute_stage_deadlines(
-            std::time::Instant::now(),
-            Duration::from_secs(effective_timeout_secs),
-            critic_fraction,
-        );
 
         // Admit blocking critics before optional tasks can queue on the same semaphore.
         // Start each shard immediately so a seventh critic can wait for the first free slot.
@@ -1926,7 +1951,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 auth.clone(),
                 routing.clone(),
                 service_tier,
-                run_deadline,
+                approach_deadline,
                 Arc::clone(&llm_sem),
                 opts.decision_log_path
                     .as_ref()
@@ -1946,7 +1971,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             continue;
         }
 
-        break (adv_handle, approach_handle, s1a, s1b, run_deadline);
+        break (adv_handle, approach_handle, s1a, s1b);
     };
     let Provider {
         auth,
@@ -2311,12 +2336,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         finding.id = format!("F-{:03}", i + 1);
     }
 
-    // Both optional tasks share one deadline. Collect completed work
-    // even when the other task consumes the remaining time.
-    let opt_deadline = tokio::time::Instant::from_std(run_deadline);
+    // Collect completed work even if the other task used up its budget.
     let ((adv, adv_diag), approach_outcome) = tokio::join!(
-        finish_advisory(opt_deadline, adv_handle),
-        finish_approach(opt_deadline, approach_handle, &approach),
+        finish_advisory(run_deadline.into(), adv_handle),
+        finish_approach(approach_deadline.into(), approach_handle, &approach),
     );
 
     // With no production shards, only the advisory critic reviews test

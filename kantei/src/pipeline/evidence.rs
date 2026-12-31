@@ -25,13 +25,7 @@ impl Evidence {
             KagamiPreflight::empty(StageDiagnostic::new("kagami", "skipped", reason), reason)
         } else {
             let diffs = git::diff_by_file(&opts.repo, &target.base_sha, &target.head_sha)?;
-            let generated = files
-                .iter()
-                .filter(|file| {
-                    git::is_generated_or_artifact(&file.path, &config.diff.exclude_globs)
-                })
-                .map(|file| file.path.clone())
-                .collect();
+            let generated = git::generated_files(&files, &config.diff.exclude_globs);
             let scope = KagamiDiffScope::from_changed_files(&files, &generated, &diffs);
             analyze_diff(&opts.repo, &target, &scope, config.kagami).1
         };

@@ -16,6 +16,7 @@ mod stage_cache;
 mod types;
 
 use crate::backend::Backend;
+use crate::pipeline::challenge::{ChallengeReport, render_findings};
 use crate::pipeline::evidence::Evidence;
 use crate::pipeline::inference::ReviewArgs;
 use crate::pipeline::plan::{DiffOptions, ReviewPlan, TargetOptions};
@@ -40,6 +41,8 @@ struct Cli {
 enum Commands {
     /// Review a git diff range (base..head) read-only and emit a structured verdict
     Run(Box<RunArgs>),
+    /// Assess the design only, without running a correctness review
+    Challenge(Box<ChallengeArgs>),
     /// Preview blocking review coverage offline without running checks or inference
     Plan {
         #[command(flatten)]
@@ -74,6 +77,17 @@ enum Commands {
         #[arg(long)]
         claude_bin: Option<String>,
     },
+}
+
+#[derive(Args)]
+struct ChallengeArgs {
+    #[command(flatten)]
+    target: TargetOptions,
+    #[command(flatten)]
+    review: ReviewArgs,
+    /// Output format for the design assessment
+    #[arg(long, value_enum, default_value = "markdown")]
+    format: OutputFormat,
 }
 
 #[derive(Args)]
@@ -179,6 +193,29 @@ async fn main() -> ExitCode {
             }
             Err(e) => report_error(e),
         },
+        Commands::Challenge(args) => {
+            let ChallengeArgs {
+                target,
+                review,
+                format,
+            } = *args;
+            match ChallengeReport::run(target, review).await {
+                Ok(report) => {
+                    match format {
+                        OutputFormat::Json => {
+                            println!("{}", serde_json::to_string_pretty(&report).unwrap())
+                        }
+                        OutputFormat::Markdown => print!("{}", report.markdown()),
+                    }
+                    if report.failed() {
+                        ExitCode::from(3)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(e) => report_error(e),
+            }
+        }
         Commands::Run(args) => {
             let RunArgs {
                 diff,
@@ -435,30 +472,8 @@ fn render_markdown(r: &ReviewReport) -> String {
         out.push('\n');
     }
     if !r.approach_findings.is_empty() {
-        out.push_str("### Approach Challenges (Advisory — Non-Blocking)\n\n");
-        for a in &r.approach_findings {
-            out.push_str(&format!(
-                "- **{}** — {}\n  - Current cost ({} prod LoC in {}): {}\n  - Failure class risk: {}\n  - Proposed alternative ({}): {} (primitives: {})\n  - Implementation sketch: {}\n  - Trade-offs: {}\n  - Estimated reduction: ~{}% LoC, ~{}% state, eliminates failure class={} — {}\n  - Steelman defense considered: {} -> {}\n",
-                a.id,
-                a.problem_statement,
-                a.current_approach_cost.prod_loc,
-                a.current_approach_cost.files.join(", "),
-                a.current_approach_cost.complexity_summary,
-                a.failure_class_risk,
-                a.proposed_alternative.abstraction_boundary,
-                a.proposed_alternative.summary,
-                a.proposed_alternative.grounded_primitives.join(", "),
-                a.proposed_alternative.implementation_sketch,
-                if a.tradeoffs.is_empty() { "none stated".to_string() } else { a.tradeoffs.join("; ") },
-                a.estimated_reduction.loc_reduction_pct,
-                a.estimated_reduction.state_reduction_pct,
-                a.estimated_reduction.eliminates_failure_class,
-                a.estimated_reduction.rationale,
-                a.steelman_defense_considered.strongest_defense,
-                a.steelman_defense_considered.why_alternative_still_wins,
-            ));
-        }
-        out.push('\n');
+        out.push_str("### Approach Challenges (Advisory)\n\n");
+        render_findings(&mut out, &r.approach_findings);
     }
     if !r.rejected_findings.is_empty() {
         out.push_str("## Rejected by Falsifier\n\n");

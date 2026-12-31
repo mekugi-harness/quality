@@ -247,9 +247,10 @@ pub fn materialize_ephemeral_commit(repo: &Path, mode: EphemeralHeadMode) -> Res
     Ok(commit_sha.trim().to_string())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct ChangedFile {
     pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub old_path: Option<String>,
     pub status: String,
     pub is_test: bool,
@@ -379,6 +380,14 @@ fn glob_match_segment(pat: &str, text: &str) -> bool {
         }
     }
     dp[p.len()][t.len()]
+}
+
+pub fn generated_files(files: &[ChangedFile], exclude_globs: &[String]) -> HashSet<String> {
+    files
+        .iter()
+        .filter(|file| is_generated_or_artifact(&file.path, exclude_globs))
+        .map(|file| file.path.clone())
+        .collect()
 }
 
 pub fn is_generated_or_artifact(path: &str, extra_globs: &[String]) -> bool {

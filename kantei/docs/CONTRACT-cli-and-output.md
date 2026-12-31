@@ -140,12 +140,15 @@ Check `diagnostic.status` and the process exit code together.
   sees the full file. The Approach Challenger can shorten or omit the
   text to fit its budget.
 - `--decision-log <path>`: Reuse one log per change across rounds. Keep the file outside the repository; preflight rejects paths present in either reviewed tree. Prevents round-to-round self-contradiction and triggers `circuit_breaker` after three consecutive rounds reporting findings on the same file.
-- `--approach` / `--no-approach`: Override `.kantei.toml` `[approach].mode` (`auto | always | off`). Approach Challenger is always advisory inside `kantei run` and never fail-closes a completed review.
+- `--approach` / `--no-approach`: Override `[approach].mode` for
+  `kantei run`. Choose `auto` (default), `always` or `off` in the
+  reviewed `.kantei.toml`. An error here does not change the verdict.
 - `--format <json|markdown>`: Output format (default: `json` for `run`, `markdown` for `plan`/`evidence`/`challenge`/`doctor`).
 - `--max-critic-steps`, `--max-xbound-steps`, `--max-falsifier-steps`: Limit evidence turns per reviewer. Each falsifier gets 14 by default. The CLI treats zero as one turn; `.kantei.toml` rejects zero. One turn can batch multiple lookups, and an answer turn is reserved after the final lookup.
 - `--no-cache`: Bypass local stage checkpoints for this run. Otherwise, Kantei can reuse completed blocking and advisory stage results for the same revisions, prompt, and inference settings. A Kagami graph error disables reviewer checkpoints.
 - `--backend <openai|claude>`: Inference backend SDK (default: `openai`).
-- `--fallback-backend <openai|claude>`: Optional fallback backend if the primary backend hits a `429` rate/usage limit before any shard completes.
+- `--fallback-backend <openai|claude>`: Retry once on a `429` before
+  a shard completes in `run` or before Stage A completes in `challenge`.
 - `-p, --profile <name>`: Harness profile name (`${CODEX_HOME:-~/.codex}/<name>.config.toml` on `openai`, `${CLAUDE_CONFIG_DIR:-~/.claude}/<name>.settings.json` on `claude`).
 - `--model <model>`: Primary reviewer model (defaults to harness config `.model` or `gpt-6.3-astra` on `openai`, `opus` on `claude`).
 - `--falsifier-model <model>`: Optional override model for the Falsifier stage.
@@ -156,7 +159,29 @@ Check `diagnostic.status` and the process exit code together.
 
 ### Standalone Architectural Challenge (`kantei challenge`)
 
-Runs only Git snapshot resolution, in-memory Kagami boundary analysis, project instructions loading, and Approach Challenger (Stage A + Stage B) without blocking critics, advisory critic, or falsifiers. Accepts target options (`--repo`, `--base`, `--head`, `--staged`, `--working-tree`, `--patch`), `--pr-context`, `--format`, and inference flags. Exits `0` on completion (findings are advisory) and `3` on Approach infra/budget/parse errors.
+Use the same target flags as `run` (`--repo`, `--base`, `--head`,
+`--staged`, `--working-tree`, `--patch`), `--pr-context`, `--timeout-secs`
+and primary model and backend options. Both stages use the primary
+model. This command ignores `[approach].mode`; it does not use shards,
+critics, correctness falsifiers, checkpoints or a decision log.
+
+Kantei prepares a bounded packet of design evidence, including
+Kagami boundaries, dead symbols, similar implementations and workspace
+manifests. Stage A can inspect the pinned files but not the raw diff.
+A separate Stage B checks each proposal against the full diff and
+callers. Only upheld proposals appear in the results.
+
+Markdown is the default. With `--format json`, stdout contains:
+
+- `schema_version`, `target`, `backend`, `model`, `thinking_effort`
+  and `service_tier` for the assessment.
+- `approach_meta` and `approach_findings` as in `run` below.
+- `stage_diagnostics` and `usage`, with no correctness `verdict`.
+
+Findings are advisory. Exit `0` means the assessment finished or the
+diff was empty (`empty_diff`, no inference). Invalid options, refs or
+configuration return `2`. Analysis, runtime, provider, budget or response
+errors return `3`. A partial result is not a completed assessment.
 
 ### Project Instructions (`[instructions]`)
 
@@ -185,7 +210,7 @@ mode = "auto" # auto | always | off
 
 ### Repository Inference Defaults
 
-`kantei run` reads the optional `[inference]` section in `.kantei.toml` from
+`run` and `challenge` read `[inference]` from `.kantei.toml` in
 the reviewed head, staged index, or working-tree snapshot. If the reviewed
 commit is the checked-out `HEAD` and has no config file, Kantei can use an
 uncommitted `.kantei.toml` from the repository root.
@@ -196,7 +221,7 @@ uncommitted `.kantei.toml` from the repository root.
 | `fallback_backend` | `--fallback-backend` |
 | `profile` | `-p` / `--profile` |
 | `model` | `--model` |
-| `falsifier_model` | `--falsifier-model` |
+| `falsifier_model` | `--falsifier-model` (`run` only) |
 | `thinking_effort` | `--thinking-effort` |
 | `service_tier` | `--service-tier` |
 
@@ -210,12 +235,13 @@ Repository config cannot set the API base URL or the Claude executable.
 
 ### Side-Effect Guarantees
 
-- `plan`, `evidence` and `run` use a temporary index for snapshots.
+- `plan`, `evidence`, `challenge` and `run` use a temporary index for
+  snapshots.
   The resulting Git objects are unreferenced. Branches and the user's
   index stay in place. Git applies local clean filters when taking a
   working-tree snapshot.
-- `evidence` builds its graphs in memory. It writes no Kagami index
-  or review checkpoint.
+- `evidence` and `challenge` build graphs in memory. They write no
+  Kagami index or review checkpoint.
 - `kantei run` is **read-only** with respect to the user's working tree and git index (including embedded `kagami` indexing, which reads pinned git objects in memory and never creates `.kagami/` files in the target repository).
 - `kantei` never creates worktrees, executes repository commands, runs containers, or launches browsers.
 - A completed review updates the specified decision log, including
@@ -226,8 +252,8 @@ Repository config cannot set the API base URL or the Claude executable.
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Clean review, passing plan with or without warnings, or evidence. |
-| `1` | `blocking`, `redesign_required` or `circuit_breaker`. |
+| `0` | Clean review or successful challenge, plan, evidence or doctor. |
+| `1` | `blocking`, `redesign_required`, `circuit_breaker` or failed doctor. |
 | `2` | Blocked plan, usage error, configuration error, or invalid Git ref. |
 | `3` | Infrastructure, provider, or Kagami evidence analysis failure. |
 
@@ -332,6 +358,27 @@ This schema and its verdict rules apply to `kantei run` under [ADR-0004](ADR-000
       "rejection_reason": "unreachable | already_enforced_at_boundary | intentional_pr_scope | contradicts_prior_round | unverified_repro | banned_category | complexity_not_justified"
     }
   ],
+  "approach_findings": [],
+  "approach_meta": {
+    "status": "ran",
+    "gate": {
+      "triggered": true,
+      "override_mode": "auto",
+      "reasons": ["structural_mechanism"],
+      "metrics": {
+        "prod_added_loc": 90,
+        "prod_deleted_loc": 0,
+        "prod_net_loc": 90,
+        "max_file_added_loc": 90,
+        "max_branch_density": 0.16,
+        "structural_mechanism_hits": 1,
+        "surface_expansion_files": 0
+      }
+    },
+    "candidates_proposed": 1,
+    "candidates_upheld": 0,
+    "candidates_dropped": 1
+  },
   "usage": {
     "input_tokens": 12000,
     "cached_input_tokens": 9600,
@@ -370,6 +417,12 @@ cache counters, `cache_unreported_input_tokens` records the corresponding
 input volume and the overall hit rate is unknown. Such stage rows omit
 both cache fields. An explicit zero is a measured miss. Checkpoint reuse
 is a separate diagnostic and does not consume model tokens.
+
+The [Approach Challenger](SPEC-0002-approach-challenger.md) reports `ran`, `disabled`, `gated_out`
+or `skipped_error` in `approach_meta.status`. The last includes an
+`error` message. The gate gives the effective mode, structural metrics
+and reasons. Each upheld finding has an `A-` ID, `blocking: false`,
+a concrete alternative and the strongest defense considered.
 
 For a nonempty diff with no production shards, the advisory critic
 must complete or the verdict is `incomplete` (exit 3). Only that critic

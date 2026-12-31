@@ -32,6 +32,20 @@ pub struct BudgetsConfig {
     pub approach_total_timeout_secs: Option<u64>,
 }
 
+impl BudgetsConfig {
+    pub fn critic_steps(&self, cli: Option<usize>) -> usize {
+        cli.or(self.max_critic_steps)
+            .unwrap_or(DEFAULT_MAX_CRITIC_STEPS)
+            .max(1)
+    }
+
+    pub fn falsifier_steps(&self, cli: Option<usize>) -> usize {
+        cli.or(self.max_falsifier_steps)
+            .unwrap_or(DEFAULT_MAX_FALSIFIER_STEPS)
+            .max(1)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct KagamiConfig {
     pub min_confidence: Confidence,

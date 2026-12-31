@@ -7,6 +7,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 #[derive(Debug, Clone, Serialize)]
 pub struct FileGateSummary {
     pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
     pub status: String,
     pub added: usize,
     pub deleted: usize,
@@ -160,6 +162,7 @@ pub fn evaluate_gate_for_diff(
 
         file_summaries.push(FileGateSummary {
             path: f.path.clone(),
+            old_path: f.old_path.clone(),
             status: f.status.clone(),
             added: f.added,
             deleted: f.deleted,

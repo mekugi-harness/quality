@@ -27,6 +27,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub const MAX_CONTEXT_PACKET_BYTES: usize = 18 * 1024;
 const MAX_PR_CONTEXT_BYTES: usize = 4 * 1024;
+const MAX_APPROACH_CANDIDATES: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ApproachBudget {
@@ -201,7 +202,9 @@ pub struct KagamiBoundaryMap {
 #[derive(Debug, Clone, Serialize)]
 pub struct ApproachContextPacket {
     pub pr_intent: ApproachPrIntent,
+    pub changed_files_total: usize,
     pub file_concentration: Vec<FileGateSummary>,
+    pub other_changes: Vec<git::ChangedFile>,
     pub kagami_boundary_map: KagamiBoundaryMap,
     pub new_surface_inventory: NewSurfaceInventory,
     pub repo_primitives: RepoPrimitives,
@@ -222,6 +225,23 @@ struct StageAResponse {
     candidates: Vec<ApproachCandidate>,
 }
 
+impl StageAResponse {
+    fn parse(text: &str) -> Result<Self> {
+        let response: Self = serde_json::from_str(extract_json_object(text))?;
+        let count = response.candidates.len();
+        if count > MAX_APPROACH_CANDIDATES {
+            bail!("received {count} proposals, expected at most {MAX_APPROACH_CANDIDATES}");
+        }
+        for (idx, candidate) in response.candidates.iter().enumerate() {
+            let primitives = &candidate.proposed_alternative.grounded_primitives;
+            if primitives.is_empty() || primitives.iter().any(|item| item.trim().is_empty()) {
+                bail!("candidate #{idx} must name concrete grounded_primitives");
+            }
+        }
+        Ok(response)
+    }
+}
+
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 enum StageBDecision {
     #[serde(rename = "UPHOLD")]
@@ -233,11 +253,9 @@ enum StageBDecision {
 #[derive(Debug, Deserialize)]
 struct StageBResponse {
     decision: StageBDecision,
-    #[serde(default)]
     drop_reason: String,
     steelman_defense_considered: ApproachSteelmanDefense,
-    #[serde(default)]
-    refined_reduction: Option<ApproachEstimatedReduction>,
+    refined_reduction: ApproachEstimatedReduction,
 }
 
 #[derive(Default)]
@@ -245,6 +263,7 @@ pub struct ApproachOutcome {
     pub findings: Vec<ApproachFinding>,
     pub meta: ApproachMeta,
     pub dropped_log_entries: Vec<DecisionEntry>,
+    pub stage_a_rate_limited: bool,
 }
 
 impl ApproachOutcome {
@@ -262,55 +281,36 @@ pub fn satisfies_reduction_invariant(est: &ApproachEstimatedReduction) -> bool {
     est.loc_reduction_pct >= 50 || est.state_reduction_pct >= 50 || est.eliminates_failure_class
 }
 
-fn promote_stage_b_candidate(
-    id: String,
-    cand: ApproachCandidate,
-    stage_b: StageBResponse,
-) -> Result<ApproachFinding, String> {
-    if stage_b.decision != StageBDecision::Uphold {
-        let reason = if stage_b.drop_reason.trim().is_empty() {
-            "stage B decision=DROP".to_string()
-        } else {
-            stage_b.drop_reason
-        };
-        return Err(reason);
+impl StageBResponse {
+    fn parse(text: &str) -> Result<Self> {
+        let response: Self = serde_json::from_str(extract_json_object(text))?;
+        let defense = &response.steelman_defense_considered;
+        if response.decision == StageBDecision::Uphold
+            && (defense.strongest_defense.trim().is_empty()
+                || defense.why_alternative_still_wins.trim().is_empty())
+        {
+            bail!("UPHOLD requires a defense and why the alternative still wins");
+        }
+        Ok(response)
     }
-    let est = stage_b
-        .refined_reduction
-        .unwrap_or(cand.estimated_reduction);
-    if !satisfies_reduction_invariant(&est) {
-        return Err(format!(
-            "failed reduction invariant (loc={}%, state={}%, eliminates_failure_class={})",
-            est.loc_reduction_pct, est.state_reduction_pct, est.eliminates_failure_class
-        ));
+
+    // Only a valid decision can become an approach_dropped log entry.
+    fn rejection(&self) -> Option<String> {
+        if self.decision == StageBDecision::Drop {
+            return Some(if self.drop_reason.trim().is_empty() {
+                "stage B decision=DROP".to_string()
+            } else {
+                self.drop_reason.clone()
+            });
+        }
+        let est = &self.refined_reduction;
+        (!satisfies_reduction_invariant(est)).then(|| {
+            format!(
+                "failed reduction invariant (loc={}%, state={}%, eliminates_failure_class={})",
+                est.loc_reduction_pct, est.state_reduction_pct, est.eliminates_failure_class
+            )
+        })
     }
-    if stage_b
-        .steelman_defense_considered
-        .strongest_defense
-        .trim()
-        .is_empty()
-        || stage_b
-            .steelman_defense_considered
-            .why_alternative_still_wins
-            .trim()
-            .is_empty()
-    {
-        return Err("missing steelman_defense_considered".to_string());
-    }
-    if cand.proposed_alternative.grounded_primitives.is_empty() {
-        return Err("missing grounded_primitives in proposed_alternative".to_string());
-    }
-    Ok(ApproachFinding {
-        id,
-        blocking: false,
-        problem_statement: cand.problem_statement,
-        current_approach_cost: cand.current_approach_cost,
-        failure_class_risk: cand.failure_class_risk,
-        proposed_alternative: cand.proposed_alternative,
-        tradeoffs: cand.tradeoffs,
-        estimated_reduction: est,
-        steelman_defense_considered: stage_b.steelman_defense_considered,
-    })
 }
 
 pub(crate) fn bounded_pr_context(text: &str) -> String {
@@ -455,6 +455,7 @@ fn build_context_packet(
     ctx: &RepoReadContext,
     pr_context_text: &str,
     gate_eval: &GateEvaluation,
+    files: &[git::ChangedFile],
     evidence: &KagamiPreflight,
     exclude_globs: &[String],
 ) -> ApproachContextPacket {
@@ -462,7 +463,16 @@ fn build_context_packet(
         pr_context: bounded_pr_context(pr_context_text),
         commit_subjects: git::commit_subjects(&ctx.repo, &ctx.base_sha, &ctx.head_sha, 30),
     };
-    let file_concentration = gate_eval.file_summaries.iter().take(25).cloned().collect();
+    let file_concentration: Vec<_> = gate_eval.file_summaries.iter().take(25).cloned().collect();
+    // The gate measures production growth. It is not the change manifest:
+    // a forced review might contain only tests, config, or a pure rename.
+    let ranked: HashSet<_> = file_concentration.iter().map(|f| &f.path).collect();
+    let other_changes = files
+        .iter()
+        .filter(|f| !ranked.contains(&f.path))
+        .take(25)
+        .cloned()
+        .collect();
     let changed_symbol_boundaries = evidence.boundaries.clone().map(|mut b| {
         if b.symbols.len() > 20 {
             b.symbols.truncate(20);
@@ -496,7 +506,9 @@ fn build_context_packet(
 
     ApproachContextPacket {
         pr_intent,
+        changed_files_total: files.len(),
         file_concentration,
+        other_changes,
         kagami_boundary_map,
         new_surface_inventory,
         repo_primitives,
@@ -582,6 +594,7 @@ pub fn serialize_bounded_packet(
     packet.pr_intent.pr_context = truncate_utf8(&packet.pr_intent.pr_context, 1500);
     packet.pr_intent.commit_subjects.truncate(15);
     packet.file_concentration.truncate(15);
+    packet.other_changes.truncate(15);
     packet.new_surface_inventory.public_types.truncate(12);
     packet
         .new_surface_inventory
@@ -603,6 +616,7 @@ pub fn serialize_bounded_packet(
     packet.pr_intent.pr_context = truncate_utf8(&packet.pr_intent.pr_context, 800);
     packet.pr_intent.commit_subjects.truncate(8);
     packet.file_concentration.truncate(10);
+    packet.other_changes.truncate(10);
     packet.new_surface_inventory.public_types.truncate(6);
     packet.new_surface_inventory.unsafe_and_syscalls.truncate(6);
     packet.new_surface_inventory.routes.truncate(4);
@@ -639,6 +653,10 @@ pub fn serialize_bounded_packet(
         }
         if !packet.new_surface_inventory.public_types.is_empty() {
             packet.new_surface_inventory.public_types.pop();
+            shrunk = true;
+        }
+        if packet.other_changes.len() > 1 {
+            packet.other_changes.pop();
             shrunk = true;
         }
         if packet.file_concentration.len() > 1 {
@@ -685,8 +703,8 @@ pub fn serialize_bounded_packet(
             {
                 b.symbols.clear();
                 b.truncated = true;
-            } else if !packet.file_concentration.is_empty() {
-                packet.file_concentration.clear();
+            } else if !packet.file_concentration.is_empty() && !packet.other_changes.is_empty() {
+                packet.other_changes.clear();
             } else if packet.kagami_boundary_map.similar_implementations.is_some() {
                 packet.kagami_boundary_map.similar_implementations = None;
             } else if packet.kagami_boundary_map.dead_scaffolding.is_some() {
@@ -717,7 +735,7 @@ fn stage_a_schema() -> Value {
         "properties": {
             "candidates": {
                 "type": "array",
-                "maxItems": 2,
+                "maxItems": MAX_APPROACH_CANDIDATES,
                 "items": {
                     "type": "object", "additionalProperties": false,
                     "required": ["problem_statement", "current_approach_cost", "failure_class_risk", "proposed_alternative", "tradeoffs", "estimated_reduction"],
@@ -739,7 +757,7 @@ fn stage_a_schema() -> Value {
                             "properties": {
                                 "summary": { "type": "string" },
                                 "abstraction_boundary": { "type": "string" },
-                                "grounded_primitives": { "type": "array", "items": { "type": "string" } },
+                                "grounded_primitives": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
                                 "implementation_sketch": { "type": "string" }
                             }
                         },
@@ -805,13 +823,14 @@ impl ApproachPlan {
         read_ctx: Arc<RepoReadContext>,
         pr_context: &str,
         gate: GateEvaluation,
+        files: &[git::ChangedFile],
         evidence: &KagamiPreflight,
         exclude_globs: &[String],
         budget: ApproachBudget,
     ) -> Self {
         let packet = if gate.decision.triggered {
             let mut packet =
-                build_context_packet(&read_ctx, pr_context, &gate, evidence, exclude_globs);
+                build_context_packet(&read_ctx, pr_context, &gate, files, evidence, exclude_globs);
             serialize_bounded_packet(&mut packet, MAX_CONTEXT_PACKET_BYTES)
         } else {
             Ok(String::new())
@@ -837,12 +856,18 @@ impl ApproachPlan {
         }
     }
 
+    /// The total cap already includes the review timeout. Charge all
+    /// provider attempts to the same clock, starting after preflight.
+    pub fn deadline(&self, start: Instant) -> Instant {
+        start + Duration::from_secs(self.budget.total_cap_secs)
+    }
+
     pub async fn run(
         self: Arc<Self>,
         auth: ResolvedAuth,
         routing: RoutingInfo,
         service_tier: ServiceTier,
-        overall_deadline: Instant,
+        approach_deadline: Instant,
         llm_sem: Arc<tokio::sync::Semaphore>,
         log_round: Option<(usize, usize)>,
     ) -> Result<ApproachOutcome> {
@@ -867,8 +892,6 @@ impl ApproachPlan {
             .map_err(|err| anyhow::anyhow!("{err:#}"))?;
         let budget = self.budget;
         let read_ctx = &self.read_ctx;
-        let approach_deadline =
-            overall_deadline.min(Instant::now() + Duration::from_secs(budget.total_cap_secs));
         let stage_timeout_ms = budget.stage_timeout_secs.saturating_mul(1_000);
         let stage_config = |max_steps, remaining: u64| StageConfig {
             stage: "approach".into(),
@@ -894,7 +917,7 @@ impl ApproachPlan {
                     .await?
                     .context("Approach Stage A skipped: insufficient time remaining")?;
             let stage_a_cfg = stage_config(budget.stage_a_max_steps, remaining);
-            runner::run_stage(
+            match runner::run_stage(
                 &stage_a_cfg,
                 Arc::clone(read_ctx),
                 format!(
@@ -907,7 +930,17 @@ impl ApproachPlan {
                 format!("kantei-approach-a-{}", read_ctx.head_sha),
             )
             .await
-            .context("Approach Challenger Stage A failed")?
+            {
+                Ok(output) => output,
+                Err(err) => {
+                    return Ok(ApproachOutcome {
+                        stage_a_rate_limited: crate::pipeline::is_rate_limit_error(&format!(
+                            "{err:#}"
+                        )),
+                        ..self.failed(format!("Approach Challenger Stage A failed: {err:#}"))
+                    });
+                }
+            }
         };
         let mut errors: Vec<String> = Vec::new();
         if stage_a_out.budget_exhausted {
@@ -917,10 +950,8 @@ impl ApproachPlan {
             ));
         }
 
-        let mut stage_a_parsed: StageAResponse =
-            serde_json::from_str(extract_json_object(&stage_a_out.text))
-                .context("parse Approach Stage A JSON")?;
-        stage_a_parsed.candidates.truncate(2);
+        let stage_a_parsed = StageAResponse::parse(&stage_a_out.text)
+            .context("invalid Approach Stage A response")?;
         let candidates_proposed = stage_a_parsed.candidates.len();
 
         // Stage B: Parallel per-candidate Steelman / Falsifier with FULL read-only Code Mode (including git_diff)
@@ -963,7 +994,7 @@ impl ApproachPlan {
 
         let mut findings = Vec::new();
         let mut dropped_log_entries = Vec::new();
-        let mut candidates_dropped = candidates_proposed - handles.len();
+        let mut candidates_dropped = 0;
         let now_rfc3339 = OffsetDateTime::now_utc()
             .format(&Rfc3339)
             .unwrap_or_default();
@@ -975,7 +1006,6 @@ impl ApproachPlan {
                 Ok(triple) => results.push(triple),
                 Err(e) => {
                     errors.push(format!("Stage B task panicked/cancelled: {e}"));
-                    candidates_dropped += 1;
                 }
             }
         }
@@ -985,7 +1015,6 @@ impl ApproachPlan {
                 Ok(o) => o,
                 Err(e) => {
                     errors.push(format!("Stage B candidate #{idx} failed: {e:#}"));
-                    candidates_dropped += 1;
                     continue;
                 }
             };
@@ -995,45 +1024,49 @@ impl ApproachPlan {
                     budget.stage_b_max_steps
                 ));
             }
-            let parsed: StageBResponse = match serde_json::from_str(extract_json_object(&out.text))
-            {
-                Ok(p) => p,
+            let decision = match StageBResponse::parse(&out.text) {
+                Ok(parsed) => parsed,
                 Err(e) => {
-                    errors.push(format!("Stage B candidate #{idx} JSON parse error: {e}"));
-                    candidates_dropped += 1;
+                    errors.push(format!("Stage B candidate #{idx} invalid response: {e}"));
                     continue;
                 }
             };
-            let first_file = cand
-                .current_approach_cost
-                .files
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "<architecture>".to_string());
-            let summary_for_log = cand.problem_statement.clone();
-            let finding_id = format!("A-{:03}", findings.len() + 1);
-            match promote_stage_b_candidate(finding_id, cand, parsed) {
-                Ok(f) => findings.push(f),
-                Err(drop_reason) => {
-                    candidates_dropped += 1;
-                    let Some((round_number, prod_lines_added)) = log_round else {
-                        continue;
-                    };
+            if let Some(reason) = decision.rejection() {
+                candidates_dropped += 1;
+                if let Some((round, prod_loc_added)) = log_round {
                     dropped_log_entries.push(DecisionEntry {
-                        round: round_number,
+                        round,
                         finding_id: None,
                         external_repro: None,
-                        file: first_file,
+                        file: cand
+                            .current_approach_cost
+                            .files
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| "<architecture>".to_string()),
                         summary: format!(
-                            "Approach candidate dropped: {summary_for_log} ({drop_reason})"
+                            "Approach candidate dropped: {} ({reason})",
+                            cand.problem_statement
                         ),
                         outcome: "approach_dropped".to_string(),
                         had_repro: false,
-                        prod_loc_added: prod_lines_added,
+                        prod_loc_added,
                         recorded_at: now_rfc3339.clone(),
                     });
                 }
+                continue;
             }
+            findings.push(ApproachFinding {
+                id: format!("A-{:03}", findings.len() + 1),
+                blocking: false,
+                problem_statement: cand.problem_statement,
+                current_approach_cost: cand.current_approach_cost,
+                failure_class_risk: cand.failure_class_risk,
+                proposed_alternative: cand.proposed_alternative,
+                tradeoffs: cand.tradeoffs,
+                estimated_reduction: decision.refined_reduction,
+                steelman_defense_considered: decision.steelman_defense_considered,
+            });
         }
 
         Ok(ApproachOutcome {
@@ -1052,6 +1085,7 @@ impl ApproachPlan {
             },
             findings,
             dropped_log_entries,
+            stage_a_rate_limited: false,
         })
     }
 }
@@ -1059,35 +1093,6 @@ impl ApproachPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn sample_candidate(loc: u32, state: u32, eliminates: bool) -> ApproachCandidate {
-        ApproachCandidate {
-            problem_statement: "Provisional live diff preview for shell commands".to_string(),
-            current_approach_cost: ApproachCurrentCost {
-                prod_loc: 2830,
-                files: vec!["src/shell_edit_stream.rs".to_string()],
-                complexity_summary: "Hand-rolled 3-language incremental lexer".to_string(),
-            },
-            failure_class_risk: "Unbounded lexical edge-case spiral across JS/Shell/Python"
-                .to_string(),
-            proposed_alternative: ApproachProposedAlternative {
-                summary: "Use post-completion OS diff capture or structured patch tool".to_string(),
-                abstraction_boundary: "OS write observer / structured tool boundary".to_string(),
-                grounded_primitives: vec!["codex-exec-track".to_string()],
-                implementation_sketch: "Emit preview from apply_patch or settle on turn/completed"
-                    .to_string(),
-            },
-            tradeoffs: vec![
-                "No token-by-token provisional preview for raw bash redirections".to_string(),
-            ],
-            estimated_reduction: ApproachEstimatedReduction {
-                loc_reduction_pct: loc,
-                state_reduction_pct: state,
-                eliminates_failure_class: eliminates,
-                rationale: "Removes 3-language streaming lexer".to_string(),
-            },
-        }
-    }
 
     #[test]
     fn test_reduction_invariant_enforced() {
@@ -1122,40 +1127,6 @@ mod tests {
             rationale: "eliminates TOCTOU symlink traversal class".to_string(),
         };
         assert!(satisfies_reduction_invariant(&pass_class));
-    }
-
-    #[test]
-    fn test_promote_stage_b_enforces_invariant_and_steelman() {
-        let weak_cand = sample_candidate(30, 20, false);
-        let uphold = StageBResponse {
-            decision: StageBDecision::Uphold,
-            drop_reason: String::new(),
-            steelman_defense_considered: ApproachSteelmanDefense {
-                strongest_defense: "Users like live previews".to_string(),
-                why_alternative_still_wins: "2.8k LOC lexer is disproportionate".to_string(),
-            },
-            refined_reduction: None,
-        };
-        assert!(promote_stage_b_candidate("A-001".to_string(), weak_cand, uphold).is_err());
-
-        let strong_cand = sample_candidate(80, 90, true);
-        let uphold2 = StageBResponse {
-            decision: StageBDecision::Uphold,
-            drop_reason: String::new(),
-            steelman_defense_considered: ApproachSteelmanDefense {
-                strongest_defense: "Users like live previews".to_string(),
-                why_alternative_still_wins: "2.8k LOC lexer is disproportionate".to_string(),
-            },
-            refined_reduction: None,
-        };
-        let promoted =
-            promote_stage_b_candidate("A-001".to_string(), strong_cand, uphold2).unwrap();
-        assert!(!promoted.blocking);
-        assert_eq!(promoted.id, "A-001");
-
-        // Unknown decisions are errors, not an UPHOLD or a DROP.
-        let bad_json = r#"{"decision":"uphold","drop_reason":"","steelman_defense_considered":{"strongest_defense":"a","why_alternative_still_wins":"b"},"refined_reduction":null}"#;
-        assert!(serde_json::from_str::<StageBResponse>(bad_json).is_err());
     }
 
     #[test]
@@ -1212,7 +1183,18 @@ mod tests {
                 pr_context: "x".repeat(4000),
                 commit_subjects: vec!["feat: big change".to_string(); 30],
             },
+            changed_files_total: 25,
             file_concentration: Vec::new(),
+            other_changes: (0..25)
+                .map(|i| git::ChangedFile {
+                    path: format!("config/{i}.toml"),
+                    status: "M".into(),
+                    old_path: None,
+                    is_test: false,
+                    added: 1,
+                    deleted: 1,
+                })
+                .collect(),
             kagami_boundary_map: KagamiBoundaryMap {
                 changed_symbol_boundaries: Some(ChangedBoundarySummary {
                     total_changed_symbols: 25,
@@ -1254,6 +1236,7 @@ mod tests {
         };
         let serialized = serialize_bounded_packet(&mut packet, MAX_CONTEXT_PACKET_BYTES).unwrap();
         assert!(serialized.len() <= MAX_CONTEXT_PACKET_BYTES);
+        assert_eq!(packet.other_changes[0].path, "config/0.toml");
 
         // Proportional trimming must preserve all three Kagami sections (not null them out prematurely)
         let b = packet

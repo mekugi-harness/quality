@@ -420,9 +420,16 @@ fn surface_gate_counts_changed_callers_not_unrelated_files() {
 }
 
 #[test]
-fn forced_approach_failures_are_diagnostics_not_incomplete_reviews() {
+fn approach_failures_are_advisory_in_run_but_fail_a_standalone_challenge() {
     let repo = fixture(6);
+    let (mut proposal, defense) = challenge_replies();
+    mock_challenge(&repo, &proposal, &defense);
+    let too_many = json!({"candidates":[proposal,proposal,proposal]});
+    proposal["proposed_alternative"]["grounded_primitives"] = json!([" "]);
+    let ungrounded = json!({"candidates":[proposal]});
     for event in [
+        json!({"type":"result","text":too_many.to_string(),"tool_calls":0}),
+        json!({"type":"result","text":ungrounded.to_string(),"tool_calls":0}),
         json!({"type":"result","text":"not JSON","tool_calls":0}),
         json!({"type":"result","text":"{\"candidates\":[]}","tool_calls":0,"budget_exhausted":true}),
         json!({"type":"error","message":"provider timeout"}),
@@ -435,7 +442,330 @@ fn forced_approach_failures_are_diagnostics_not_incomplete_reviews() {
         assert!(diag.iter().any(|d| d["stage"] == "approach"
             && d["status"] == "error"
             && d["message"] == report["approach_meta"]["error"]));
+        let standalone = inferred_json(&repo, "challenge", &[], 3);
+        assert_eq!(
+            standalone["approach_meta"]["error"],
+            report["approach_meta"]["error"]
+        );
+        assert_eq!(standalone["usage"]["stage_calls"], 1);
     }
+}
+
+fn challenge_replies() -> (Value, Value) {
+    let proposal = json!({
+        "problem_statement":"Report totals",
+        "current_approach_cost":{"prod_loc":52, "files":["one.rs"], "complexity_summary":"Recounts"},
+        "failure_class_risk":"Stale intermediate count",
+        "proposed_alternative":{"summary":"Fold once", "abstraction_boundary":"Iterator",
+            "grounded_primitives":["sum"], "implementation_sketch":"Return one sum"},
+        "tradeoffs":["No partial results"],
+        "estimated_reduction":{"loc_reduction_pct":60, "state_reduction_pct":30,
+            "eliminates_failure_class":false, "rationale":"Removes recounts"}
+    });
+    let defense = json!({
+        "decision":"UPHOLD", "drop_reason":"",
+        "refined_reduction":proposal["estimated_reduction"],
+        "steelman_defense_considered":{"strongest_defense":"Partial results could help",
+            "why_alternative_still_wins":"No caller uses a partial result"}
+    });
+    (proposal, defense)
+}
+
+fn mock_challenge(repo: &TempRepo, proposal: &Value, defense: &Value) {
+    for (file, reply) in [
+        ("stage-a", json!({"candidates":[proposal]})),
+        ("stage-b", defense.clone()),
+    ] {
+        let event = json!({"type":"result", "text":reply.to_string(), "tool_calls":1});
+        fs::write(repo.path().join(file), format!("{event}\n")).unwrap();
+    }
+}
+
+#[test]
+fn challenge_shares_the_pinned_prefix_and_runs_only_proposer_and_defender() {
+    let repo = fixture(60);
+    let dir = repo.path();
+    write_files(
+        dir,
+        &[
+            ("AGENTS.md", "Report only final counts."),
+            ("intent.md", "Replace the duplicate tally."),
+            (
+                ".kantei.toml",
+                concat!(
+                    "[approach]\nmode = 'off'\n",
+                    "[inference]\nmodel = 'configured'\n",
+                    "[budgets]\napproach_stage_a_steps=4\napproach_stage_b_steps=6\n",
+                    "[diff]\nmax_shard_bytes = 1024\nmax_truncated_prod_files = 0\n",
+                ),
+            ),
+        ],
+    );
+    run_git(dir, &["add", ".kantei.toml", "AGENTS.md"]);
+    fs::write(dir.join("AGENTS.md"), "Dirty instructions").unwrap();
+    let flags = [
+        "--staged",
+        "--pr-context",
+        "intent.md",
+        "--model",
+        "explicit",
+    ];
+    let blocked = inference(&repo, "run", &flags);
+    assert_eq!(blocked.status.code(), Some(2), "{blocked:?}");
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("truncated"));
+    let (proposal, defense) = challenge_replies();
+    mock_challenge(&repo, &proposal, &defense);
+    // Try the same diff read in each role, including a forced attempt
+    // to call a tool absent from the Stage A catalog.
+    fs::write(
+        dir.join("bun"),
+        r#"#!/bin/sh
+IFS= read -r request
+printf '%s\n' "$request" > "$HOME/request-$$"
+case "$request" in
+  *kantei-approach-a-*) stage=a;;
+  *kantei-approach-b-*) stage=b;;
+  *) exit 1;;
+esac
+echo '{"type":"tool","id":1,"name":"git_diff","args":{"path":"one.rs"}}'
+IFS= read -r diff
+printf '%s\n' "$diff" > "$HOME/diff-$stage"
+cat "$HOME/stage-$stage"
+"#,
+    )
+    .unwrap();
+    let staged = run_git(dir, &["write-tree"]);
+    let report = inferred_json(&repo, "challenge", &flags, 0);
+    assert_eq!(run_git(dir, &["write-tree"]), staged);
+    assert_eq!(report["target"]["head_ref"], "STAGED");
+    assert!(report.get("verdict").is_none());
+    assert_eq!(report["approach_meta"]["candidates_upheld"], 1);
+    assert_eq!(report["approach_findings"][0]["id"], "A-001");
+    assert_eq!(report["approach_findings"][0]["blocking"], false);
+    assert_eq!(report["usage"]["stage_calls"], 2);
+    assert_eq!(report["usage"]["code_mode_calls"], 2);
+    let mut requests = take_requests(dir);
+    requests.sort_by_key(|r| r["cache_key"].as_str().unwrap().to_owned());
+    assert_eq!(requests.len(), 2);
+    let a = &requests[0];
+    let b = &requests[1];
+    assert_eq!(a["max_steps"], 4);
+    assert_eq!(b["max_steps"], 6);
+    assert!(
+        a["instructions"]
+            .as_str()
+            .unwrap()
+            .contains(include_str!("../prompts/approach-challenger.md"))
+    );
+    assert!(
+        b["instructions"]
+            .as_str()
+            .unwrap()
+            .contains(include_str!("../prompts/approach-steelman.md"))
+    );
+    let has_diff = |r: &Value| {
+        r["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "git_diff")
+    };
+    assert!(!has_diff(a) && has_diff(b));
+    let diff =
+        |name: &str| serde_json::from_slice::<Value>(&fs::read(dir.join(name)).unwrap()).unwrap();
+    assert!(
+        diff("diff-a")["error"]
+            .as_str()
+            .unwrap()
+            .contains("disabled")
+    );
+    assert!(
+        diff("diff-b")["result"]
+            .as_str()
+            .unwrap()
+            .contains("+pub fn total() -> u32 { 60 }")
+    );
+    assert!(!a["user_input"].as_str().unwrap().contains("diff --git"));
+    assert_eq!(approach_packet(a), approach_packet(b));
+    for req in &requests {
+        let input = req["user_input"].as_str().unwrap();
+        assert!(
+            input.contains("Report only final counts.")
+                && input.contains("Replace the duplicate tally.")
+        );
+        assert!(!input.contains("Dirty instructions"));
+        assert_eq!(req["config"]["model"], "explicit");
+    }
+    let markdown = inference(&repo, "challenge", &["--staged"]);
+    assert!(markdown.status.success());
+    let stdout = String::from_utf8(markdown.stdout).unwrap();
+    for expected in ["configured", "Fold once", "No caller uses a partial result"] {
+        assert!(stdout.contains(expected), "{stdout}");
+    }
+}
+
+#[test]
+fn invalid_defenses_are_not_approach_rejections() {
+    let repo = fixture(10);
+    let (proposal, defense) = challenge_replies();
+    let mut blank = defense.clone();
+    blank["steelman_defense_considered"]["strongest_defense"] = json!("  ");
+    let mut no_reduction = defense.clone();
+    no_reduction["refined_reduction"] = Value::Null;
+    let mut unknown = defense;
+    unknown["decision"] = json!("uphold");
+    for invalid in [blank, no_reduction, unknown, json!({})] {
+        mock_challenge(&repo, &proposal, &invalid);
+        let report = inferred_json(&repo, "challenge", &[], 3);
+        let error = &report["approach_meta"]["error"];
+        assert!(error.as_str().unwrap().contains("Stage B"));
+        assert_eq!(report["approach_findings"], json!([]));
+        assert_eq!(report["approach_meta"]["candidates_dropped"], 0);
+        assert_eq!(report["usage"]["stage_calls"], 2);
+        let run = review(&repo, &["--approach"], 0);
+        assert_eq!(run["verdict"], "clean");
+        assert_eq!(&run["approach_meta"]["error"], error);
+    }
+}
+
+#[test]
+fn rejected_alternatives_are_complete_assessments() {
+    let repo = fixture(10);
+    let (proposal, mut defense) = challenge_replies();
+    let mut weak = defense.clone();
+    weak["refined_reduction"]["loc_reduction_pct"] = json!(20);
+    defense["decision"] = json!("DROP");
+    defense["drop_reason"] = json!("Requires the intermediate value");
+    defense["steelman_defense_considered"]["why_alternative_still_wins"] = json!("");
+    for rejection in [defense, weak] {
+        mock_challenge(&repo, &proposal, &rejection);
+        let report = inferred_json(&repo, "challenge", &[], 0);
+        assert_eq!(report["approach_meta"]["status"], "ran");
+        assert_eq!(report["approach_meta"]["candidates_dropped"], 1);
+        assert_eq!(report["approach_findings"], json!([]));
+    }
+}
+
+#[test]
+fn forced_challenge_identifies_changes_outside_the_automatic_gate() {
+    let repo = fixture(5);
+    let dir = repo.path();
+    run_git(dir, &["mv", "two.rs", "renamed.rs"]);
+    run_git(dir, &["rm", "one.test.ts"]);
+    write_files(
+        dir,
+        &[
+            ("config.toml", "color = 'red'\n"),
+            ("layout.test.ts", "const TEST_CHANGE = 1;\n"),
+            ("Cargo.lock", "# generated\n"),
+            ("guide.md", "# New guide\n"),
+        ],
+    );
+    run_git(
+        dir,
+        &[
+            "add",
+            "config.toml",
+            "layout.test.ts",
+            "Cargo.lock",
+            "guide.md",
+        ],
+    );
+    run_git(dir, &["commit", "-m", "update"]);
+    for (command, flags) in [("challenge", &[][..]), ("run", &["--approach"][..])] {
+        let report = inferred_json(&repo, command, flags, 0);
+        assert_eq!(
+            report["approach_meta"]["gate"]["metrics"]["prod_added_loc"],
+            0
+        );
+        let packet = proposer_packet(dir);
+        assert_eq!(packet["file_concentration"], json!([]));
+        let changes = packet["other_changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 6);
+        for (path, status) in [
+            ("config.toml", "A"),
+            ("layout.test.ts", "A"),
+            ("Cargo.lock", "M"),
+            ("guide.md", "A"),
+            ("one.test.ts", "D"),
+            ("renamed.rs", "R100"),
+        ] {
+            let change = changes.iter().find(|c| c["path"] == path).unwrap();
+            assert_eq!(change["status"], status);
+            if path == "renamed.rs" {
+                assert_eq!(change["old_path"], "two.rs");
+            }
+        }
+        assert!(!packet.to_string().contains("TEST_CHANGE"));
+    }
+}
+
+#[test]
+fn empty_challenge_skips_inference() {
+    let repo = fixture(10);
+    let empty = inferred_json(&repo, "challenge", &["--base", "HEAD"], 0);
+    assert_eq!(
+        empty["approach_meta"]["gate"]["reasons"],
+        json!(["empty_diff"])
+    );
+    assert_eq!(empty["usage"]["stage_calls"], 0);
+}
+
+#[test]
+fn explicit_fallback_uses_the_remaining_review_time() {
+    let repo = fixture(3);
+    fs::write(
+        repo.path().join("bun"),
+        r#"#!/bin/sh
+IFS= read -r request
+case "$request" in
+  *'"backend":"openai"'*) sleep 0.125; echo '{"type":"error","message":"HTTP 429"}';;
+  *) printf '%s\n' "$request" > "$HOME/request-$$"
+     printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[],\"doc_and_wording_findings\":[],\"perf_findings\":[],\"test_quality_findings\":[]}","tool_calls":0}';;
+esac
+"#,
+    )
+    .unwrap();
+    let limited = inferred_json(&repo, "challenge", &[], 3);
+    assert_eq!(limited["usage"]["stage_calls"], 1);
+    let fallback = [
+        "--fallback-backend",
+        "claude",
+        "--claude-bin",
+        "bun",
+        "--timeout-secs",
+        "40",
+    ];
+    let switched = inferred_json(&repo, "challenge", &fallback, 0);
+    assert_eq!(switched["backend"], "claude");
+    assert_eq!(switched["usage"]["stage_calls"], 2);
+    assert_eq!(switched["approach_meta"]["status"], "ran");
+    assert!(
+        switched["stage_diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["stage"] == "backend_fallback" && d["status"] == "warning")
+    );
+    // The 429 took at least 125 ms. Neither the challenger nor a full
+    // review gets a fresh budget on the second backend.
+    let remaining = || {
+        let mut budgets: Vec<_> = take_requests(repo.path())
+            .iter()
+            .map(|r| r["config"]["timeout_ms"].as_u64().unwrap())
+            .collect();
+        budgets.sort_unstable();
+        budgets
+    };
+    let challenge = remaining();
+    let run = review(&repo, &fallback, 0);
+    assert_eq!(run["coverage"]["shards_completed"], 1);
+    let full = remaining();
+    assert!(
+        matches!(challenge.as_slice(), [0..=39_900])
+            && matches!(full.as_slice(), [0..=25_900, 0..=39_900]),
+        "challenge: {challenge:?}, full review: {full:?}"
+    );
 }
 
 #[test]
