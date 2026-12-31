@@ -199,7 +199,7 @@ pub fn evaluate_gate_for_diff(
     };
 
     if growth_focus.is_some() {
-        reasons.push("unverified_growth".to_string());
+        reasons.push("fix_growth".to_string());
     }
 
     let triggered = match mode {

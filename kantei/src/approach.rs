@@ -1037,7 +1037,6 @@ impl ApproachPlan {
                     dropped_log_entries.push(DecisionEntry {
                         round,
                         finding_id: None,
-                        external_repro: None,
                         file: cand
                             .current_approach_cost
                             .files
@@ -1049,7 +1048,7 @@ impl ApproachPlan {
                             cand.problem_statement
                         ),
                         outcome: "approach_dropped".to_string(),
-                        had_repro: false,
+                        local_metadata: Default::default(),
                         prod_loc_added,
                         recorded_at: now_rfc3339.clone(),
                     });

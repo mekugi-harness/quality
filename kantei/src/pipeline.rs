@@ -1389,7 +1389,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     "prior_prod_lines_added": c.prior_prod_lines_added,
                     "prod_net_loc_delta": c.prod_net_loc_delta,
                     "replacement_lines": c.replacement_lines,
-                    "unverified_blockers": c.unverified_blockers,
+                    "prior_blockers": c.prior_blockers,
                 })
             )
         });
@@ -2019,16 +2019,22 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
 
     // Falsify each deduplicated candidate in its own context.
     let falsifier_schema_str = serde_json::to_string(&prompts::falsifier_schema())?;
-    let mut correctness_dlog = dlog.clone();
-    correctness_dlog.last_review = None;
-    correctness_dlog
+    // Only decisions inform correctness. Audit annotations stay local.
+    let prior_decisions = dlog
         .entries
-        .retain(|e| e.outcome != "approach_dropped");
-    // Keep private test and run identifiers out of inference requests.
-    for entry in &mut correctness_dlog.entries {
-        entry.external_repro = None;
-    }
-    let decision_log_json = serde_json::to_string_pretty(&correctness_dlog)?;
+        .iter()
+        .filter(|entry| entry.outcome != "approach_dropped")
+        .map(|entry| {
+            serde_json::json!({
+                "round": entry.round,
+                "finding_id": entry.finding_id,
+                "file": entry.file,
+                "summary": entry.summary,
+                "outcome": entry.outcome,
+            })
+        })
+        .collect::<Vec<_>>();
+    let decision_log_json = serde_json::to_string(&prior_decisions)?;
 
     let falsifier_sem = Arc::new(Semaphore::new(FALSIFIER_CONCURRENCY));
     let shard_prefixes_arc = Arc::new(shard_prefixes);

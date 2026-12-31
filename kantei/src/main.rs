@@ -492,31 +492,7 @@ mod tests {
     use super::*;
     use crate::auth::ServiceTier;
     use crate::backend::resolve_run_settings;
-    use crate::types::{DecisionEntry, DecisionLog, DiffMetrics};
-
-    #[test]
-    fn test_circuit_breaker_triggers_after_three_non_repro_rounds() {
-        let mut log = DecisionLog::default();
-        for round in 1..=3 {
-            decision_log::append_round_entries(
-                &mut log,
-                100,
-                vec![DecisionEntry {
-                    round,
-                    finding_id: None,
-                    external_repro: None,
-                    file: "src/rewriter.rs".to_string(),
-                    summary: "edge case".to_string(),
-                    outcome: "fixed".to_string(),
-                    had_repro: false,
-                    prod_loc_added: 100 + round * 10,
-                    recorded_at: "2026-11-27T00:00:00Z".to_string(),
-                }],
-            );
-        }
-        let flagged = decision_log::check_circuit_breaker(&log);
-        assert!(flagged.iter().any(|f| f == "src/rewriter.rs"));
-    }
+    use crate::types::DiffMetrics;
 
     #[test]
     fn test_approach_flags_mutually_exclusive() {

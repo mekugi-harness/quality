@@ -1212,28 +1212,96 @@ printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":
 }
 
 #[test]
-fn repeated_reports_stop_before_inference_but_not_after_a_gap_or_repro() {
+fn repeated_reports_stop_before_inference() {
+    let repo = candidate_fixture();
+    let path = repo.path().join("log");
+    let args = ["--decision-log", "log"];
+    for _ in 1..=3 {
+        let report = decide(&repo, trace_proof(), &args, 1);
+        assert_eq!(report["verdict"], "blocking");
+    }
+    let log = fs::read(&path).unwrap();
+    let report = review(&repo, &args, 1);
+    assert_eq!(report["verdict"], "circuit_breaker");
+    assert_eq!(
+        report["diff_metrics"]["circuit_breaker_files"],
+        json!(["one.rs"])
+    );
+    assert_eq!(report["usage"]["stage_calls"], 0);
+    assert_eq!(fs::read(path).unwrap(), log);
+}
+
+#[test]
+fn circuit_breaker_requires_distinct_consecutive_reports_regardless_of_annotations() {
     let repo = fixture(20);
     let path = repo.path().join("log.json");
-    for (rounds, last_repro, exit) in [(3, false, 1), (4, false, 0), (3, true, 0)] {
-        let log = serde_json::json!({
-            "schema_version": "kantei.decision-log.v1", "rounds": rounds,
-            "entries": (1..=3).map(|round| serde_json::json!({
-                "round": round, "file": "one.rs", "summary": "wrong result",
-                "outcome": "reported", "had_repro": last_repro && round == 3,
-                "prod_loc_added": 40, "recorded_at": "2026-11-27T00:00:00Z"
-            })).collect::<Vec<_>>()
+    let entry = |round, outcome: &str| {
+        json!({
+            "round": round, "file": "one.rs", "summary": "wrong result",
+            "outcome": outcome, "had_repro": true, "prod_loc_added": 40,
+            "recorded_at": "2026-11-27T00:00:00Z"
+        })
+    };
+    for (round, outcome, exit) in [
+        (2, "reported", 1),
+        (3, "reported", 0),
+        (2, "accepted_tradeoff", 0),
+        (2, "approach_dropped", 0),
+    ] {
+        let log = json!({
+            "schema_version": "kantei.decision-log.v1", "rounds": 3,
+            "entries": [entry(1, "reported"), entry(round, outcome), entry(3, "reported")]
         });
         fs::write(&path, log.to_string()).unwrap();
         let report = review(&repo, &["--decision-log", "log.json"], exit);
-        if exit == 1 {
-            assert_eq!(report["verdict"], "circuit_breaker");
-            assert_eq!(report["usage"]["stage_calls"], 0);
-            assert_eq!(fs::read_to_string(&path).unwrap(), log.to_string());
-        } else {
-            assert_eq!(report["verdict"], "clean");
-        }
+        assert_eq!(
+            report["verdict"],
+            if exit == 1 {
+                "circuit_breaker"
+            } else {
+                "clean"
+            }
+        );
     }
+}
+
+#[test]
+fn follow_up_shares_decisions_without_exposing_or_losing_local_annotations() {
+    let repo = candidate_fixture();
+    let dir = repo.path();
+    let entry = json!({
+        "round": 1, "file": "one.rs", "summary": "Preserve prior behavior",
+        "outcome": "fixed", "finding_id": "F-001", "prod_loc_added": 20,
+        "recorded_at": "2026-11-27T00:00:00Z", "had_repro": true,
+        "external_repro": {"test_id": "private-test-id"}
+    });
+    let log = json!({
+        "schema_version": "kantei.decision-log.v1", "rounds": 1,
+        "last_blocking_count": 1, "entries": [entry]
+    });
+    fs::write(dir.join("log"), log.to_string()).unwrap();
+    let response = json!({"decision":"rejected", "rejection_reason":"contradicts_prior_round"});
+    let report = decide(&repo, response, &["--decision-log", "log"], 1);
+    assert_eq!(report["verdict"], "redesign_required");
+    assert_eq!(
+        report["rejected_findings"][0]["rejection_reason"],
+        "contradicts_prior_round"
+    );
+    let requests = take_requests(dir);
+    assert!(
+        requests
+            .iter()
+            .all(|r| !r.to_string().contains("private-test-id"))
+    );
+    assert!(requests.iter().any(|r| {
+        let input = r["user_input"].as_str().unwrap();
+        input.contains(include_str!("../prompts/falsifier.md"))
+            && input.contains("Preserve prior behavior")
+            && input.contains("fixed")
+    }));
+    let saved: Value = serde_json::from_slice(&fs::read(dir.join("log")).unwrap()).unwrap();
+    assert_eq!(saved["entries"][0], entry);
+    assert_eq!(saved["rounds"], 2);
 }
 
 #[test]
@@ -1842,7 +1910,7 @@ fn growth_after_a_clean_round_does_not_pause_fixes() {
     let report = review(&repo, &["--base", base, "--decision-log", "log"], 0);
     let change = &report["diff_metrics"]["round_change"];
     assert_eq!(change["prod_net_loc_delta"], 70);
-    assert_eq!(change["unverified_blockers"], 0);
+    assert_eq!(change["prior_blockers"], 0);
     assert_eq!(change["redesign_required"], false);
 }
 
@@ -1874,7 +1942,7 @@ fn private_review_inputs_cannot_enter_the_reviewed_snapshots() {
 }
 
 #[test]
-fn unverified_expansion_still_runs_both_assessments_and_keeps_new_blockers() {
+fn growth_after_a_blocking_round_runs_both_assessments_and_keeps_new_blockers() {
     let repo = candidate_fixture();
     let dir = repo.path();
     let first = decide(&repo, trace_proof(), &["--decision-log", "log"], 1);
@@ -1887,15 +1955,12 @@ fn unverified_expansion_still_runs_both_assessments_and_keeps_new_blockers() {
     let args = ["--base", base, "--decision-log", "log"];
     let report = review(&repo, &args, 1);
     assert_eq!(report["verdict"], "redesign_required");
-    assert_eq!(
-        report["diff_metrics"]["round_change"]["unverified_blockers"],
-        1
-    );
+    assert_eq!(report["diff_metrics"]["round_change"]["prior_blockers"], 1);
     assert_eq!(report["blocking_findings"][0]["summary"], "wrong result");
     assert_eq!(report["coverage"]["shards_completed"], 1);
     assert_eq!(
         report["approach_meta"]["gate"]["reasons"],
-        json!(["unverified_growth"])
+        json!(["fix_growth"])
     );
     let (mut advisory, mut challenger) = (false, false);
     for file in fs::read_dir(dir).unwrap().flatten() {
@@ -1904,7 +1969,7 @@ fn unverified_expansion_still_runs_both_assessments_and_keeps_new_blockers() {
             let prompt = request["user_input"].as_str().unwrap();
             // Read the metrics object independently of surrounding text
             // and layout.
-            let Some((prefix, _)) = prompt.split_once("\"unverified_blockers\"") else {
+            let Some((prefix, _)) = prompt.split_once("\"prior_blockers\"") else {
                 continue;
             };
             assert!(prompt.contains(include_str!("../prompts/growth.md")));
@@ -1913,7 +1978,7 @@ fn unverified_expansion_still_runs_both_assessments_and_keeps_new_blockers() {
                 serde_json::Deserializer::from_str(&prompt[start..]).into_iter::<Value>();
             let growth = objects.next().unwrap().unwrap();
             assert_eq!(growth["prod_net_loc_delta"], 20);
-            assert_eq!(growth["unverified_blockers"], 1);
+            assert_eq!(growth["prior_blockers"], 1);
             advisory |= prompt.contains("\"bloat_candidates\"");
             challenger |= prompt.contains("\"proposed_alternative\"");
         }

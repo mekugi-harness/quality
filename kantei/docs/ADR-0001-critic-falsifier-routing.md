@@ -126,7 +126,6 @@ For example, after a first review with one trace-backed finding:
       "file": "src/items.rs",
       "summary": "Export drops empty items",
       "outcome": "reported",
-      "had_repro": false,
       "prod_loc_added": 100,
       "recorded_at": "2026-11-27T00:00:00Z"
     }
@@ -138,8 +137,19 @@ For example, after a first review with one trace-backed finding:
 
 1. **Correctness outcomes:** `reported` (written by Kantei), `fixed`,
    `accepted_tradeoff`, `intentional_scope`, `dismissed_fp`, `superseded`.
-2. **Anti-ping-pong enforcement:** If a Round $N+1$ candidate finding targets the same `file` + `symbol` (or behavioral invariant) and reverses a prior `fixed`, `accepted_tradeoff`, or `intentional_scope` entry, the Falsifier MUST reject it with `rejection_reason: "contradicts_prior_round"` unless `--pr-context` explicitly cites a requirement change superseding `decision_id`.
-3. **Circuit-breaker accounting (amended by ADR-0004):** Because `kantei` no longer runs repros or imports external `--evidence` receipts, the circuit breaker tracks repeated review rounds on the same file directly: three consecutive rounds reporting findings on the same file stop the next review before inference (`circuit_breaker`). A clean round resets the streak. Significant net production expansion between follow-up rounds triggers `redesign_required` after review.
+2. **Earlier decisions:** The Falsifier checks a candidate against the
+   correctness decisions, including `fixed`, `accepted_tradeoff` and
+   `intentional_scope`. A change that reverses a prior decision needs
+   an explicit new requirement in the PR context. Otherwise reject it
+   with `contradicts_prior_round`. Private annotations on existing
+   entries stay in the file but do not enter inference.
+3. **Repeated reports:** A `reported` blocker on the same file in each
+   of the last three completed rounds stops the next review before
+   inference. A gap resets the streak. Multiple findings on one file
+   count once per round. Other outcomes do not count.
+4. **Growth:** The [growth guard](CONTRACT-cli-and-output.md#4-finding--proof-invariants)
+   compares adjacent rounds and can pause fixes after review. It
+   depends on prior blockers, not test results.
 
 ## 6. Recommended v0.1 Default Routing Profile & Offline Calibration Plan
 

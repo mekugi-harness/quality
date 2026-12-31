@@ -23,7 +23,7 @@ Adversarial LLM code review frequently degrades codebases over 1-3 rounds by int
 - Gating blocking findings on source-verified reachability traces corroborated against the pinned revision and Kagami graph.
 - Surfacing deterministic bloat evidence (0 tokens) alongside a tool-equipped Unified Advisory Critic covering docs/wording, hot-path performance, test quality, semantic bloat, and project-rule violations.
 - Providing an architectural Approach Challenger (auto-gated in \`kantei run\` and standalone via \`kantei challenge\`).
-- Persisting round-to-round review decisions (\`--decision-log\`) to prevent multi-push self-contradiction and detect unverified fix-loop growth.
+- Persisting round-to-round review decisions (\`--decision-log\`) to prevent multi-push self-contradiction and detect growth across fix rounds.
 - Producing machine-readable JSON reports and human-readable Markdown summaries.
 
 ### Non-Goals

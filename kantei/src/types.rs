@@ -41,7 +41,7 @@ pub struct RoundChange {
     pub replacement_lines: Option<usize>,
     pub rewritten_files: Vec<String>,
     pub repeated_rewrites: Vec<String>,
-    pub unverified_blockers: usize,
+    pub prior_blockers: usize,
     pub redesign_required: bool,
 }
 
@@ -350,24 +350,14 @@ pub struct DecisionEntry {
     pub round: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finding_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub external_repro: Option<ExternalRepro>,
     pub file: String,
     pub summary: String,
-    pub outcome: String, // "reported" | "fixed" | "accepted_tradeoff" | "intentional_scope" | "dismissed_fp" | "superseded"
-    pub had_repro: bool,
+    pub outcome: String,
     pub prod_loc_added: usize,
     pub recorded_at: String,
-}
-
-/// Local audit links only. Commands and raw test output are not retained.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExternalRepro {
-    pub test_id: String,
-    pub before_sha: String,
-    pub after_sha: String,
-    pub before_run_id: String,
-    pub after_run_id: String,
+    // Preserve private annotations on existing log entries, never model input.
+    #[serde(flatten)]
+    pub local_metadata: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -296,7 +296,7 @@ This schema and its verdict rules apply to `kantei run` under [ADR-0004](ADR-000
       "replacement_lines": 15,
       "rewritten_files": ["src/items.rs"],
       "repeated_rewrites": [],
-      "unverified_blockers": 0,
+      "prior_blockers": 0,
       "redesign_required": false
     }
   },
