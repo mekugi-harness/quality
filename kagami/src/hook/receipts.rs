@@ -14,7 +14,7 @@ pub(super) struct Receipt {
     pub ranges: Vec<Range>,
 }
 
-fn relevant(path: &Path) -> bool {
+pub(super) fn relevant(path: &Path) -> bool {
     match detect_language(path) {
         Some(Language::Markdown) => false,
         Some(_) => true,

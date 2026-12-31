@@ -106,6 +106,28 @@ its PATH, approve the command if prompted, and start a new session.
 }
 ```
 
+For Antigravity CLI, add a named group to `~/.gemini/config/hooks.json`
+instead. The editor hook records completed edits so Kagami can check
+them even if the transcript is incomplete.
+
+```json
+{
+  "kagami": {
+    "SessionStart": [
+      {"type": "command", "command": "kagami hook --wait", "timeout": 300}
+    ],
+    "PostToolUse": [
+      {"matcher": "^(edit_file|write_file)$", "hooks": [
+        {"type": "command", "command": "kagami hook", "timeout": 10}
+      ]}
+    ],
+    "Stop": [
+      {"type": "command", "command": "kagami hook", "timeout": 300}
+    ]
+  }
+}
+```
+
 Startup captures a baseline. Omit `--wait` for background capture, but
 edits made before it finishes may be missed. Stop reports new dead
 symbols and similar pairs in code the agent edited, not every change

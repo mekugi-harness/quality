@@ -31,6 +31,64 @@ struct Event {
     transcript_path: Option<PathBuf>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Antigravity {
+    conversation_id: String,
+    hook_event_name: String,
+    cwd: Option<PathBuf>,
+    #[serde(default)]
+    workspace_paths: Vec<PathBuf>,
+    termination_reason: Option<String>,
+    error: Option<String>,
+    tool_call: Option<serde_json::Value>,
+}
+
+impl Antigravity {
+    fn into_event(self) -> Option<(Event, Option<PathBuf>)> {
+        if self.conversation_id.is_empty() || self.error.is_some_and(|s| !s.is_empty()) {
+            return None;
+        }
+        let cwd = self
+            .cwd
+            .filter(|p| p.is_absolute())
+            .or_else(|| self.workspace_paths.into_iter().find(|p| p.is_absolute()))?;
+        let edited = match self.hook_event_name.as_str() {
+            "SessionStart" => None,
+            "Stop" if self.termination_reason.as_deref() == Some("NO_TOOL_CALL") => None,
+            "PostToolUse" => {
+                let tool = self.tool_call?;
+                if !matches!(tool["name"].as_str(), Some("edit_file" | "write_file")) {
+                    return None;
+                }
+                let path = cwd.join(tool["args"]["Path"].as_str()?);
+                if !receipts::relevant(&path) {
+                    return None;
+                }
+                Some(path.canonicalize().unwrap_or(path))
+            }
+            _ => return None,
+        };
+        Some((
+            Event {
+                session_id: format!("antigravity:{}", self.conversation_id),
+                hook_event_name: self.hook_event_name,
+                cwd,
+                source: None,
+                transcript_path: None,
+            },
+            edited,
+        ))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Input {
+    Standard(Event),
+    Antigravity(Antigravity),
+}
+
 #[derive(Serialize, Deserialize)]
 struct Visit {
     offset: u64,
@@ -44,6 +102,13 @@ struct Visit {
 struct History {
     roots: BTreeSet<PathBuf>,
     visits: Vec<Visit>,
+    // AGY tool results are separate events, not reliable transcript rows.
+    // Keep the latest successful edit per path until all scanners catch up.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    edited: BTreeMap<PathBuf, u64>,
+    // Advance before Stop so even an interrupted scan cannot reuse an ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    editor_offset: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -334,6 +399,7 @@ fn start(capture: Capture) -> Result<()> {
 }
 
 pub(super) fn run(capture: Option<String>, wait: bool) -> Result<()> {
+    let mut antigravity = false;
     let (event, worker) = if let Some(payload) = capture {
         let job: Capture = serde_json::from_str(&payload)?;
         (
@@ -347,10 +413,27 @@ pub(super) fn run(capture: Option<String>, wait: bool) -> Result<()> {
             Some((job.offset, job.preserve)),
         )
     } else {
-        let Ok(event) = serde_json::from_reader::<_, Event>(io::stdin().lock()) else {
-            return Ok(());
-        };
-        (event, None)
+        match serde_json::from_reader::<_, Input>(io::stdin().lock()) {
+            Ok(Input::Standard(event)) => (event, None),
+            Ok(Input::Antigravity(input)) => {
+                let Some((event, edited)) = input.into_event() else {
+                    return Ok(());
+                };
+                if let Some(path) = edited {
+                    let key = state_dir()?.join(digest(&[&event.session_id]));
+                    let _route = lock(key.with_extension("route-lock"))?;
+                    let file = key.with_extension("visits");
+                    let mut history: History = load(&file).unwrap_or_default();
+                    let offset = history.editor_offset.unwrap_or_default() + 1;
+                    history.editor_offset = Some(offset);
+                    history.edited.insert(path, offset);
+                    return save(&file, &history);
+                }
+                antigravity = true;
+                (event, None)
+            }
+            Err(_) => return Ok(()),
+        }
     };
     if event.session_id.is_empty() || !event.cwd.is_absolute() {
         return Ok(());
@@ -365,8 +448,8 @@ pub(super) fn run(capture: Option<String>, wait: bool) -> Result<()> {
             .ok()
             .map(|s| s.len())
     });
-    let visit = || Visit {
-        offset: offset.unwrap_or_default(),
+    let visit = |pos: Option<u64>| Visit {
+        offset: pos.unwrap_or_default(),
         cwd: event.cwd.clone(),
         since: Some(now),
         departure: None,
@@ -376,7 +459,7 @@ pub(super) fn run(capture: Option<String>, wait: bool) -> Result<()> {
         "SessionStart" | "CwdChanged"
     ) {
         let reset = matches!(event.source.as_deref(), Some("startup" | "clear"));
-        if reset {
+        if reset || antigravity {
             prune(&dir);
         }
         let _route = lock(key.with_extension("route-lock"))?;
@@ -392,7 +475,9 @@ pub(super) fn run(capture: Option<String>, wait: bool) -> Result<()> {
         {
             last.departure = Some((tree, head));
         }
-        history.visits.push(visit());
+        if !antigravity || history.visits.is_empty() {
+            history.visits.push(visit(offset));
+        }
         let first = root
             .as_ref()
             .is_some_and(|p| history.roots.insert(p.clone()));
@@ -422,6 +507,12 @@ pub(super) fn run(capture: Option<String>, wait: bool) -> Result<()> {
         None
     };
     let mut history: History = load(&file).unwrap_or_default();
+    // An AGY session needs no transcript mount, including in containers.
+    let offset = if antigravity {
+        history.editor_offset.or(Some(0))
+    } else {
+        offset
+    };
     let mut window = Window {
         session: &event.session_id,
         dir: &dir,
@@ -441,18 +532,30 @@ pub(super) fn run(capture: Option<String>, wait: bool) -> Result<()> {
         && let Some(old) = load::<Baseline>(&window.baseline(root, ""))
         && let Some(offset) = old.transcript_offset
     {
-        history.visits.push(Visit { offset, ..visit() });
+        history.visits.push(visit(Some(offset)));
     }
     if let Some(root) = root {
         history.roots.insert(root);
     }
     if worker.is_none()
-        && let (Some(path), Some(end), Some(first)) =
-            (&event.transcript_path, offset, history.visits.first())
+        && let (Some(end), Some(first)) = (offset, history.visits.first())
     {
         window.from = first.offset;
         window.since = first.since;
-        window.receipts = receipts::read(path, &history.visits, end)?;
+        if antigravity {
+            window.receipts = history
+                .edited
+                .iter()
+                .map(|(file, &offset)| Receipt {
+                    file: file.clone(),
+                    offset,
+                    departure: None,
+                    ranges: Vec::new(),
+                })
+                .collect();
+        } else if let Some(path) = &event.transcript_path {
+            window.receipts = receipts::read(path, &history.visits, end)?;
+        }
         let dirs: BTreeSet<_> = window
             .receipts
             .iter()
@@ -471,14 +574,15 @@ pub(super) fn run(capture: Option<String>, wait: bool) -> Result<()> {
     if !reasons.is_empty() {
         println!(
             "{}",
-            json!({"decision":"block","reason":reasons.join("\n\n")})
+            json!({"decision":if antigravity {"continue"} else {"block"},"reason":reasons.join("\n\n")})
         );
     }
     for (path, value) in window.refresh {
         save(&path, &value)?;
     }
     if worker.is_none() && offset.is_some() && !window.retry {
-        history.visits = vec![visit()];
+        history.visits = vec![visit(offset)];
+        history.edited.clear();
         save(&file, &history)?;
     }
     Ok(())

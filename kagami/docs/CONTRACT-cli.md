@@ -132,7 +132,16 @@ Returns a JSON array or Markdown table of structurally similar functions/recipes
 
 ### Agent hook
 
-`kagami hook` reads one JSON event from stdin. It needs a nonempty
+`kagami hook` reads one JSON event from stdin. For Antigravity CLI,
+it uses `conversationId`, `hookEventName` and an absolute `cwd` or
+workspace path. Register `SessionStart`, `PostToolUse` and `Stop`.
+Successful `edit_file` and `write_file` events record only edited paths
+from `toolCall.args.Path` in private per-conversation state. A normal
+`NO_TOOL_CALL` stop checks those paths, returns `decision: "continue"`
+for new findings and consumes the batch on success. Failed tools,
+cancelled stops and command text do not establish edit ownership.
+
+For Codex and Claude Code, the hook needs a nonempty
 `session_id`, absolute `cwd`, `hook_event_name`, and a JSONL
 `transcript_path` for edit attribution. Use Git checkouts.
 
