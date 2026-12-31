@@ -1,43 +1,41 @@
-# SPEC-0003: \`kantei doctor\` (Browser UI & Togi Runner Superseded)
+# SPEC-0003: `kantei doctor`
 
-> **Status:** Amended by [ADR-0004](ADR-0004-read-only-review-cutover.md) (browser UI checks and in-Kantei \`[togi]\` builds are superseded and scheduled for clean-break removal)
+> **Status:** Implemented. [ADR-0004](ADR-0004-read-only-review-cutover.md) removed browser and build checks.
 
-## 1. Motivation
+## Host prerequisites
 
-Late host-environment failures (missing \`git\`, outdated Bun, or unconfigured inference credentials) should surface before any review starts, without requiring Docker, Playwright, Chromium, or UI build tools that read-only review does not use.
+Use `kantei doctor` to check that the host can start a model review.
+It does not test provider capacity or send a diff for inference.
+Offline `plan` and `evidence` do not need Bun or credentials.
 
-Rendered UI layout checks belong directly to \`togi\` (run by developers, agents, or CI on their own UI builds), and interactive browser checks belong to dedicated browser automation tools outside \`kantei\`.
+```sh
+kantei doctor
+kantei doctor --backend openai --format json
+kantei doctor --backend claude --profile work --claude-bin /path/to/claude
+```
 
-## 2. \`kantei doctor\`
+The host needs `git --version` and `bun --version` to succeed, with
+Bun 1.2.0 or later. The remaining checks depend on `--backend`:
 
-\`kantei doctor\` verifies read-only review prerequisites in a single pass:
+- `openai`: `auth_openai` checks credential resolution. Configure a
+  profile, run `codex login` or set `OPENAI_API_KEY`.
+- `claude`: `claude_bin` checks the CLI with `--version`. Kantei looks at
+  `--claude-bin`, `CLAUDE_CODE_EXECUTABLE` and `PATH` in that order.
+  `auth_claude` checks for Claude credentials, including configured cloud
+  providers, `ANTHROPIC_API_KEY` or a Claude Code login.
+- Omitted: inspect both backends. The aggregate `auth` check passes if
+  at least one is ready. An unavailable alternative does not fail it.
 
-\`\`\`bash
-kantei doctor [--format <markdown|json>] [--repo <path>] [--backend <openai|claude>] [-p|--profile <name>] [--claude-bin <path>]
-\`\`\`
+Use `-p` or `--profile` for a named profile. `--repo` identifies the
+repository in the report (default `.`); it does not select the backend
+from the project's `.kantei.toml`.
 
-Defaults: \`--format markdown\`, \`--repo .\`. When \`--backend\` is omitted, \`doctor\` inspects both \`openai\` and \`claude\` and passes backend readiness (\`auth\`) if at least one backend is ready.
+## Output
 
-### Checks Performed
+Markdown is the default. With `--format json`, the report contains `ok`,
+`repo` and `checks`. Each check has a `name`, `passed` flag, `detail` and
+optional `remediation`. Exit `0` means all required checks passed. Exit
+`1` means one or more failed.
 
-| Check | Requirement | Failure Remediation |
-| --- | --- | --- |
-| \`git\` | \`git --version\` succeeds | Install \`git\` on \`PATH\` |
-| \`bun\` | \`bun --version\` >= \`1.2.0\` | Install or upgrade Bun to >= \`1.2.0\` |
-| \`auth_openai\` | \`~/.codex/auth.json\`, profile credentials, or \`OPENAI_API_KEY\` (never prints secrets) | Run \`codex login\` or export \`OPENAI_API_KEY\` |
-| \`claude_bin\` | \`claude --version\` succeeds via \`--claude-bin\`, \`CLAUDE_CODE_EXECUTABLE\`, or \`PATH\` | Install Claude Code CLI or pass \`--claude-bin\` |
-| \`auth_claude\` | \`ANTHROPIC_API_KEY\`, profile/cloud env, or \`claude auth status\` logged in | Run \`claude auth login\` or export \`ANTHROPIC_API_KEY\` |
-| \`auth\` | Omitted \`--backend\` only: passes when \`openai\` is ready OR \`claude\` (\`claude_bin\` + \`auth_claude\`) is ready | Configure either OpenAI or Claude auth |
-
-### Removed Checks (Clean Break per ADR-0004)
-- \`docker\`
-- \`playwright_core\`, \`chromium_binary\`, \`chromium_libs\`, \`chromium_launch\`
-- \`togi\`
-
-### Exit Codes
-- \`0\`: all required checks passed.
-- \`1\`: one or more required checks failed.
-
-## 3. Superseded Sections
-
-The former Stage-0 Playwright browser audit (\`[ui]\`, \`--browser\`, \`--skip-browser\`, \`runtime/ui_probe.ts\`) and in-Kantei \`[togi]\` runner are superseded by [ADR-0004](ADR-0004-read-only-review-cutover.md). Run \`togi check\` directly against built UI artifacts.
+Run [Togi](../../togi/README.md) separately on a trusted UI build. Docker, browser binaries,
+Playwright and Togi are not Kantei prerequisites.
