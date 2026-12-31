@@ -8,3 +8,7 @@ Batch independent reads with `await Promise.all(...)` or
 `await Promise.allSettled(...)`. Filter and slice in JavaScript before
 calling `text(value)` to stay within 20 KiB of output per turn. Strings
 are emitted directly; other values are JSON-encoded.
+
+Start an investigation with a short `// Check: <question>` comment.
+This preserves the open question alongside your lookup across a context
+reset. Update it as you narrow the investigation.

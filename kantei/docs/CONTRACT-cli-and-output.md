@@ -177,6 +177,16 @@ Check `diagnostic.status` and the process exit code together.
   (default 14) limit evidence turns per reviewer in `run`. One turn can
   batch multiple lookups. A final answer turn follows the last lookup.
   The CLI treats zero as one turn. Config rejects zero.
+- A reviewer can restart its model context once inside the same deadline.
+  After a lookup, Kantei reserves 16,384 tokens in a 252,000
+  token window. It counts reported input (including cache hits), output
+  and one token per new tool output byte until the next usage report.
+  A provider context overflow after evidence was collected can also
+  trigger recovery. A fresh context keeps the original task, instructions,
+  diff and schema plus bounded lookup excerpts and open questions. It
+  gets only the remaining turns. If the initial prompt overflows or the
+  new context runs low again, the stage fails. Required stage failures
+  mean incomplete.
 - `--no-cache` bypasses local stage checkpoints for `run`. Normally,
   completed blocking and advisory critic stages can be reused for
   matching revisions, prompts and inference settings. A Kagami graph
@@ -305,6 +315,8 @@ inference. Repository config cannot set the API URL or Claude executable.
   reuse a session, but moving that directory breaks the identity check.
   Provider stages log a `request` with the expected schema, model,
   effort and service tier. Each `turn` records reported token counts.
+  A `context_recovery` row records the stage, reason and remaining
+  evidence turns without saving lookup contents.
   A cumulative count replaces earlier
   counts for that call. Each `response` records the stage, request key,
   backend, model, elapsed milliseconds, source (`provider` or `cache`),

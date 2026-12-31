@@ -264,6 +264,16 @@ impl Transcript {
         .await;
     }
 
+    pub async fn recovery(&self, cfg: &StageConfig, key: &str, reason: &str, remaining: usize) {
+        self.write(&cfg.auth, || {
+            json!({
+                "event":"context_recovery","stage":cfg.stage,"key":key,
+                "reason":reason,"remaining_steps":remaining,
+            })
+        })
+        .await;
+    }
+
     pub async fn turn(
         &self,
         cfg: &StageConfig,

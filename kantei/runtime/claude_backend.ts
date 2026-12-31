@@ -16,6 +16,7 @@ import type {
   ClaudeProviderConfig,
   StartMessage,
 } from './provider.ts';
+import { ReviewContext } from './context.ts';
 import { executeJavaScript } from './sandbox.ts';
 
 export interface AnthropicUsageLike {
@@ -180,157 +181,198 @@ export async function runClaudeBackend(
   config: ClaudeProviderConfig,
   ctx: BackendContext,
 ): Promise<BackendRunResult> {
-  const hasTools = start.tools.length > 0;
+  const context = new ReviewContext();
   const maxSteps = Math.max(1, start.max_steps);
   const budgetGuard = createClaudeTurnBudgetGuard(maxSteps, start.final_prompt);
   let calls = 0;
   let lastAssistantText = '';
 
-  const queryAbort = new AbortController();
-  const forwardAbort = () => queryAbort.abort(ctx.signal.reason);
-  if (ctx.signal.aborted) {
-    queryAbort.abort(ctx.signal.reason);
-  } else {
-    ctx.signal.addEventListener('abort', forwardAbort, { once: true });
-  }
-
-  const execTool = tool(
-    'exec',
-    start.exec_description,
-    { code: z.string() },
-    async ({ code }) => {
-      try {
-        const step = Math.max(1, budgetGuard.assistantTurnCount());
-        const text = await executeJavaScript(
-          code,
-          start.tools.map(t => t.name),
-          async (name, args, signal) => {
-            calls++;
-            return ctx.rpc('tool', { name, args, step }, signal);
-          },
-          queryAbort.signal,
-        );
-        return { content: [{ type: 'text' as const, text }] };
-      } catch (error) {
-        const message = ctx.sanitize(error instanceof Error ? error.message : error);
-        return { content: [{ type: 'text' as const, text: message }], isError: true };
-      }
-    },
-    {
-      alwaysLoad: true,
-      annotations: { readOnlyHint: true },
-    },
-  );
-
-  const mcpServer = hasTools
-    ? createSdkMcpServer({
-        name: 'kantei',
-        alwaysLoad: true,
-        tools: [execTool],
-      })
-    : undefined;
-
-  const preToolUseHook: HookCallback | undefined = hasTools
-    ? async input => {
-        // Yield a macrotask so any already-buffered assistant message in the SDK stream
-        // is consumed by the for-await loop before evaluating per-turn tool budgets.
-        await new Promise<void>(resolve => setImmediate(resolve));
-        const toolUseId =
-          input && typeof input === 'object' && 'tool_use_id' in input
-            ? String((input as { tool_use_id?: unknown }).tool_use_id ?? '')
-            : undefined;
-        const verdict = budgetGuard.evaluatePreToolUse(toolUseId || undefined);
-        if (verdict.decision === 'deny') {
-          return {
-            hookSpecificOutput: {
-              hookEventName: 'PreToolUse' as const,
-              permissionDecision: 'deny' as const,
-              permissionDecisionReason: verdict.reason ?? start.final_prompt,
-            },
-          };
-        }
-        return {
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse' as const,
-            permissionDecision: 'allow' as const,
-          },
-        };
-      }
-    : undefined;
-
-  const options = buildClaudeQueryOptions(start, config, mcpServer, queryAbort, preToolUseHook);
-  const prompt = [start.user_input, start.stage_input].filter(Boolean).join('\n\n');
-  const q = query({ prompt, options });
-  const closeOnAbort = () => q.close();
-  queryAbort.signal.addEventListener('abort', closeOnAbort, { once: true });
-
-  let resultMessage: SDKResultMessage | undefined;
-  const meteredMessages = new Set<string>();
-
-  try {
-    for await (const msg of q) {
-      if (msg.type === 'assistant') {
-        budgetGuard.recordAssistantMessage(msg.message?.id, msg.message?.content);
-        // SDK assistant blocks can repeat the same message's counters.
-        const { id, usage } = msg.message;
-        if (id && usage && !meteredMessages.has(id)) {
-          meteredMessages.add(id);
-          ctx.emit({ type: 'usage', usage: normalizeClaudeUsage(usage) });
-        }
-        const text = extractTextFromAssistantBlocks(msg.message?.content);
-        if (text) lastAssistantText = text;
-      } else if (msg.type === 'result') {
-        resultMessage = msg;
-      }
-    }
-  } finally {
-    queryAbort.signal.removeEventListener('abort', closeOnAbort);
-    ctx.signal.removeEventListener('abort', forwardAbort);
-    q.close();
-  }
-
-  if (!resultMessage) {
-    throw new Error('Claude Agent SDK exited without a result message');
-  }
-
-  const steps = resultMessage.num_turns || budgetGuard.assistantTurnCount() || 1;
-  if (resultMessage.usage) {
-    ctx.emit({
-      type: 'usage',
-      step: steps,
-      cumulative: true,
-      usage: normalizeClaudeUsage(resultMessage.usage),
-    });
-  }
-
-  if (resultMessage.subtype === 'success') {
-    if (resultMessage.is_error) {
-      throw new Error(ctx.sanitize(resultMessage.result || 'Claude Agent SDK reported an error'));
-    }
-    const text =
-      resultMessage.structured_output !== undefined
-        ? JSON.stringify(resultMessage.structured_output)
-        : resultMessage.result || lastAssistantText;
+  let previous = normalizeClaudeUsage(undefined);
+  let current = normalizeClaudeUsage(undefined);
+  function total(a: NormalizedUsage, b: NormalizedUsage): NormalizedUsage {
     return {
-      text,
-      tool_calls: calls,
-      steps,
-      budget_exhausted: budgetGuard.isBudgetExhausted(),
+      input_tokens: a.input_tokens + b.input_tokens,
+      output_tokens: a.output_tokens + b.output_tokens,
+      total_tokens: a.total_tokens + b.total_tokens,
+      input_tokens_details: {
+        cached_tokens: (a.input_tokens && a.input_tokens_details.cached_tokens == null) ||
+          (b.input_tokens && b.input_tokens_details.cached_tokens == null) ? null :
+          (a.input_tokens_details.cached_tokens ?? 0) + (b.input_tokens_details.cached_tokens ?? 0),
+      },
     };
   }
 
-  if (resultMessage.subtype === 'error_max_turns') {
-    if (lastAssistantText) {
+  async function attempt(handoff: string, remaining: number) {
+    const hasTools = start.tools.length > 0 && remaining > 0;
+    const queryAbort = new AbortController();
+    const forwardAbort = () => queryAbort.abort(ctx.signal.reason);
+    if (ctx.signal.aborted) {
+      queryAbort.abort(ctx.signal.reason);
+    } else {
+      ctx.signal.addEventListener('abort', forwardAbort, { once: true });
+    }
+
+    const execTool = tool(
+      'exec',
+      start.exec_description,
+      { code: z.string() },
+      async ({ code }) => {
+        try {
+          const step = Math.max(1, budgetGuard.assistantTurnCount());
+          const text = await executeJavaScript(
+            code,
+            start.tools.map(t => t.name),
+            async (name, args, signal) => {
+              calls++;
+              return ctx.rpc('tool', { name, args, step }, signal);
+            },
+            queryAbort.signal,
+          );
+          context.record(code, text);
+          return { content: [{ type: 'text' as const, text }] };
+        } catch (error) {
+          const message = ctx.sanitize(error instanceof Error ? error.message : error);
+          return { content: [{ type: 'text' as const, text: message }], isError: true };
+        }
+      },
+      {
+        alwaysLoad: true,
+        annotations: { readOnlyHint: true },
+      },
+    );
+
+    const mcpServer = hasTools
+      ? createSdkMcpServer({
+          name: 'kantei',
+          alwaysLoad: true,
+          tools: [execTool],
+        })
+      : undefined;
+
+    const preToolUseHook: HookCallback | undefined = hasTools
+      ? async input => {
+          // Yield a macrotask so any already-buffered assistant message in the SDK stream
+          // is consumed by the for-await loop before evaluating per-turn tool budgets.
+          await new Promise<void>(resolve => setImmediate(resolve));
+          const toolUseId =
+            input && typeof input === 'object' && 'tool_use_id' in input
+              ? String((input as { tool_use_id?: unknown }).tool_use_id ?? '')
+              : undefined;
+          const verdict = budgetGuard.evaluatePreToolUse(toolUseId || undefined);
+          if (verdict.decision === 'deny') {
+            return {
+              hookSpecificOutput: {
+                hookEventName: 'PreToolUse' as const,
+                permissionDecision: 'deny' as const,
+                permissionDecisionReason: verdict.reason ?? start.final_prompt,
+              },
+            };
+          }
+          return {
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse' as const,
+              permissionDecision: 'allow' as const,
+            },
+          };
+        }
+      : undefined;
+
+    const options = buildClaudeQueryOptions({
+      ...start, tools: hasTools ? start.tools : [], max_steps: remaining,
+    }, config, mcpServer, queryAbort, preToolUseHook);
+    const prompt = [start.user_input, start.stage_input, handoff, !remaining && start.final_prompt].filter(Boolean).join('\n\n');
+    ctx.signal.throwIfAborted();
+    const q = query({ prompt, options });
+    const closeOnAbort = () => q.close();
+    queryAbort.signal.addEventListener('abort', closeOnAbort, { once: true });
+
+    let resultMessage: SDKResultMessage | undefined;
+    const meteredMessages = new Set<string>();
+
+    try {
+      for await (const msg of q) {
+        if (msg.type === 'assistant') {
+          budgetGuard.recordAssistantMessage(msg.message?.id, msg.message?.content);
+          // SDK assistant blocks can repeat the same message's counters.
+          const { id, usage } = msg.message;
+          if (id && usage && !meteredMessages.has(id)) {
+            meteredMessages.add(id);
+            const normalized = normalizeClaudeUsage(usage);
+            context.observe(normalized.input_tokens, normalized.output_tokens);
+            current = total(current, normalized);
+            ctx.emit({ type: 'usage', usage: normalized });
+          }
+          const text = extractTextFromAssistantBlocks(msg.message?.content);
+          if (text) lastAssistantText = text;
+        } else if (msg.type === 'user') {
+          // Tool results are delivered before the next assistant turn.
+          context.beforeTurn();
+        } else if (msg.type === 'result') {
+          resultMessage = msg;
+        }
+      }
+    } finally {
+      queryAbort.signal.removeEventListener('abort', closeOnAbort);
+      ctx.signal.removeEventListener('abort', forwardAbort);
+      queryAbort.abort();
+      q.close();
+    }
+
+    if (!resultMessage) {
+      throw new Error('Claude Agent SDK exited without a result message');
+    }
+
+    const steps = Math.max(maxSteps - remaining + (resultMessage.num_turns || 1), budgetGuard.assistantTurnCount());
+    if (resultMessage.usage) {
+      current = normalizeClaudeUsage(resultMessage.usage);
+      ctx.emit({
+        type: 'usage',
+        step: steps,
+        cumulative: true,
+        usage: handoff ? total(previous, current) : current,
+      });
+    }
+
+    if (resultMessage.subtype === 'success') {
+      if (resultMessage.is_error) {
+        throw new Error(ctx.sanitize(resultMessage.result || 'Claude Agent SDK reported an error'));
+      }
+      const text =
+        resultMessage.structured_output !== undefined
+          ? JSON.stringify(resultMessage.structured_output)
+          : resultMessage.result || lastAssistantText;
       return {
-        text: lastAssistantText,
+        text,
         tool_calls: calls,
         steps,
-        budget_exhausted: true,
+        budget_exhausted: budgetGuard.isBudgetExhausted(),
       };
     }
-    throw new Error('Claude Agent SDK reached max turns without emitting final output');
+
+    if (resultMessage.subtype === 'error_max_turns') {
+      if (lastAssistantText) {
+        return {
+          text: lastAssistantText,
+          tool_calls: calls,
+          steps,
+          budget_exhausted: true,
+        };
+      }
+      throw new Error('Claude Agent SDK reached max turns without emitting final output');
+    }
+
+    const detail = resultMessage.errors.length > 0 ? resultMessage.errors.join('; ') : resultMessage.subtype;
+    throw new Error(ctx.sanitize(`Claude Agent SDK failed (${resultMessage.subtype}): ${detail}`));
   }
 
-  const detail = resultMessage.errors.length > 0 ? resultMessage.errors.join('; ') : resultMessage.subtype;
-  throw new Error(ctx.sanitize(`Claude Agent SDK failed (${resultMessage.subtype}): ${detail}`));
+  try {
+    return await attempt('', maxSteps);
+  } catch (error) {
+    const remaining = Math.max(0, maxSteps - budgetGuard.assistantTurnCount());
+    const handoff = context.recover(error, remaining, ctx);
+    previous = current;
+    current = normalizeClaudeUsage(undefined);
+    lastAssistantText = '';
+    return attempt(handoff, remaining);
+  }
 }

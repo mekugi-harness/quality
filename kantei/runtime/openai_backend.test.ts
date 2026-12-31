@@ -51,6 +51,76 @@ test('a streaming critic shares its routing hint before the first turn finishes'
   }
 });
 
+for (const mode of ['headroom', 'repeat-headroom', 'overflow', 'repeat', 'unrelated']) {
+  test('context reset preserves evidence and budgets: ' + mode, async () => {
+    const fetch = spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected request'));
+    const messages: unknown[] = [];
+    const reply = (item: object, tokens = 20) => {
+      const response = { id: 'response', status: 'completed', output: [{ ...item, status: 'completed' }],
+        usage: { input_tokens: tokens, output_tokens: 10 } };
+      fetch.mockResolvedValueOnce(new Response('data: ' + JSON.stringify({ type: 'response.completed', response }) + '\n\n', {
+        headers: { 'Content-Type': 'text/event-stream' },
+      }));
+    };
+    const reject = () => {
+      const code = mode === 'unrelated' ? 'invalid_request_error' : 'context_length_exceeded';
+      fetch.mockResolvedValueOnce(Response.json({ error: { message: 'too large', code } }, { status: 400 }));
+    };
+    const lookup = {
+      type: 'function_call', name: 'exec', id: 'fc', call_id: 'call',
+      arguments: JSON.stringify({ code: '// Check: Is the call guarded?\ntext(await tools.read_file({path:"one.rs"}))' }),
+    };
+    const proactive = mode.endsWith('headroom');
+    // With 10 output tokens, this reaches the 252K window's answer reserve.
+    // At 115K only an explicit provider overflow should cause a reset.
+    reply(lookup, proactive ? 235_606 : 115_000);
+    if (!proactive) reject();
+    if (mode === 'repeat-headroom') reply(lookup, 235_606);
+    if (mode === 'repeat') reject();
+    if (mode === 'headroom') reply(lookup);
+    reply({ type: 'message', id: 'msg', role: 'assistant',
+      content: [{ type: 'output_text', text: 'final', annotations: [] }] });
+    try {
+      const run = runOpenAIBackend({
+        config, response_schema: schema, instructions: 'Review', tools: [{ name: 'read_file' }],
+        user_input: 'pinned diff', stage_input: 'Candidate #1', role_instructions: 'Falsify',
+        exec_description: 'Read evidence', cache_key: 'fixture',
+        max_steps: mode === 'repeat-headroom' ? 3 : 2, final_prompt: 'Final JSON',
+      }, config, {
+        emit: event => messages.push(event), rpc: async () => 'verified caller',
+        sanitize: String, signal: AbortSignal.timeout(3000),
+      });
+      if (mode === 'repeat-headroom') {
+        await expect(run).rejects.toThrow();
+        expect(messages.filter(e => (e as { type: string }).type === 'context_recovery')).toEqual([
+          { type: 'context_recovery', reason: 'headroom', remaining: 2 },
+        ]);
+        expect(fetch).toHaveBeenCalledTimes(2);
+        return;
+      }
+      if (mode === 'repeat' || mode === 'unrelated') {
+        await expect(run).rejects.toThrow();
+        expect(fetch).toHaveBeenCalledTimes(mode === 'repeat' ? 3 : 2);
+        return;
+      }
+      expect(await run).toMatchObject({ text: 'final', steps: 3, tool_calls: mode === 'headroom' ? 2 : 1 });
+      const bodies = await Promise.all(fetch.mock.calls.map(call => new Request(...call).json()));
+      expect(bodies).toHaveLength(3);
+      const reset = bodies[mode === 'headroom' ? 1 : 2];
+      expect(reset.input.slice(0, 3)).toEqual(bodies[0].input);
+      expect(reset.tools).toEqual(bodies[0].tools);
+      expect(reset.text).toEqual(bodies[0].text);
+      expect(reset.input[3].role).toBe('user');
+      expect(reset.input[3].content).toContain('verified caller');
+      expect(reset.input[3].content).toContain('Is the call guarded?');
+      expect(bodies[2].tool_choice).toBe('none');
+      expect(messages).toContainEqual({ type: 'context_recovery', reason: mode, remaining: mode === 'headroom' ? 1 : 0 });
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+}
+
 for (const extraLookup of [false, true]) {
   test(extraLookup
     ? 'a lookup beyond the evidence budget is denied and marks the stage exhausted'

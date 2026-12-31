@@ -1,11 +1,13 @@
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { test, expect } from 'bun:test';
+import { test, expect, spyOn } from 'bun:test';
+import * as sdk from '@anthropic-ai/claude-agent-sdk/core';
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk/core';
 import { z } from 'zod';
 import {
   buildClaudeQueryOptions,
+  runClaudeBackend,
   createClaudeTurnBudgetGuard,
   normalizeClaudeUsage,
 } from './claude_backend.ts';
@@ -160,6 +162,57 @@ test('buildClaudeQueryOptions omits fastMode, MCP server, and allowedTools for t
   expect(opts.settings).toBeUndefined();
   expect(opts.persistSession).toBe(false);
   expect(opts.maxTurns).toBe(2);
+});
+
+test('Claude restores a pressured context with the remaining turns and combined usage', async () => {
+  const server = spyOn(sdk, 'createSdkMcpServer');
+  const launch = spyOn(sdk, 'query');
+  const events: unknown[] = [];
+  let closed = 0;
+  const stream = async function* (first: boolean) {
+    if (first) {
+      yield { type: 'assistant', message: { id: 'a', usage: {
+        input_tokens: 221_000, cache_read_input_tokens: 15_000, output_tokens: 15,
+      }, content: [{ type: 'tool_use', id: 'lookup' }] } };
+      const exec = server.mock.calls[0][0].tools![0];
+      await exec.handler({ code: 'text(await tools.read_file({path:"one.rs"}))' }, {});
+      yield { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'lookup' }] } };
+      throw new Error('original query should have closed');
+    }
+    yield { type: 'result', subtype: 'success', result: 'ok', num_turns: 1,
+      usage: { input_tokens: 40, cache_read_input_tokens: 10, output_tokens: 5 } };
+  };
+  launch.mockImplementation(() => Object.assign(stream(launch.mock.calls.length === 1), {
+    close() { closed++; },
+  }) as unknown as ReturnType<typeof sdk.query>);
+  const config: ClaudeProviderConfig = {
+    backend: 'claude', claude_executable: 'claude', model: 'opus', service_tier: 'default',
+    thinking_effort: 'high', timeout_ms: 5000,
+  };
+  try {
+    const answer = await runClaudeBackend({
+      config, instructions: 'review', role_instructions: 'critic', response_schema: schema,
+      user_input: 'pinned diff', stage_input: 'review this', tools: [{ name: 'read_file' }],
+      cache_key: 'key', max_steps: 1, exec_description: 'Read evidence', final_prompt: 'Final JSON',
+    }, config, {
+      emit: e => events.push(e), rpc: async () => 'caller excerpt',
+      signal: AbortSignal.timeout(5000), sanitize: String,
+    });
+    expect(answer.text).toBe('ok');
+    expect(closed).toBe(2);
+    const fresh = launch.mock.calls[1][0];
+    expect(fresh.prompt).toContain('pinned diff');
+    expect(fresh.prompt).toContain('caller excerpt');
+    expect(fresh.options?.systemPrompt).toBe('review\n\ncritic');
+    expect(fresh.options?.maxTurns).toBe(1);
+    expect(fresh.options?.mcpServers).toBeUndefined();
+    expect(events.at(-1)).toMatchObject({ cumulative: true, usage: {
+      input_tokens: 236_050, output_tokens: 20, input_tokens_details: { cached_tokens: 15010 },
+    } });
+  } finally {
+    launch.mockRestore();
+    server.mockRestore();
+  }
 });
 
 test('bundled runtime launches fake claude CLI from temp dir, delivers structured result, and cleans up on abort', async () => {
