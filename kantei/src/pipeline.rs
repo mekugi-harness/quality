@@ -802,7 +802,8 @@ async fn run_critic(
     if let Some(text) = checkpoints.get(&key) {
         let mut cached = CriticOutcome::decode(&cfg.stage, &text, false);
         if !cached.had_stage_error {
-            ctx.transcript
+            ctx.session
+                .transcript
                 .response(&cfg, &provider_key, "cache", &text, false)
                 .await;
             cached.diagnostics[0].message = "reused from stage cache".into();
@@ -883,6 +884,7 @@ impl AdvisoryStage {
             && let Ok(parsed) = serde_json::from_str(&text)
         {
             self.read_ctx
+                .session
                 .transcript
                 .response(&cfg, &plan.cache_key, "cache", &text, false)
                 .await;
@@ -1162,7 +1164,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let (target, mut kantei_cfg) = opts.diff.resolve(prior_head.as_deref())?;
     let base_sha = target.base_sha.clone();
     let head_sha = target.head_sha.clone();
-    let mut provider = opts.review.resolve(
+    let mut provider = opts.review.inference.resolve(
         std::mem::take(&mut kantei_cfg.inference),
         opts.falsifier_model,
     )?;
@@ -1276,7 +1278,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         .max(1);
     let effective_max_falsifier_steps =
         kantei_cfg.budgets.falsifier_steps(opts.max_falsifier_steps);
-    let effective_timeout_secs = opts.review.timeout(&kantei_cfg.budgets);
+    let effective_timeout_secs = opts.review.inference.timeout(&kantei_cfg.budgets);
     let critic_fraction = kantei_cfg
         .budgets
         .critic_budget_fraction
@@ -2204,7 +2206,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     if let Some(d) = approach_outcome.diagnostic() {
         stage_diagnostics.push(d);
     }
-    let total_usage = read_ctx.usage.summarize(&mut stage_diagnostics);
+    let total_usage = read_ctx.session.usage.summarize(&mut stage_diagnostics);
     sort_stage_diagnostics(&mut stage_diagnostics);
 
     // A model cannot remove, relabel, or echo the deterministic rows.

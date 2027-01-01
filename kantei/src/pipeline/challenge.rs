@@ -30,7 +30,9 @@ pub struct ChallengeReport {
 impl ChallengeReport {
     pub async fn run(opts: TargetOptions, review: ReviewArgs) -> Result<Self> {
         let (target, mut config) = opts.resolve(None)?;
-        let mut provider = review.resolve(std::mem::take(&mut config.inference), None)?;
+        let mut provider = review
+            .inference
+            .resolve(std::mem::take(&mut config.inference), None)?;
         let files =
             git::Snapshots::new(&opts.repo).changed_files(&target.base_sha, &target.head_sha)?;
         let transcript = review
@@ -49,7 +51,7 @@ impl ChallengeReport {
             skipped.meta.gate.reasons.push("empty_diff".into());
             (skipped, UsageSummary::default())
         } else {
-            let timeout = review.timeout(&config.budgets);
+            let timeout = review.inference.timeout(&config.budgets);
             let budget = approach::resolve_approach_budget(
                 &config.budgets,
                 config.budgets.critic_steps(None),
@@ -93,7 +95,7 @@ impl ChallengeReport {
             if let Some(diag) = outcome.diagnostic() {
                 diagnostics.push(diag);
             }
-            let usage = approach.read_ctx.usage.summarize(&mut diagnostics);
+            let usage = approach.read_ctx.session.usage.summarize(&mut diagnostics);
             (outcome, usage)
         };
         let routing = provider.routing;

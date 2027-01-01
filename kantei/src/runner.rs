@@ -75,17 +75,22 @@ impl UsageLedger {
     }
 }
 
-#[derive(Debug)]
-pub struct RepoReadContext {
+#[derive(Debug, Default)]
+pub struct StageSession {
     pub usage: UsageLedger,
     pub transcript: Transcript,
+    runtime: tokio::sync::OnceCell<TempRuntimeFile>,
+}
+
+#[derive(Debug)]
+pub struct RepoReadContext {
+    pub session: StageSession,
     pub repo: PathBuf,
     pub base_sha: String,
     pub head_sha: String,
     pub kagami: KagamiIndex,
     pub diffs: git::PinnedDiff,
     pub review_prefix: String,
-    runtime: tokio::sync::OnceCell<TempRuntimeFile>,
     tool_slots: Arc<tokio::sync::Semaphore>,
 }
 
@@ -106,9 +111,10 @@ impl RepoReadContext {
             kagami,
             diffs,
             review_prefix,
-            transcript,
-            usage: UsageLedger::default(),
-            runtime: tokio::sync::OnceCell::new(),
+            session: StageSession {
+                transcript,
+                ..Default::default()
+            },
             // All stages share the same allowance, including Promise.all batches.
             tool_slots: Arc::new(tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(1, |n| n.get().min(4)),
@@ -379,7 +385,8 @@ pub async fn run_stage(
     let temp_dir = resolve_abs_temp_dir()?;
     // Concurrent sidecars read the same immutable bundle. The review owns
     // its cleanup even if an individual stage is cancelled.
-    let runtime_file = ctx
+    let session = &ctx.session;
+    let runtime_file = session
         .runtime
         .get_or_try_init(|| async {
             let dir = temp_dir.clone();
@@ -421,7 +428,8 @@ pub async fn run_stage(
         exec_description: prompts::EXEC_DESCRIPTION,
         final_prompt: prompts::FINAL_PROMPT,
     };
-    ctx.transcript
+    session
+        .transcript
         .request(cfg, &start.cache_key, &start.prompt.response_schema)
         .await;
     let start_line = serde_json::to_string(&start)? + "\n";
@@ -439,7 +447,7 @@ pub async fn run_stage(
         }
     });
     let mut reader = BufReader::new(stdout).lines();
-    let call = ctx.usage.start(&cfg.stage);
+    let call = session.usage.start(&cfg.stage);
     let mut final_text: Option<String> = None;
     let mut budget_exhausted = false;
     let mut turn_state: Option<String> = None;
@@ -478,7 +486,7 @@ pub async fn run_stage(
             };
             match event {
                 RuntimeEvent::Tool { id, name, args } => {
-                    ctx.usage.0.lock().unwrap()[call].1.code_mode_calls += 1;
+                    session.usage.0.lock().unwrap()[call].1.code_mode_calls += 1;
                     let ctx = Arc::clone(&ctx);
                     let task = tools.spawn(async move {
                         (id, dispatch_tool(&ctx, profile, &name, &args).await)
@@ -496,7 +504,8 @@ pub async fn run_stage(
                     }
                 }
                 RuntimeEvent::ContextRecovery { reason, remaining } => {
-                    ctx.transcript
+                    session
+                        .transcript
                         .recovery(cfg, &start.cache_key, &reason, remaining)
                         .await;
                 }
@@ -525,7 +534,7 @@ pub async fn run_stage(
                         .and_then(|d| d.get("cachedTokens").or_else(|| d.get("cached_tokens")))
                         .and_then(Value::as_u64);
                     {
-                        let mut calls = ctx.usage.0.lock().unwrap();
+                        let mut calls = session.usage.0.lock().unwrap();
                         let usage = &mut calls[call].1;
                         // Claude's final SDK totals replace provisional per-message usage.
                         if cumulative {
@@ -544,7 +553,8 @@ pub async fn run_stage(
                         usage.output_tokens += out;
                         usage.total_tokens += tot;
                     }
-                    ctx.transcript
+                    session
+                        .transcript
                         .turn(cfg, &start.cache_key, inp, cached, out, cumulative)
                         .await;
                 }
@@ -555,7 +565,7 @@ pub async fn run_stage(
                     turn_state: ts,
                 } => {
                     {
-                        let mut calls = ctx.usage.0.lock().unwrap();
+                        let mut calls = session.usage.0.lock().unwrap();
                         calls[call].1.code_mode_calls = tool_calls;
                         calls[call].1.interrupted_calls = 0;
                     }
@@ -564,7 +574,8 @@ pub async fn run_stage(
                     if let Some(tx) = prefix_ready.take() {
                         let _ = tx.send(turn_state.clone());
                     }
-                    ctx.transcript
+                    session
+                        .transcript
                         .response(cfg, &start.cache_key, "provider", &text, exhausted)
                         .await;
                     final_text = Some(text);

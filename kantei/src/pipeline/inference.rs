@@ -1,4 +1,4 @@
-//! Provider and profile settings shared by the two online commands.
+//! Provider and profile settings shared by online commands.
 use super::{PreflightError, build_routing_info};
 use crate::auth::{self, ResolvedAuth, ServiceTier};
 use crate::backend::{Backend, resolve_run_settings};
@@ -15,6 +15,12 @@ pub struct ReviewArgs {
     pub pr_context: Option<PathBuf>,
     #[command(flatten)]
     pub transcript: crate::transcript::TranscriptOptions,
+    #[command(flatten)]
+    pub inference: InferenceArgs,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct InferenceArgs {
     /// Inference backend (overrides .kantei.toml [inference]; built-in default: openai)
     #[arg(long, value_enum)]
     pub backend: Option<Backend>,
@@ -52,7 +58,7 @@ pub(super) struct Provider {
     claude_bin: Option<String>,
 }
 
-impl ReviewArgs {
+impl InferenceArgs {
     pub(super) fn timeout(&self, budgets: &config::BudgetsConfig) -> u64 {
         self.timeout_secs
             .or(budgets.timeout_secs)

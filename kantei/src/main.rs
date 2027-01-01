@@ -520,7 +520,9 @@ mod tests {
     fn test_profile_short_and_long_flags() {
         let cli = Cli::try_parse_from(["kantei", "run", "-p", "gemini-web"]).unwrap();
         match cli.command {
-            Commands::Run(args) => assert_eq!(args.review.profile.as_deref(), Some("gemini-web")),
+            Commands::Run(args) => {
+                assert_eq!(args.review.inference.profile.as_deref(), Some("gemini-web"))
+            }
             _ => panic!("expected run command"),
         }
         let doc = Cli::try_parse_from(["kantei", "doctor", "--profile", "gemini-web"]).unwrap();
@@ -674,13 +676,13 @@ mod tests {
         let cli_openai = Cli::try_parse_from(["kantei", "run"]).unwrap();
         match cli_openai.command {
             Commands::Run(args) => {
-                assert_eq!(args.review.backend, None);
-                let backend = args.review.backend.unwrap_or(Backend::Openai);
+                assert_eq!(args.review.inference.backend, None);
+                let backend = args.review.inference.backend.unwrap_or(Backend::Openai);
                 let (model, effort, tier) = backend::resolve_run_settings_with_default(
                     backend,
-                    args.review.model,
-                    args.review.thinking_effort,
-                    args.review.service_tier,
+                    args.review.inference.model,
+                    args.review.inference.thinking_effort,
+                    args.review.inference.service_tier,
                     || backend.default_model().to_string(),
                 )
                 .unwrap();
@@ -705,13 +707,13 @@ mod tests {
         let cli_claude = Cli::try_parse_from(["kantei", "run", "--backend", "claude"]).unwrap();
         match cli_claude.command {
             Commands::Run(args) => {
-                assert_eq!(args.review.backend, Some(Backend::Claude));
-                let backend = args.review.backend.unwrap_or(Backend::Openai);
+                assert_eq!(args.review.inference.backend, Some(Backend::Claude));
+                let backend = args.review.inference.backend.unwrap_or(Backend::Openai);
                 let (model, effort, tier) = backend::resolve_run_settings_with_default(
                     backend,
-                    args.review.model,
-                    args.review.thinking_effort,
-                    args.review.service_tier,
+                    args.review.inference.model,
+                    args.review.inference.thinking_effort,
+                    args.review.inference.service_tier,
                     || backend.default_model().to_string(),
                 )
                 .unwrap();
@@ -752,12 +754,12 @@ mod tests {
         .unwrap();
         match cli_claude_override.command {
             Commands::Run(args) => {
-                let backend = args.review.backend.unwrap_or(Backend::Openai);
+                let backend = args.review.inference.backend.unwrap_or(Backend::Openai);
                 let (model, effort, tier) = resolve_run_settings(
                     backend,
-                    args.review.model,
-                    args.review.thinking_effort,
-                    args.review.service_tier,
+                    args.review.inference.model,
+                    args.review.inference.thinking_effort,
+                    args.review.inference.service_tier,
                 )
                 .unwrap();
                 assert_eq!(model, "sonnet");
