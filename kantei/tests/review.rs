@@ -1,8 +1,11 @@
 #![cfg(unix)]
 
 mod common;
+#[path = "common/online.rs"]
+mod online;
 
 use common::{TempRepo, run_git, write_files};
+use online::{provider_command, take_requests};
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -68,27 +71,8 @@ fn inference(repo: &TempRepo, command: &str, args: &[&str]) -> std::process::Out
 }
 
 fn inference_command(repo: &TempRepo, command: &str, args: &[&str]) -> Command {
-    let dir = repo.path();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kantei"));
-    cmd.current_dir(dir)
-        .env_clear()
-        .env(
-            "PATH",
-            format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
-        )
-        .env("HOME", dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("OPENAI_API_KEY", "fixture-openai-key")
-        .env("ANTHROPIC_AUTH_TOKEN", "ambient-token")
-        .env("ANTHROPIC_API_KEY", "ambient-key")
-        .args([
-            command,
-            "--head",
-            "HEAD",
-            "--base-url",
-            "http://127.0.0.1:1",
-        ]);
+    let mut cmd = provider_command(repo, command);
+    cmd.args(["--head", "HEAD"]);
     if !args.contains(&"--base") && !args.contains(&"--rereview") {
         cmd.args(["--base", "HEAD^"]);
     }
@@ -108,19 +92,6 @@ fn review(repo: &TempRepo, args: &[&str], exit: i32) -> Value {
     let out = invoke(repo, args);
     assert_eq!(out.status.code(), Some(exit), "{out:?}");
     serde_json::from_slice(&out.stdout).unwrap()
-}
-
-fn take_requests(dir: &std::path::Path) -> Vec<Value> {
-    fs::read_dir(dir)
-        .unwrap()
-        .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("request-"))
-        .map(|entry| {
-            let request = serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
-            fs::remove_file(entry.path()).unwrap();
-            request
-        })
-        .collect()
 }
 
 fn approach_packet(request: &Value) -> Value {

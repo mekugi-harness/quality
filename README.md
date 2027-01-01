@@ -1,12 +1,13 @@
 # Quality
 
-Three command-line tools for checking source code, Git diffs and built web
-apps. Use them independently or as separate steps in CI.
+Three command-line tools for checking plans, source code, Git diffs and
+built web apps. Use them independently or as separate steps in CI.
 
 - [Kagami](https://github.com/mekugi-harness/quality/tree/main/kagami) traces callers, finds unreachable code and compares functions
   across languages. It runs offline and is also a Rust library.
-- [Kantei](https://github.com/mekugi-harness/quality/tree/main/kantei) reviews Git diffs. It embeds Kagami, so you can inspect
-  a review plan and its supporting evidence without credentials.
+- [Kantei](https://github.com/mekugi-harness/quality/tree/main/kantei) compares plans with the user's request and reviews Git diffs.
+  Its embedded Kagami analysis can preview diff coverage and supporting
+  evidence without credentials.
 - [Togi](https://github.com/mekugi-harness/quality/tree/main/togi) checks a built Storybook or web app for layout defects.
   Run it directly against a trusted build.
 

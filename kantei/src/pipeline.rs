@@ -1,6 +1,7 @@
 pub mod challenge;
 pub mod evidence;
 pub mod inference;
+pub mod intent;
 pub mod plan;
 
 use crate::approach::{self, ApproachBudget, ApproachOutcome, ApproachPlan};
@@ -15,7 +16,7 @@ use crate::kagami::{
     TraceHopCitation,
 };
 use crate::prompts;
-use crate::runner::{self, RepoReadContext, StageConfig};
+use crate::runner::{self, RepoReadContext, StageConfig, StageScope, ToolProfile};
 use crate::shard::{self, ShardCandidate};
 use crate::stage_cache::{StageCache, StageCacheKeyInput, compute_cache_key};
 use crate::transcript::Transcript;
@@ -821,9 +822,8 @@ async fn run_critic(
     } else {
         runner::run_stage(
             &cfg,
-            ctx,
+            StageScope::Snapshot(&ctx, ToolProfile::FullReadOnly),
             prompt,
-            runner::ToolProfile::FullReadOnly,
             provider_key,
         )
         .await
@@ -908,9 +908,8 @@ impl AdvisoryStage {
         cfg.timeout_ms = timeout_ms;
         let output = runner::run_stage(
             &cfg,
-            self.read_ctx,
+            StageScope::Snapshot(&self.read_ctx, ToolProfile::FullReadOnly),
             plan.prompt,
-            runner::ToolProfile::FullReadOnly,
             plan.cache_key,
         )
         .await
@@ -1962,14 +1961,13 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 );
                 runner::run_stage(
                     &fcfg,
-                    Arc::clone(&rctx),
+                    StageScope::Snapshot(&rctx, ToolProfile::FullReadOnly),
                     prompts::StagePrompt {
                         role_instructions: if recheck {prompts::recheck_instructions()} else {prompts::FALSIFIER_INSTRUCTIONS.to_owned()},
                         user_input: diff_prefix.to_owned(),
                         stage_input: f_input,
                         response_schema: prompts::falsifier_schema(),
                     },
-                    runner::ToolProfile::FullReadOnly,
                     cache_key,
                 )
                 .await

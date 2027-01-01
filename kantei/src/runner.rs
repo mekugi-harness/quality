@@ -375,17 +375,34 @@ pub async fn acquire_stage_slot(
     Ok((remaining >= minimum).then_some((permit, remaining.as_millis() as u64)))
 }
 
+/// Only a snapshot stage can advertise or dispatch repository tools.
+#[derive(Clone, Copy)]
+pub enum StageScope<'a> {
+    Snapshot(&'a Arc<RepoReadContext>, ToolProfile),
+    Intent(&'a StageSession),
+}
+
 pub async fn run_stage(
     cfg: &StageConfig,
-    ctx: Arc<RepoReadContext>,
+    scope: StageScope<'_>,
     mut prompt: prompts::StagePrompt,
-    profile: ToolProfile,
     cache_key: String,
 ) -> Result<StageOutput> {
+    let (session, instructions, tools) = match scope {
+        StageScope::Snapshot(ctx, profile) => {
+            // Repository rules have user authority, not reviewer authority.
+            prompt.user_input.insert_str(0, &ctx.review_prefix);
+            (
+                &ctx.session,
+                prompts::SHARED_SYSTEM_INSTRUCTIONS,
+                tool_defs_for_profile(profile),
+            )
+        }
+        StageScope::Intent(session) => (session, prompts::INTENT_INSTRUCTIONS, Vec::new()),
+    };
     let temp_dir = resolve_abs_temp_dir()?;
     // Concurrent sidecars read the same immutable bundle. The review owns
     // its cleanup even if an individual stage is cancelled.
-    let session = &ctx.session;
     let runtime_file = session
         .runtime
         .get_or_try_init(|| async {
@@ -415,17 +432,18 @@ pub async fn run_stage(
     let stderr = child.stderr.take().context("take child stderr")?;
     let mut guard = SidecarGuard::new(child);
 
-    // Keep the shared prefix stable. Repository rules always have user
-    // authority, never the authority of the reviewer role.
-    prompt.user_input.insert_str(0, &ctx.review_prefix);
     let start = StartPayload {
         config: build_runtime_provider_config(cfg),
-        instructions: prompts::SHARED_SYSTEM_INSTRUCTIONS,
+        instructions,
         prompt,
-        tools: tool_defs_for_profile(profile),
+        exec_description: if tools.is_empty() {
+            ""
+        } else {
+            prompts::EXEC_DESCRIPTION
+        },
+        tools,
         cache_key,
         max_steps: cfg.max_steps,
-        exec_description: prompts::EXEC_DESCRIPTION,
         final_prompt: prompts::FINAL_PROMPT,
     };
     session
@@ -486,8 +504,11 @@ pub async fn run_stage(
             };
             match event {
                 RuntimeEvent::Tool { id, name, args } => {
+                    let StageScope::Snapshot(ctx, profile) = scope else {
+                        bail!("unexpected tool request during intent review");
+                    };
                     session.usage.0.lock().unwrap()[call].1.code_mode_calls += 1;
-                    let ctx = Arc::clone(&ctx);
+                    let ctx = Arc::clone(ctx);
                     let task = tools.spawn(async move {
                         (id, dispatch_tool(&ctx, profile, &name, &args).await)
                     });

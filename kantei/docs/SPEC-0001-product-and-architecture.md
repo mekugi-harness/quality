@@ -4,9 +4,10 @@
 
 ## 1. Purpose
 
-Kantei reviews a change independently of the coding session that produced
-it. A review should identify demonstrable defects without rewarding more
-guards, fallback paths or abstractions for hypothetical failures.
+Kantei checks drafts against the user's original words before work starts.
+Once a change exists, it reviews the diff independently of the coding
+session that produced it. Neither review should reward more guards,
+fallback paths or abstractions for hypothetical failures.
 
 The [original audit](INVESTIGATION-mekugi-devin-findings.md) found that repeated reviews could make
 the problem worse. Without caller context, a reviewer could ask for checks
@@ -16,9 +17,10 @@ a defect from trying to disprove it and lets a change carry a decision log.
 
 ## 2. Responsibilities
 
-- **Kantei** pins Git revisions, compares them, prepares review inputs,
-  runs inference, checks proof and reports results. Its reviewers can
-  read the selected revisions but cannot edit files or run commands.
+- **Kantei** prepares inputs, runs inference, checks evidence and reports
+  results. Intent review sees the conversation text from the active
+  session and the supplied drafts. Diff reviewers can inspect pinned
+  revisions. Neither can edit files or run shell commands.
 - **[Kagami](../../kagami/README.md)** owns offline source analysis. Kantei embeds it in memory
   without its CLI or disk caches. Trees, language bridges and source
   spans supply evidence, not a compiler's guarantee of reachability.
@@ -32,6 +34,8 @@ objects, local filters, checkpoints and the optional decision log.
 
 ## 3. Entry points
 
+- `intent` checks a plan, ADR or spec for material differences from the
+  user's request, including unrequested restrictions and omissions.
 - `plan` previews shard coverage and exclusions without inference.
 - `evidence` reports changed boundaries, newly dead symbols, structural
   matches and document diagnostics offline. A match is not necessarily
@@ -40,11 +44,18 @@ objects, local filters, checkpoints and the optional decision log.
 - `run` returns findings, coverage and a correctness verdict.
 - `doctor` checks the [host prerequisites](SPEC-0003-doctor-and-browser-ui.md) for inference.
 
-The first four accept Git refs, a staged or working-tree snapshot, or
-a unified patch. See the [CLI contract](CONTRACT-cli-and-output.md) for examples of report
-fields and exit codes.
+The four diff commands (`plan`, `evidence`, `challenge` and `run`) accept
+Git refs, a staged or working-tree snapshot, or a unified patch.
+See the [CLI contract](CONTRACT-cli-and-output.md) for inputs, report fields and exit codes.
 
 ## 4. Review pipeline
+
+`intent` runs a single [intent reviewer](../prompts/intent.md) without tools. It treats user
+messages as the source of requirements, not the planner’s summary. Kantei
+verifies quoted evidence against the original messages and drafts. A
+failed review or invalid citation cannot produce an aligned verdict.
+
+Diff review (`run`) uses a different pipeline:
 
 1. Pin the base and head. Build the diff and collect Kagami evidence.
    Read bounded repository rules from the head. Each model stage starts
@@ -70,6 +81,12 @@ fields and exit codes.
    reassessment and preserves new findings.
 
 ## 5. Evaluation
+
+For intent review, replay the conversation only up to the proposed
+decision. A later objection can establish a missed issue but must not
+be in the review input. Pair an assistant-added restriction with the
+same restriction explicitly requested by the user. Check attribution
+and whether the report identifies the unexpected outcome.
 
 Use pinned diffs to compare defect recall, false positives, valid and
 invalid source citations, reviewer disagreements and resulting code

@@ -19,7 +19,8 @@ mod types;
 use crate::backend::Backend;
 use crate::pipeline::challenge::{ChallengeReport, render_findings};
 use crate::pipeline::evidence::Evidence;
-use crate::pipeline::inference::ReviewArgs;
+use crate::pipeline::inference::{InferenceArgs, ReviewArgs};
+use crate::pipeline::intent::{IntentReport, IntentVerdict};
 use crate::pipeline::plan::{DiffOptions, ReviewPlan, TargetOptions};
 use crate::pipeline::{PreflightError, RunOptions};
 use crate::types::{ApproachMode, ReviewReport, Verdict};
@@ -31,7 +32,7 @@ use std::process::ExitCode;
 #[command(
     name = "kantei",
     version,
-    about = "Proof-gated, anti-bloat code review harness"
+    about = "Review plans against user intent and Git changes for defects"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -40,6 +41,22 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Compare drafts to the active session's requests before implementation
+    ///
+    /// Run in the planning session. Kantei reloads the conversation by ID
+    /// from Codex, Claude Code or Antigravity CLI. The provider receives
+    /// the session's user and assistant text and the complete drafts.
+    /// The reviewer has no tools. No Git repository or diff is needed.
+    Intent {
+        /// Draft plans, ADRs or specs. Use '-' once for stdin
+        #[arg(value_name = "DOCUMENT", required = true)]
+        documents: Vec<String>,
+        #[command(flatten)]
+        inference: InferenceArgs,
+        /// Output format for the intent review
+        #[arg(long, value_enum, default_value = "markdown")]
+        format: OutputFormat,
+    },
     /// Review a git diff range (base..head) read-only and emit a structured verdict
     Run(Box<RunArgs>),
     /// Assess the design only, without running a correctness review
@@ -141,6 +158,26 @@ enum OutputFormat {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Commands::Intent {
+            documents,
+            inference,
+            format,
+        } => match IntentReport::run(documents, inference).await {
+            Ok(report) => {
+                match format {
+                    OutputFormat::Json => {
+                        println!("{}", serde_json::to_string_pretty(&report).unwrap())
+                    }
+                    OutputFormat::Markdown => print!("{}", report.markdown()),
+                }
+                match report.verdict {
+                    IntentVerdict::Aligned => ExitCode::SUCCESS,
+                    IntentVerdict::Drift => ExitCode::from(1),
+                    IntentVerdict::Incomplete => ExitCode::from(3),
+                }
+            }
+            Err(e) => report_error(e),
+        },
         Commands::Doctor {
             format,
             repo,
