@@ -46,3 +46,26 @@ fn run(root: &Path, args: &[&str]) -> String {
 fn json(root: &Path, args: &[&str]) -> Value {
     serde_json::from_str(&run(root, &[&["--format", "json"][..], args].concat())).unwrap()
 }
+
+#[test]
+fn misspelled_languages_cannot_look_like_a_complete_search() {
+    let dir = project(&[("main.ts", "function unused() {}")]);
+    for cmd in [&["dead"][..], &["similar"], &["similar", "--reuse"]] {
+        for value in ["typsecript", "ts,typsecript"] {
+            let out = cli(dir.path())
+                .args(cmd)
+                .args(["--lang", value])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(2), "{cmd:?} {value}");
+            assert!(out.stdout.is_empty());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("--lang") && err.contains("typsecript"),
+                "{err}"
+            );
+        }
+    }
+    let valid = run(dir.path(), &["dead", "--lang", "rs, TypeScript"]);
+    assert!(valid.contains("unused"), "{valid}");
+}

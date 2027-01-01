@@ -140,6 +140,13 @@ impl From<CliConfidence> for Confidence {
     }
 }
 
+fn language_filter(value: &str) -> Result<HashSet<Language>, String> {
+    value
+        .split(',')
+        .map(|name| Language::parse(name).ok_or_else(|| format!("unknown language '{name}'")))
+        .collect()
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Check new findings on agent edits (reads one JSON hook event from stdin)
@@ -194,8 +201,8 @@ enum Commands {
         #[arg(long, value_enum, default_value = "prod")]
         scope: CliDeadScope,
         /// Comma-separated language filter (go,rust,ts,js,svelte,just,sh,md,php,swift)
-        #[arg(long)]
-        lang: Option<String>,
+        #[arg(long, value_parser = language_filter)]
+        lang: Option<HashSet<Language>>,
         /// Explicit allowlist path (defaults to .deadcode-allowlist if present)
         #[arg(long)]
         allowlist: Option<PathBuf>,
@@ -236,8 +243,8 @@ enum Commands {
         #[arg(long, requires = "reuse", value_name = "FILE")]
         draft: Option<String>,
         /// Comma-separated language filter (go,rust,ts,js,svelte,just,sh,md,php,swift)
-        #[arg(long)]
-        lang: Option<String>,
+        #[arg(long, value_parser = language_filter)]
+        lang: Option<HashSet<Language>>,
         /// Exclude Markdown prose sections and fenced code blocks
         #[arg(long)]
         no_docs: bool,
@@ -713,7 +720,7 @@ fn main() -> Result<()> {
         Commands::Dead {
             explain,
             scope,
-            lang,
+            lang: langs,
             allowlist,
             no_clusters,
             min_confidence,
@@ -725,11 +732,6 @@ fn main() -> Result<()> {
             // Index whole repo so callers outside --path still keep symbols alive
             let files = discover_files(&root, &extra_ignores, None)?;
             let t_walk = t0.elapsed();
-            let langs = lang.map(|l| {
-                l.split(',')
-                    .filter_map(Language::parse)
-                    .collect::<HashSet<_>>()
-            });
             let effective_kinds: DeadKinds = match kinds {
                 Some(k) => k.into(),
                 None => match langs.as_ref() {
@@ -803,7 +805,7 @@ fn main() -> Result<()> {
             reuse,
             uses,
             draft: _,
-            lang,
+            lang: langs,
             no_docs,
             no_tests,
             min_similarity,
@@ -818,11 +820,6 @@ fn main() -> Result<()> {
             // elsewhere, while still admitting vendored/third_party files explicitly selected by --path.
             let files = discover_files_with_focus(&root, &extra_ignores, Some(&resolved_paths))?;
             let t_walk = t0.elapsed();
-            let langs = lang.map(|l| {
-                l.split(',')
-                    .filter_map(Language::parse)
-                    .collect::<HashSet<_>>()
-            });
             let opts = SimilarOptions {
                 min_similarity: min_similarity.clamp(0.0, 1.0),
                 min_nodes,
