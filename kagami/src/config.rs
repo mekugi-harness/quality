@@ -115,16 +115,18 @@ impl KagamiConfig {
     }
 }
 
+/// Yield the source line and exact rule used by the reachability audit.
+pub fn allowlist_entries(content: &str) -> impl Iterator<Item = (usize, &str)> {
+    content.lines().enumerate().filter_map(|(i, line)| {
+        let rule = line.trim();
+        (!rule.is_empty() && !rule.starts_with('#')).then_some((i + 1, rule))
+    })
+}
+
 pub fn parse_allowlist(content: &str) -> HashSet<String> {
-    let mut set = HashSet::new();
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        set.insert(trimmed.to_string());
-    }
-    set
+    allowlist_entries(content)
+        .map(|(_, rule)| rule.to_owned())
+        .collect()
 }
 
 pub fn load_allowlist(root: &Path, explicit: Option<&Path>) -> HashSet<String> {

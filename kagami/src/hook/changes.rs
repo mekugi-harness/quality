@@ -4,20 +4,9 @@ use super::{Range, receipts::Receipt};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub(super) fn git(root: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .current_dir(root)
-        .args(["--literal-pathspecs", "--no-optional-locks"])
-        .args(args)
-        .output()
-        .ok()?;
-    out.status.success().then(|| {
-        String::from_utf8_lossy(&out.stdout)
-            .trim_end_matches('\n')
-            .to_string()
-    })
+    crate::git::text(root, args).ok()
 }
 
 pub(super) fn root(dir: &Path) -> Option<PathBuf> {

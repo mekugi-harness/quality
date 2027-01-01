@@ -76,6 +76,16 @@ pub struct Branch {
 
 impl QuerySnapshot {
     pub fn audit(&self, opts: &DeadOptions, read: impl Fn(&str) -> Option<String>) -> Audit {
+        self.audit_with_liveness(opts, read).0
+    }
+
+    /// Keep the reachability decision for every symbol, including roots and
+    /// excluded items. Absence from the dead report alone is not proof of life.
+    pub fn audit_with_liveness(
+        &self,
+        opts: &DeadOptions,
+        read: impl Fn(&str) -> Option<String>,
+    ) -> (Audit, Vec<bool>) {
         let graph = &self.graph;
         let reach = mark_snapshot(graph, &self.field_groups, opts, None);
         let report = snapshot_report(graph, &self.field_groups, opts, &reach);
@@ -131,7 +141,7 @@ impl QuerySnapshot {
         };
         let mut gaps = self.source_gaps().clone();
         let branches = self.inspect_guards(opts, &reach, read, &mut gaps.skipped);
-        Audit {
+        let audit = Audit {
             report,
             scope: opts.scope,
             cycles,
@@ -139,7 +149,10 @@ impl QuerySnapshot {
             orphan_files,
             branches,
             gaps,
-        }
+        };
+        let mut live = reach.live;
+        live.truncate(graph.symbols.len());
+        (audit, live)
     }
 
     fn inspect_guards(

@@ -345,6 +345,34 @@ fn second() {
             ("second", "A::run", 14),
         ]
     );
+
+    // The ordinary graph keeps the first edge. The query snapshot also
+    // retains repeated sites and can serve both targets in one batch.
+    use kagami::cache::QuerySnapshot;
+    use kagami::graph::blast::{BlastOptions, Direction};
+    use kagami::graph::impact::ImpactIndex;
+    let snap =
+        QuerySnapshot::from_indexed_sources(graph.extracts, [], &Default::default()).unwrap();
+    let options = BlastOptions {
+        depth: 1,
+        direction: Direction::Callers,
+        cross_lang: true,
+        include_env: false,
+        include_tests: true,
+        include_docs: true,
+    };
+    let mut index = ImpactIndex::new(&snap, &options, |path| {
+        (path == "main.rs").then(|| source.to_owned())
+    });
+    let a = index.analyze("main.rs", "A::run").unwrap();
+    let b = index.analyze("main.rs", "B::run").unwrap();
+    assert_eq!(a.consumers.len(), 2, "{a:?}");
+    assert_eq!(a.consumers[0].owner.symbol, "first");
+    assert_eq!(a.consumers[0].lines, [7, 8]);
+    assert_eq!(a.consumers[1].owner.symbol, "second");
+    assert_eq!(a.consumers[1].lines, [14]);
+    assert_eq!(b.consumers.len(), 1, "{b:?}");
+    assert_eq!(b.consumers[0].lines, [10]);
 }
 
 #[test]

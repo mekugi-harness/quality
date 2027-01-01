@@ -1,4 +1,5 @@
 use crate::graph::InterfaceImpl;
+use crate::lang::evidence::Facts;
 use crate::model::{
     Confidence, DocUnit, Edge, EdgeKind, FileDocRef, FileExtract, Language, Span, Symbol,
     UnresolvedDocLink,
@@ -11,12 +12,13 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const PARSER_VERSION: u32 = 135;
+pub const PARSER_VERSION: u32 = 140;
 
 const CACHE_MAGIC: &[u8; 8] = b"KAGAMI02";
 const MANIFEST_MAGIC: &[u8; 8] = b"KAGAMIM2";
 const GRAPH_MAGIC: &[u8; 8] = b"KAGAMIG3";
 const BLOB_MAGIC: &[u8; 8] = b"KAGAMIB1";
+const SOURCE_INDEX_MAGIC: &[u8; 8] = b"KAGAMIX1";
 const IR_MANIFEST_MAGIC: &[u8; 8] = b"KAGAMIN1";
 const IR_SIG_MAGIC: &[u8; 8] = b"KAGAMIS1";
 const HEADER_LEN: usize = 12; // 8-byte magic + 4-byte LE version
@@ -349,6 +351,8 @@ pub struct SourceGaps {
 pub(crate) struct SiteIndex {
     // Source syntax read lazily must still belong to the indexed graph.
     pub hashes: BTreeMap<String, String>,
+    // Only source-evidence queries need imports with no surviving edge.
+    pub script_modules: Option<HashMap<String, HashMap<String, String>>>,
     pub repeats: Vec<(u32, u32, Confidence)>,
     // One caller can use different contracts on a single declaration.
     pub extra_bridges: BTreeMap<u32, Vec<(u32, Confidence, String)>>,
@@ -913,6 +917,34 @@ impl CacheStore {
         Some(base.join(&key[..2]).join(format!("{}.bin", &key[..32])))
     }
 
+    fn source_index_path(&self, key: &[u8; 32]) -> Option<PathBuf> {
+        let name = blake3::Hash::from_bytes(*key).to_hex();
+        // Keep indexes under the same version, size and expiry policy as
+        // other content-addressed blobs, not the checkout's live manifest.
+        Some(
+            self.shared_blobs_dir
+                .as_ref()?
+                .join("indexes")
+                .join(format!("{name}.bin")),
+        )
+    }
+
+    /// Reuse a complete single-input index. Its owner supplies the schema
+    /// and a digest covering all source, path and configuration inputs.
+    pub fn load_source_index<T: serde::de::DeserializeOwned>(&self, key: &[u8; 32]) -> Option<T> {
+        let bytes = fs::read(self.source_index_path(key)?).ok()?;
+        let (saved, index): ([u8; 32], T) = Self::decode_framed(&bytes, SOURCE_INDEX_MAGIC)?;
+        (&saved == key).then_some(index)
+    }
+
+    pub fn save_source_index<T: Serialize>(&self, key: &[u8; 32], index: &T) {
+        if let Some(path) = self.source_index_path(key)
+            && let Some(bytes) = Self::encode_framed(&(key, index), SOURCE_INDEX_MAGIC)
+        {
+            self.write_shared(&path, &bytes);
+        }
+    }
+
     /// Load a content-addressed `FileExtract` shared across git worktrees under the same
     /// `git-common-dir`. Returns `None` on miss or when not inside a git repo.
     pub fn load_shared_blob(
@@ -921,6 +953,17 @@ impl CacheStore {
         lang: Language,
         blake3_hash: &str,
     ) -> Option<FileExtract> {
+        self.load_shared_evidence(rel_path, lang, blake3_hash)
+            .map(|(extract, _)| extract)
+    }
+
+    /// A graph-only query may have populated just the extract.
+    pub fn load_shared_evidence(
+        &self,
+        rel_path: &str,
+        lang: Language,
+        blake3_hash: &str,
+    ) -> Option<(FileExtract, Option<Facts>)> {
         let path = self.shared_blob_path(rel_path, lang, blake3_hash)?;
         let bytes = fs::read(&path).ok()?;
         if let Ok(meta) = fs::symlink_metadata(&path)
@@ -934,25 +977,34 @@ impl CacheStore {
         {
             let _ = file.set_modified(SystemTime::now());
         }
-        let extract: FileExtract = Self::decode_framed(&bytes, BLOB_MAGIC)?;
+        let (extract, facts): (FileExtract, Option<Facts>) =
+            Self::decode_framed(&bytes, BLOB_MAGIC)?;
         (extract.file == rel_path && extract.lang == lang && extract.blake3 == blake3_hash)
-            .then_some(extract)
+            .then_some((extract, facts))
     }
 
     /// Persist a content-addressed `FileExtract` into the cross-worktree shared blob pool.
     /// No-op if already present or not inside a git repo.
     pub fn save_shared_blob(&self, extract: &FileExtract) {
+        self.save_shared_evidence(extract, None);
+    }
+
+    /// Upgrade a graph-only blob without changing the public FileExtract.
+    pub fn save_shared_evidence(&self, extract: &FileExtract, facts: Option<&Facts>) {
         let Some(path) = self.shared_blob_path(&extract.file, extract.lang, &extract.blake3) else {
             return;
         };
-        if path.exists() {
+        if facts.is_none() && path.exists() {
             return;
         }
-        let Some(parent) = path.parent() else {
-            return;
-        };
-        if let Some(bytes) = Self::encode_framed(extract, BLOB_MAGIC) {
-            Self::write_atomic_in(parent, &path, &bytes);
+        if let Some(bytes) = Self::encode_framed(&(extract, facts), BLOB_MAGIC) {
+            self.write_shared(&path, &bytes);
+        }
+    }
+
+    fn write_shared(&self, path: &Path, bytes: &[u8]) {
+        if let Some(parent) = path.parent() {
+            Self::write_atomic_in(parent, path, bytes);
             if let (Some(repo_dir), Some(common_dir)) =
                 (self.shared_repo_dir.as_deref(), self.common_dir.as_deref())
             {

@@ -98,6 +98,21 @@ impl Default for DeadOptions {
 }
 
 impl DeadOptions {
+    /// Rule identities used both to keep a definition live and to locate
+    /// the original rule when explaining a change in its reachability.
+    pub fn matching_rules<'a>(&'a self, sym: &'a Symbol) -> impl Iterator<Item = &'a str> {
+        let keys = [&sym.name, &sym.qualified_name, &sym.file];
+        keys.into_iter()
+            .enumerate()
+            .filter(move |&(i, key)| !keys[..i].contains(&key))
+            .filter_map(|(_, key)| self.allowlist.get(key))
+            .chain(
+                std::iter::once_with(|| self.allowlist.get(&format!("{}:{}", sym.file, sym.name)))
+                    .flatten(),
+            )
+            .map(String::as_str)
+    }
+
     pub fn matches_path(&self, path: &str) -> bool {
         matches_path_scope(path, self.path_filter.as_ref(), self.exact_paths.as_ref())
     }
@@ -182,14 +197,7 @@ fn root_reason(sym: &Symbol, opts: &DeadOptions) -> Option<&'static str> {
         Some("virtual")
     } else if sym.is_generated && sym.lang != Language::Markdown {
         Some("generated")
-    } else if !opts.allowlist.is_empty()
-        && (opts.allowlist.contains(&sym.name)
-            || opts.allowlist.contains(&sym.qualified_name)
-            || opts.allowlist.contains(&sym.file)
-            || opts
-                .allowlist
-                .contains(&format!("{}:{}", sym.file, sym.name)))
-    {
+    } else if !opts.allowlist.is_empty() && opts.matching_rules(sym).next().is_some() {
         Some("allowlist")
     } else {
         None

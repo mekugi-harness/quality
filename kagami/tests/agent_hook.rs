@@ -4,16 +4,10 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
-fn isolated(bin: &str) -> Command {
-    let mut cmd = Command::new(bin);
-    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("KAGAMI_BIN")
-        .env_remove("TOGI_BIN");
-    cmd
-}
+mod support;
+use support::isolated;
 
 fn event(dir: &Path, root: &Path, kind: &str) -> Option<Value> {
     let payload = json!({"hook_event_name":kind,"session_id":"check","cwd":root,

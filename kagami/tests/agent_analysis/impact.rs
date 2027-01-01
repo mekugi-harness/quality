@@ -1391,6 +1391,11 @@ fn path_alias(c: &redis_api::Client) { c.get(); }
 fn local(c: &crate::local::Client) { c.get(); }
 fn maker() { Client::new().get(); }
 fn inner() { redis::Client::new().get(); }
+mod child {
+    use super::*;
+    fn inherited(c: &Client) { c.get(); }
+    fn factory() { Remote::new().get(); }
+}
 fn make_local() { crate::local::Client::new().get(); }
 "#,
         ),
@@ -1476,6 +1481,198 @@ fn private_method_guesses_respect_external_mod_boundaries() {
     assert_eq!(sites[0]["owner"]["symbol"], "inside");
     assert_eq!(view["unresolved"], serde_json::json!([]));
     assert_eq!(sites[0]["confidence"], "heuristic");
+}
+
+#[test]
+fn inline_modules_only_inherit_parent_type_imports_via_super() {
+    let dir = project(&[(
+        "src/lib.rs",
+        r#"mod custom {
+    pub struct String;
+    impl String { pub fn len(&self) -> usize { 1 } }
+}
+use custom::String;
+fn valid(x: String){ x.len(); }
+mod child { fn builtin(y: String){ y.len(); } }
+mod imp { use std::string::String; fn named(y: String){ y.len(); } }
+mod glob { use super::*; fn inherited(z: String){ z.len(); } }
+mod another { use super::String; fn imported(z: String){ z.len(); } }
+"#,
+    )]);
+    let report = json(dir.path(), &["blast-radius", "src/lib.rs", "String::len"]);
+    let names: Vec<_> = report["consumers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["owner"]["symbol"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["valid", "inherited", "imported"], "{report}");
+}
+
+#[test]
+fn glob_imports_of_external_bindings_are_not_local_consumers() {
+    let dir = project(&[
+        (
+            "src/lib.rs",
+            r#"use external_dep::{Config, show};
+mod env;
+#[path = "cases.rs"]
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod local {
+    use super::*;
+    #[test]
+    fn inline() { show(Config::DEFAULT); }
+}
+"#,
+        ),
+        (
+            "src/env.rs",
+            "pub type Config = u32;\npub fn show(_: Config) {}",
+        ),
+        (
+            "src/cases.rs",
+            r#"use super::*;
+#[test]
+fn inherited() { show(Config::DEFAULT); }
+#[test]
+fn explicit() { crate::env::show(crate::env::Config::MAX); }
+#[path = "more.rs"]
+mod more;
+"#,
+        ),
+        (
+            "src/more.rs",
+            "use crate::*;\n#[test]\nfn by_crate() { show(Config::DEFAULT); }",
+        ),
+    ]);
+    for name in ["Config", "show"] {
+        let view = json(
+            dir.path(),
+            &[
+                "blast-radius",
+                "src/env.rs",
+                name,
+                "--depth",
+                "1",
+                "--direction",
+                "callers",
+            ],
+        );
+        let callers: Vec<_> = view["consumers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["owner"]["file"] != "src/env.rs")
+            .map(|s| s["owner"]["symbol"].as_str().unwrap())
+            .collect();
+        assert_eq!(callers, ["explicit"], "{view}");
+    }
+}
+
+#[test]
+fn rust_parent_imports_are_visible_to_descendants_but_not_siblings() {
+    let dir = project(&[
+        ("src/lib.rs", "mod parent; mod other;"),
+        (
+            "src/parent/mod.rs",
+            r#"mod events;
+use events::{Record as Pending, check};
+mod child;
+mod wild;
+mod nested { use super::{Pending, check}; fn inline(p: Pending) { check(p); } }
+"#,
+        ),
+        (
+            "src/parent/events.rs",
+            "pub struct Record;\npub fn check(p: Record) {}",
+        ),
+        (
+            "src/parent/child.rs",
+            "use super::{Pending, check}; fn child(p: Pending) { check(p); }",
+        ),
+        (
+            "src/parent/wild.rs",
+            "use super::*; fn wild(p: Pending) { check(p); }",
+        ),
+        (
+            "src/other.rs",
+            "use crate::parent::{Pending, check}; fn outside(p: Pending) { check(p); }",
+        ),
+    ]);
+    for name in ["Record", "check"] {
+        let view = json(
+            dir.path(),
+            &[
+                "blast-radius",
+                "src/parent/events.rs",
+                name,
+                "--direction",
+                "callers",
+                "--depth",
+                "1",
+            ],
+        );
+        let callers = view["consumers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["owner"]["symbol"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        for needed in ["child", "wild", "inline"] {
+            assert!(callers.contains(&needed), "{needed}: {view}");
+        }
+        assert!(!callers.contains(&"outside"), "{view}");
+    }
+}
+
+#[test]
+fn rooted_registration_is_not_shadowed_by_an_import_from_the_parent() {
+    let dir = project(&[
+        ("src/lib.rs", "mod plugins;\npub fn install() {}\n"),
+        (
+            "src/plugins.rs",
+            "pub fn install() {}\n#[cfg(test)] #[path=\"plugin_tests.rs\"] mod tests;\n",
+        ),
+        (
+            "src/plugin_tests.rs",
+            "use super::*;\nfn root() { crate::install(); }\nfn local() { install(); }\nfn parent() { super::install(); }",
+        ),
+        (
+            "src/main.rs",
+            "fn install() {}\nfn main() { crate::install(); }",
+        ),
+        ("other/src/lib.rs", "pub fn install() {}\n"),
+    ]);
+    let reports = json(
+        dir.path(),
+        &[
+            "blast-radius",
+            "--target",
+            "src/lib.rs",
+            "install",
+            "--target",
+            "src/plugins.rs",
+            "install",
+            "--target",
+            "other/src/lib.rs",
+            "install",
+            "--direction",
+            "callers",
+        ],
+    );
+    let callers = |idx: usize| {
+        reports[idx]["consumers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|site| site["owner"]["symbol"].as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(callers(0), ["root"].into(), "{reports}");
+    assert_eq!(callers(1), ["parent", "local"].into(), "{reports}");
+    assert!(callers(2).is_empty(), "{reports}");
 }
 
 #[test]

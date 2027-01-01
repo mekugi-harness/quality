@@ -451,19 +451,7 @@ fn role(node: Node<'_>, src: &str, target: &Symbol) -> Option<Use> {
             .and_then(|p| p.child_by_field_name("function"))
         {
             let target = node_text(function, src);
-            let short = target.rsplit(['.', ':']).next()?.to_ascii_lowercase();
-            if matches!(
-                short.as_str(),
-                "register"
-                    | "route"
-                    | "on"
-                    | "handle"
-                    | "handlefunc"
-                    | "add_handler"
-                    | "add_route"
-                    | "addeventlistener"
-            ) || short.starts_with("register_")
-            {
+            if is_registrar(target) {
                 return Some(Use::Registration(target.to_owned()));
             }
         }
@@ -479,4 +467,23 @@ fn role(node: Node<'_>, src: &str, target: &Symbol) -> Option<Use> {
         return None;
     }
     Some(Use::Reference)
+}
+
+pub(super) fn is_registrar(target: &str) -> bool {
+    let short = target
+        .rsplit(['.', ':'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        short.as_str(),
+        "register"
+            | "route"
+            | "on"
+            | "handle"
+            | "handlefunc"
+            | "add_handler"
+            | "add_route"
+            | "addeventlistener"
+    ) || short.starts_with("register_")
 }

@@ -1650,7 +1650,8 @@ fn passes_code_shaped_gate(ident: &str, has_parens: bool) -> bool {
     has_upper && has_lower
 }
 
-fn parse_line_fragment(frag: &str) -> Option<(usize, usize)> {
+/// Parse a source link's L12 or L12-L20 fragment. Check bounds separately.
+pub fn parse_line_fragment(frag: &str) -> Option<(usize, usize)> {
     let rest = frag.strip_prefix('L')?;
     if let Some((a, b)) = rest.split_once("-L") {
         let start = a.parse::<usize>().ok()?;
@@ -1725,7 +1726,8 @@ fn resolve_doc_or_repo_path(current_file: &str, raw: &str, known_files: &HashSet
     lexical
 }
 
-pub(crate) fn resolve_lexical_path(current_file: &str, target: &str) -> String {
+/// Resolve a documentation target relative to its containing source.
+pub fn resolve_lexical_path(current_file: &str, target: &str) -> String {
     let target_norm = target.replace('\\', "/");
     let mut parts: Vec<&str> = if target_norm.starts_with('/') {
         Vec::new()

@@ -5,6 +5,7 @@ pub mod impact;
 pub mod markdown;
 pub mod reuse;
 mod rust_index;
+pub mod sources;
 mod tsconfig;
 
 use crate::cache::{
@@ -277,7 +278,8 @@ enum BuildKind {
     IrSignatures,
 }
 
-fn source_hash(lang: Language, bytes: &[u8], md_fp: &[u8]) -> String {
+/// Content key for one extract, including the Markdown dialect when relevant.
+pub fn source_hash(lang: Language, bytes: &[u8], md_fp: &[u8]) -> String {
     if lang != Language::Markdown {
         return blake3::hash(bytes).to_hex().to_string();
     }
@@ -356,7 +358,11 @@ fn load_extracts(
             }
             let mut gap = None;
             let extract = store
-                .and_then(|s| s.load_shared_blob(&df.rel_path, df.lang, &hash))
+                .and_then(|s| s.load_shared_evidence(&df.rel_path, df.lang, &hash))
+                .map(|(extract, facts)| {
+                    gap = facts.and_then(|f| f.recovery_line);
+                    extract
+                })
                 .or_else(|| {
                     let src = std::str::from_utf8(&bytes).ok()?;
                     let (extract, recovery) = lang::extract_observing(
@@ -1015,47 +1021,7 @@ impl CodeGraph {
         let md_roots = opts.markdown.build_roots_globset()?;
         let md_fp = opts.markdown.fingerprint_bytes();
 
-        let mut merged_manifests: HashMap<String, String> =
-            HashMap::with_capacity(opts.cargo_manifests.len());
-        for (rel, content) in &opts.cargo_manifests {
-            merged_manifests.insert(normalize_rel_path(rel), content.clone());
-        }
-        let mut virtual_text_files: HashMap<String, String> = HashMap::new();
-
-        let mut virtual_paths: HashSet<String> = HashSet::with_capacity(
-            sources.len() + merged_manifests.len() + opts.known_paths.map_or(0, HashSet::len),
-        );
-        let mut virtual_files: HashSet<String> = HashSet::with_capacity(
-            sources.len() + merged_manifests.len() + opts.known_paths.map_or(0, HashSet::len),
-        );
-        let mut insert_virtual_path = |raw: &str| {
-            let norm = normalize_rel_path(raw);
-            let is_explicit_dir = norm.ends_with('/');
-            let trimmed = norm.trim_end_matches('/');
-            if trimmed.is_empty() {
-                return;
-            }
-            if !is_explicit_dir {
-                virtual_files.insert(trimmed.to_string());
-            }
-            virtual_paths.insert(trimmed.to_string());
-            let mut parent = trimmed;
-            while let Some((dir, _)) = parent.rsplit_once('/') {
-                if !virtual_paths.insert(dir.to_string()) {
-                    break;
-                }
-                parent = dir;
-            }
-        };
-
-        for rel in merged_manifests.keys() {
-            insert_virtual_path(rel);
-        }
-        if let Some(known) = opts.known_paths {
-            for rel in known {
-                insert_virtual_path(rel);
-            }
-        }
+        let mut tree = sources::VirtualTree::new(opts, sources.len());
 
         struct WorkItem<'b> {
             rel_path: String,
@@ -1073,26 +1039,8 @@ impl CodeGraph {
             if trimmed.is_empty() {
                 continue;
             }
-            insert_virtual_path(trimmed);
             let raw_bytes = bytes.as_ref();
-            if (trimmed == "Cargo.toml" || trimmed.ends_with("/Cargo.toml"))
-                && !merged_manifests.contains_key(trimmed)
-                && let Ok(text) = std::str::from_utf8(raw_bytes)
-            {
-                merged_manifests.insert(trimmed.to_string(), text.to_string());
-            }
-            if (trimmed == "go.mod" || trimmed.ends_with("/go.mod"))
-                && !virtual_text_files.contains_key(trimmed)
-                && let Ok(text) = std::str::from_utf8(raw_bytes)
-            {
-                virtual_text_files.insert(trimmed.to_string(), text.to_string());
-            }
-            if (trimmed.ends_with(".json") || trimmed.ends_with(".jsonc"))
-                && !virtual_text_files.contains_key(trimmed)
-                && let Ok(text) = std::str::from_utf8(raw_bytes)
-            {
-                virtual_text_files.insert(trimmed.to_string(), text.to_string());
-            }
+            tree.insert(trimmed, raw_bytes);
             if let Some(ignores) = opts.extra_ignores
                 && ignores.is_match(trimmed)
             {
@@ -1161,24 +1109,10 @@ impl CodeGraph {
             return Err(CancelledError.into());
         }
 
-        let crate_roots = discover_cargo_crates_from_manifests(&merged_manifests, &extracts);
-        let mut index = Self::from_extracts_internal(
-            extracts,
-            crate_roots,
-            PathExistence::Virtual {
-                paths: &virtual_paths,
-                files: &virtual_files,
-                text_files: &virtual_text_files,
-            },
-            md_roots.as_ref(),
-            control,
-            None,
-            None,
-        )?;
+        let mut index = tree.resolve(extracts, md_roots.as_ref(), control, None, None)?;
         if let Some(tp) = opts.test_paths {
             index.graph.apply_test_paths(tp);
         }
-        index.cargo = merged_manifests;
         index.skipped = skipped;
         Ok((index, by_file))
     }
@@ -1248,6 +1182,23 @@ impl CodeGraph {
         let t0 = std::time::Instant::now();
         let mut rust_modules =
             rust_index::propagate_rust_cfg_test_modules(&mut extracts, &crate_roots);
+        if let Some(sites) = sites.as_deref_mut() {
+            for ext in &mut extracts {
+                if !ext.is_generated
+                    && ext
+                        .ir_funcs
+                        .iter()
+                        .any(|f| crate::lang::guards::candidate(&f.body))
+                {
+                    sites.guard_files.push(ext.file.clone());
+                }
+                // Compact queries keep only guard eligibility. Release IR
+                // before allocating resolution indexes and edges.
+                if field_groups.is_some() {
+                    ext.ir_funcs = Vec::new();
+                }
+            }
+        }
         let total_syms: usize = extracts.iter().map(|e| e.symbols.len()).sum();
         let mut symbols: HashMap<String, Symbol> = HashMap::with_capacity(total_syms);
         let mut known_files: HashSet<&str> = HashSet::with_capacity(extracts.len());

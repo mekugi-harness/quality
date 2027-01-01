@@ -5,7 +5,8 @@ use globset::GlobSet;
 use ignore::WalkBuilder;
 use std::path::{Path, PathBuf};
 
-const META_DIRS: &[&str] = &[
+/// Directory components excluded from traversal, including virtual trees.
+pub const META_DIRS: &[&str] = &[
     ".git",
     ".svn",
     ".hg",

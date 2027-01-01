@@ -6,10 +6,14 @@ use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
 
+mod support;
+use support::isolated;
 #[path = "agent_analysis/dead.rs"]
 mod dead;
 #[path = "agent_analysis/impact.rs"]
 mod impact;
+#[path = "agent_analysis/leftovers.rs"]
+mod leftovers;
 #[path = "agent_analysis/reuse.rs"]
 mod reuse;
 
@@ -24,12 +28,8 @@ fn project(files: &[(&str, &str)]) -> TempDir {
 }
 
 fn cli(root: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kagami"));
-    cmd.current_dir(root)
-        .args(["--cache-dir", ".kagami"])
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_COUNT", "0");
+    let mut cmd = isolated(env!("CARGO_BIN_EXE_kagami"));
+    cmd.current_dir(root).args(["--cache-dir", ".kagami"]);
     cmd
 }
 

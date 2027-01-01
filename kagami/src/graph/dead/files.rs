@@ -2,7 +2,7 @@
 //! side-effect import, external mod, or embed can own an entire file.
 use super::super::{join_rel_path, resolve_ts_module_file_for_file, tsconfig::TsConfigIndex};
 use crate::cache::SiteIndex;
-use crate::lang::{guards, ts_js};
+use crate::lang::ts_js;
 use crate::model::{FileExtract, Language};
 use rustc_hash::FxHashSet;
 use std::collections::{HashMap, HashSet};
@@ -20,17 +20,21 @@ pub(in crate::graph) fn index_files(
     let mut embeds = globset::GlobSetBuilder::new();
     for ext in extracts {
         let dir = ext.file.rsplit_once('/').map_or("", |(d, _)| d);
-        if !ext.is_generated && ext.ir_funcs.iter().any(|f| guards::candidate(&f.body)) {
-            sites.guard_files.push(ext.file.clone());
-        }
         match ext.lang {
             Language::TypeScript | Language::JavaScript | Language::Svelte => {
                 for spec in &ext.imports {
-                    let base = ts_js::resolve_relative_path(&ext.file, spec)
-                        .unwrap_or_else(|| format!("mod:{spec}"));
+                    let Some(base) = ts_js::resolve_ts_import_qualifier(&ext.file, spec) else {
+                        continue;
+                    };
                     if let Some(target) =
                         resolve_ts_module_file_for_file(&ext.file, &base, files, ts)
                     {
+                        if let Some(modules) = &mut sites.script_modules {
+                            modules
+                                .entry(ext.file.clone())
+                                .or_default()
+                                .insert(base, target.clone());
+                        }
                         owned.insert(target);
                     }
                 }

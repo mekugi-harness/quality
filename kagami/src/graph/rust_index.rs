@@ -17,7 +17,36 @@ enum RustSymFilter {
     TypesAndConsts,
 }
 
+// A test caller can see test-only definitions and re-exports. Keep that
+// selection through every module traversal, not just same-file lookup.
+#[derive(Clone, Copy)]
+struct ModuleFilter<'a> {
+    kind: RustSymFilter,
+    test: bool,
+    file: &'a str,
+    scope: &'a str,
+}
+
+impl ModuleFilter<'_> {
+    fn matches(self, sym: &Symbol) -> bool {
+        self.kind.matches(sym.kind) && (!sym.is_test || self.test)
+    }
+
+    fn includes(self, item: &RustUseItem, scope: &str, private: bool) -> bool {
+        (item.is_pub || private) && item.mod_scope == scope && (!item.is_test || self.test)
+    }
+}
+
 impl RustSymFilter {
+    fn for_caller<'a>(self, file: &'a str, scope: &'a str, test: bool) -> ModuleFilter<'a> {
+        ModuleFilter {
+            kind: self,
+            test,
+            file,
+            scope,
+        }
+    }
+
     fn matches(self, kind: SymbolKind) -> bool {
         let is_type = matches!(
             kind,
@@ -718,6 +747,7 @@ type AssociatedValues<'a> = FxHashMap<String, FxHashMap<&'a str, Vec<&'a Symbol>
 
 pub struct RustTypeIndex<'a> {
     module_ancestors: FxHashMap<&'a str, FxHashSet<String>>,
+    module_parents: FxHashMap<String, Vec<String>>,
     trait_method_ids: HashSet<&'a str>,
     crate_local_methods: FxHashSet<String>,
     file_imports: FxHashMap<&'a str, &'a [String]>,
@@ -732,7 +762,6 @@ pub struct RustTypeIndex<'a> {
     file_inline_scopes: FxHashMap<&'a str, FxHashSet<&'a str>>,
     cfg_gated_ids: FxHashSet<String>,
     file_non_method_syms: FxHashMap<(&'a str, &'a str), Vec<String>>,
-    file_pub_uses_by_local: FxHashMap<(&'a str, &'a str), Vec<&'a RustUseItem>>,
     file_uses_by_local: FxHashMap<(&'a str, &'a str), Vec<&'a RustUseItem>>,
     file_mod_paths: FxHashMap<(&'a str, &'a str), Vec<String>>,
     mod_path_names: FxHashSet<&'a str>,
@@ -887,8 +916,6 @@ impl<'a> RustTypeIndex<'a> {
         let mut cfg_gated_ids: FxHashSet<String> = FxHashSet::default();
         let mut file_non_method_syms: FxHashMap<(&'a str, &'a str), Vec<String>> =
             FxHashMap::default();
-        let mut file_pub_uses_by_local: FxHashMap<(&'a str, &'a str), Vec<&'a RustUseItem>> =
-            FxHashMap::default();
         let mut file_uses_by_local: FxHashMap<(&'a str, &'a str), Vec<&'a RustUseItem>> =
             FxHashMap::default();
         let mut macro_defs_by_file: FxHashMap<(&'a str, &'a str), Vec<&'a str>> =
@@ -947,12 +974,6 @@ impl<'a> RustTypeIndex<'a> {
                     .entry((ext.file.as_str(), u.local_name.as_str()))
                     .or_default()
                     .push(u);
-                if u.is_pub && !u.is_test && u.mod_scope.is_empty() {
-                    file_pub_uses_by_local
-                        .entry((ext.file.as_str(), u.local_name.as_str()))
-                        .or_default()
-                        .push(u);
-                }
             }
             for (mname, gen_items) in &ext.rust_macro_defs {
                 let f_ent = macro_defs_by_file
@@ -1203,6 +1224,7 @@ impl<'a> RustTypeIndex<'a> {
                 .filter(|file| modules.parents.contains_key(**file))
                 .map(|&file| (file, modules.ancestors([file])))
                 .collect(),
+            module_parents: modules.parents,
             trait_method_ids,
             crate_local_methods: FxHashSet::default(),
             file_imports,
@@ -1217,7 +1239,6 @@ impl<'a> RustTypeIndex<'a> {
             file_inline_scopes,
             cfg_gated_ids,
             file_non_method_syms,
-            file_pub_uses_by_local,
             file_uses_by_local,
             file_mod_paths,
             mod_path_names,
@@ -1631,7 +1652,11 @@ impl<'a> RustTypeIndex<'a> {
                                 owner_file,
                                 &expanded,
                                 short_name,
-                                RustSymFilter::TypesOnly,
+                                RustSymFilter::TypesOnly.for_caller(
+                                    owner_file,
+                                    caller_scope,
+                                    caller_is_test,
+                                ),
                                 symbols,
                                 0,
                                 &mut visited,
@@ -1648,7 +1673,7 @@ impl<'a> RustTypeIndex<'a> {
                     owner_file,
                     &inline_import_path(caller_scope, mod_qual),
                     short_name,
-                    RustSymFilter::TypesOnly,
+                    RustSymFilter::TypesOnly.for_caller(owner_file, caller_scope, caller_is_test),
                     symbols,
                     0,
                     &mut visited,
@@ -1704,13 +1729,12 @@ impl<'a> RustTypeIndex<'a> {
             return ids.clone();
         }
         // Explicit `use` (and glob `use super::*;`) imports MUST take precedence over crate-wide fallback.
-        let imported = self.resolve_imported_types_in_scope_depth(
+        let imported = self.resolve_imported_types_in_scope(
             owner_file,
             type_name,
             caller_scope,
-            true,
+            caller_is_test,
             symbols,
-            0,
         );
         if let Some(ids) = local {
             let mut candidates = ids.clone();
@@ -1788,163 +1812,65 @@ impl<'a> RustTypeIndex<'a> {
         owner_file: &str,
         type_name: &str,
         caller_scope: &str,
-        include_root_uses: bool,
         symbols: &HashMap<String, Symbol>,
     ) -> Option<String> {
-        let mut ids = self.resolve_imported_types_in_scope_depth(
+        let mut ids = self.resolve_imported_types_in_scope(
             owner_file,
             type_name,
             caller_scope,
-            include_root_uses,
+            false,
             symbols,
-            0,
         );
         if ids.len() == 1 { ids.pop() } else { None }
     }
 
-    fn resolve_imported_types_in_scope_depth(
+    fn resolve_imported_types_in_scope(
         &self,
         owner_file: &str,
         type_name: &str,
         caller_scope: &str,
-        include_root_uses: bool,
+        caller_is_test: bool,
         symbols: &HashMap<String, Symbol>,
-        depth: usize,
     ) -> Vec<String> {
-        if depth > 4 {
-            return Vec::new();
-        }
-        let mut scoped_resolved: Vec<String> = Vec::new();
-        let mut root_resolved: Vec<String> = Vec::new();
-        if let Some(uses) = self.file_uses_by_local.get(&(owner_file, type_name)) {
-            for u in uses {
-                let is_exact = u.mod_scope == caller_scope;
-                let is_root_fallback =
-                    include_root_uses && !caller_scope.is_empty() && u.mod_scope.is_empty();
-                if !u.is_test
-                    && (is_exact || is_root_fallback)
-                    && let Some((mod_path, target_sym)) = u.target_path.rsplit_once("::")
-                {
-                    let bucket = if is_exact {
-                        &mut scoped_resolved
-                    } else {
-                        &mut root_resolved
-                    };
-                    if mod_path == "super" && !u.mod_scope.is_empty() {
-                        let parent_scope =
-                            u.mod_scope.rsplit_once("::").map(|(p, _)| p).unwrap_or("");
-                        if let Some(ids) = self.file_non_method_syms.get(&(owner_file, target_sym))
-                        {
-                            let hits: Vec<&String> = ids
-                                .iter()
-                                .filter(|id| {
-                                    self.symbol_mod_scopes
-                                        .get(id.as_str())
-                                        .map(String::as_str)
-                                        .unwrap_or("")
-                                        == parent_scope
-                                        && symbols.get(*id).is_some_and(|s| {
-                                            !s.is_test
-                                                && matches!(
-                                                    s.kind,
-                                                    SymbolKind::Struct
-                                                        | SymbolKind::Enum
-                                                        | SymbolKind::Type
-                                                        | SymbolKind::Trait
-                                                )
-                                        })
-                                })
-                                .collect();
-                            if !hits.is_empty() && hits.len() <= 4 {
-                                for h in hits {
-                                    push_unique(bucket, h.clone());
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                    let mut hits = Vec::new();
-                    let mut visited = HashSet::new();
-                    self.resolve_mod_path_into(
-                        owner_file,
-                        &inline_import_path(&u.mod_scope, mod_path),
-                        target_sym,
-                        RustSymFilter::TypesOnly,
-                        symbols,
-                        0,
-                        &mut visited,
-                        &mut hits,
-                    );
-                    if !hits.is_empty() && hits.len() <= 4 {
-                        for h in hits {
-                            push_unique(bucket, h);
-                        }
-                    }
-                }
+        // A parent's imports are not part of an inline module's scope.
+        // Explicit super paths and globs traverse that parent below.
+        let filter = RustSymFilter::TypesOnly.for_caller(owner_file, caller_scope, caller_is_test);
+        for lookup in [type_name, "*"] {
+            let Some(uses) = self.file_uses_by_local.get(&(owner_file, lookup)) else {
+                continue;
+            };
+            let mut ids = Vec::new();
+            let mut declared = false;
+            for u in uses
+                .iter()
+                .filter(|u| filter.includes(u, caller_scope, true))
+            {
+                declared = true;
+                let (module, name) = if lookup == "*" {
+                    (u.target_path.as_str(), type_name)
+                } else if let Some(pair) = u.target_path.rsplit_once("::") {
+                    pair
+                } else {
+                    continue;
+                };
+                self.resolve_mod_path_into(
+                    owner_file,
+                    &inline_import_path(caller_scope, module),
+                    name,
+                    filter,
+                    symbols,
+                    0,
+                    &mut HashSet::new(),
+                    &mut ids,
+                );
+            }
+            // A named import shadows any glob, including when its target
+            // is an unindexed external dependency.
+            if declared {
+                return if ids.len() <= 4 { ids } else { Vec::new() };
             }
         }
-        if scoped_resolved.is_empty()
-            && root_resolved.is_empty()
-            && let Some(glob_uses) = self.file_uses_by_local.get(&(owner_file, "*"))
-        {
-            for u in glob_uses {
-                let is_exact = u.mod_scope == caller_scope;
-                let is_root_fallback =
-                    include_root_uses && !caller_scope.is_empty() && u.mod_scope.is_empty();
-                if !u.is_test && (is_exact || is_root_fallback) {
-                    let bucket = if is_exact {
-                        &mut scoped_resolved
-                    } else {
-                        &mut root_resolved
-                    };
-                    let mut hits = Vec::new();
-                    let mut visited = HashSet::new();
-                    self.resolve_mod_path_into(
-                        owner_file,
-                        &inline_import_path(&u.mod_scope, &u.target_path),
-                        type_name,
-                        RustSymFilter::TypesOnly,
-                        symbols,
-                        0,
-                        &mut visited,
-                        &mut hits,
-                    );
-                    // Also follow private `use ... as TypeAlias;` inherited from a parent module via `use super::*;`
-                    if hits.is_empty() && u.target_path == "super" {
-                        for mf in self.resolve_module_files(owner_file, "super").iter() {
-                            if mf != owner_file {
-                                for id in self.resolve_imported_types_in_scope_depth(
-                                    mf,
-                                    type_name,
-                                    "",
-                                    false,
-                                    symbols,
-                                    depth + 1,
-                                ) {
-                                    push_unique(&mut hits, id);
-                                }
-                            }
-                        }
-                    }
-                    if !hits.is_empty() && hits.len() <= 4 {
-                        for h in hits {
-                            push_unique(bucket, h);
-                        }
-                    }
-                }
-            }
-        }
-        if !scoped_resolved.is_empty() {
-            if scoped_resolved.len() <= 4 {
-                scoped_resolved
-            } else {
-                Vec::new()
-            }
-        } else if root_resolved.len() <= 4 {
-            root_resolved
-        } else {
-            Vec::new()
-        }
+        Vec::new()
     }
 
     fn unwrap_type_alias(
@@ -2048,8 +1974,7 @@ impl<'a> RustTypeIndex<'a> {
         if let Some(id) = self.traits_by_file_name.get(&(owner_file, trait_name)) {
             return Some(id.clone());
         }
-        if let Some(id) =
-            self.resolve_imported_type_in_scope(owner_file, trait_name, "", true, symbols)
+        if let Some(id) = self.resolve_imported_type_in_scope(owner_file, trait_name, "", symbols)
             && symbols
                 .get(&id)
                 .is_some_and(|s| s.kind == SymbolKind::Trait)
@@ -2320,10 +2245,51 @@ impl<'a> RustTypeIndex<'a> {
         let is_dir_mod = matches!(file_name, "lib.rs" | "mod.rs" | "main.rs");
 
         if first == "crate" {
+            if segs.len() == 1 {
+                // A library and binary can share a source directory.
+                // Prefer the actual declaring crate, including #[path]
+                // modules and integration tests with their own roots.
+                let is_root = |file: &str| {
+                    is_rust_crate_root_file(file, &self.target_roots, &self.target_root_dirs)
+                };
+                if let Some(owners) = self.module_ancestors.get(base_file) {
+                    out.extend(owners.iter().filter(|file| is_root(file)).cloned());
+                    out.sort_unstable();
+                } else if is_root(base_file) {
+                    out.push(base_file.to_owned());
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
             if let Some(root) = self.file_to_crate_root.get(base_file) {
                 self.push_module_candidates(root, &segs[1..], &mut out);
             }
         } else if first == "super" {
+            // A #[path] child can live anywhere. Its parent and siblings
+            // are determined by mod declarations, not its directory.
+            if let Some(parents) = self.module_parents.get(base_file) {
+                for parent in parents {
+                    if segs.len() == 1 {
+                        push_unique(&mut out, parent.clone());
+                    } else {
+                        for child in self.resolve_module_files_depth(parent, &segs[1..], depth + 1)
+                        {
+                            if segs[1] == "super"
+                                || self
+                                    .module_ancestors
+                                    .get(child.as_str())
+                                    .is_some_and(|owners| owners.contains(parent))
+                            {
+                                push_unique(&mut out, child);
+                            }
+                        }
+                    }
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
             let mut super_count = 0usize;
             while segs.get(super_count) == Some(&"super") {
                 super_count += 1;
@@ -2445,7 +2411,7 @@ impl<'a> RustTypeIndex<'a> {
         mod_file: &str,
         inline_scope: &str,
         sym_name: &str,
-        filter: RustSymFilter,
+        filter: ModuleFilter<'_>,
         symbols: &HashMap<String, Symbol>,
         depth: usize,
         visited: &mut HashSet<(String, String)>,
@@ -2470,9 +2436,7 @@ impl<'a> RustTypeIndex<'a> {
                     .map(String::as_str)
                     .unwrap_or("")
                     == inline_scope
-                    && symbols
-                        .get(id)
-                        .is_some_and(|s| !s.is_test && filter.matches(s.kind))
+                    && symbols.get(id).is_some_and(|s| filter.matches(s))
                 {
                     push_unique(&mut direct_hits, id.clone());
                 }
@@ -2488,6 +2452,12 @@ impl<'a> RustTypeIndex<'a> {
         if had_direct_hits && !any_cfg {
             return;
         }
+        let private = filter.file == mod_file
+            && (filter.scope == inline_scope
+                || filter
+                    .scope
+                    .strip_prefix(inline_scope)
+                    .is_some_and(|rest| rest.starts_with("::")));
         let resolve_inline_use_target =
             |target_path: &str, out: &mut Vec<String>, visited: &mut HashSet<(String, String)>| {
                 let adjusted = inline_import_path(inline_scope, target_path);
@@ -2517,14 +2487,14 @@ impl<'a> RustTypeIndex<'a> {
             };
         if let Some(uses) = self.file_uses_by_local.get(&(mod_file, sym_name)) {
             for u in uses {
-                if u.is_pub && !u.is_test && u.mod_scope == inline_scope {
+                if filter.includes(u, inline_scope, private) {
                     resolve_inline_use_target(&u.target_path, out, visited);
                 }
             }
         }
         if let Some(glob_uses) = self.file_uses_by_local.get(&(mod_file, "*")) {
             for u in glob_uses {
-                if u.is_pub && !u.is_test && u.mod_scope == inline_scope {
+                if filter.includes(u, inline_scope, private) {
                     let target = format!("{}::{}", u.target_path, sym_name);
                     resolve_inline_use_target(&target, out, visited);
                 }
@@ -2538,12 +2508,28 @@ impl<'a> RustTypeIndex<'a> {
         base_file: &str,
         mod_path: &str,
         sym_name: &str,
-        filter: RustSymFilter,
+        filter: ModuleFilter<'_>,
         symbols: &HashMap<String, Symbol>,
         depth: usize,
         visited: &mut HashSet<(String, String)>,
         out: &mut Vec<String>,
     ) {
+        // A leading super in an inline module can refer to a private
+        // binding in this same file, before any physical parent file.
+        if depth == 0 && mod_path == "super" && !filter.scope.is_empty() {
+            if let Some((parent, _)) = filter.scope.rsplit_once("::") {
+                self.resolve_symbol_in_inline_mod(
+                    base_file, parent, sym_name, filter, symbols, depth, visited, out,
+                );
+            } else {
+                for hit in self
+                    .resolve_symbol_in_module(base_file, sym_name, filter, symbols, depth, visited)
+                {
+                    push_unique(out, hit);
+                }
+            }
+            return;
+        }
         let before = out.len();
         // When a crate root (e.g. src/bin/tool/main.rs or app/entry.rs) calls `crate::api::...`
         // for its own inline module, resolve that inline module before searching library directories.
@@ -2613,7 +2599,7 @@ impl<'a> RustTypeIndex<'a> {
         &self,
         mod_file: &str,
         sym_name: &str,
-        filter: RustSymFilter,
+        filter: ModuleFilter<'_>,
         symbols: &HashMap<String, Symbol>,
         depth: usize,
         visited: &mut HashSet<(String, String)>,
@@ -2621,15 +2607,13 @@ impl<'a> RustTypeIndex<'a> {
         if depth > 4 || !visited.insert((mod_file.to_string(), sym_name.to_string())) {
             return Vec::new();
         }
-        let kind_matches = |s: &Symbol| -> bool { filter.matches(s.kind) };
         let mut out = Vec::new();
         if let Some(ids) = self.file_non_method_syms.get(&(mod_file, sym_name)) {
             let hits: Vec<String> = ids
                 .iter()
                 .filter(|id| {
                     symbols.get(*id).is_some_and(|s| {
-                        !s.is_test
-                            && kind_matches(s)
+                        filter.matches(s)
                             && self
                                 .symbol_mod_scopes
                                 .get(id.as_str())
@@ -2650,9 +2634,12 @@ impl<'a> RustTypeIndex<'a> {
                 }
             }
         }
+        // A private import is inherited through super::Name and
+        // super::* by descendants, not exported into sibling modules.
+        let private = self.inside_module(filter.file, mod_file);
         let mut reexport_hits = Vec::new();
-        if let Some(pub_uses) = self.file_pub_uses_by_local.get(&(mod_file, sym_name)) {
-            for u in pub_uses {
+        if let Some(uses) = self.file_uses_by_local.get(&(mod_file, sym_name)) {
+            for u in uses.iter().filter(|u| filter.includes(u, "", private)) {
                 if let Some((mod_path, target_sym)) = u.target_path.rsplit_once("::") {
                     self.resolve_mod_path_into(
                         mod_file,
@@ -2684,8 +2671,8 @@ impl<'a> RustTypeIndex<'a> {
         if !out.is_empty() {
             return out;
         }
-        if let Some(glob_uses) = self.file_pub_uses_by_local.get(&(mod_file, "*")) {
-            for u in glob_uses {
+        if let Some(glob_uses) = self.file_uses_by_local.get(&(mod_file, "*")) {
+            for u in glob_uses.iter().filter(|u| filter.includes(u, "", private)) {
                 self.resolve_mod_path_into(
                     mod_file,
                     &u.target_path,
@@ -2713,17 +2700,18 @@ impl<'a> RustTypeIndex<'a> {
         include_types: bool,
         symbols: &HashMap<String, Symbol>,
     ) -> Vec<(String, Confidence)> {
-        let filter = if include_types {
-            RustSymFilter::TypesAndConsts
-        } else {
-            RustSymFilter::ValuesOnly
-        };
         let mut out: Vec<String> = Vec::new();
         let caller_scope = self
             .symbol_mod_scopes
             .get(caller_id)
             .map(String::as_str)
             .unwrap_or("");
+        let filter = if include_types {
+            RustSymFilter::TypesAndConsts
+        } else {
+            RustSymFilter::ValuesOnly
+        }
+        .for_caller(caller_file, caller_scope, caller_is_test);
         let sym_in_scope = |id: &str| -> bool {
             let sym_scope = self
                 .symbol_mod_scopes
@@ -2735,11 +2723,7 @@ impl<'a> RustTypeIndex<'a> {
 
         if let Some(ids) = self.file_non_method_syms.get(&(caller_file, target_name)) {
             for id in ids {
-                if sym_in_scope(id)
-                    && symbols
-                        .get(id)
-                        .is_some_and(|s| filter.matches(s.kind) && (!s.is_test || caller_is_test))
-                {
+                if sym_in_scope(id) && symbols.get(id).is_some_and(|s| filter.matches(s)) {
                     push_unique(&mut out, id.clone());
                 }
             }
@@ -2768,9 +2752,7 @@ impl<'a> RustTypeIndex<'a> {
                         {
                             for id in ids {
                                 if sym_in_scope(id)
-                                    && symbols.get(id).is_some_and(|s| {
-                                        filter.matches(s.kind) && (!s.is_test || caller_is_test)
-                                    })
+                                    && symbols.get(id).is_some_and(|s| filter.matches(s))
                                 {
                                     push_unique(&mut out, id.clone());
                                 }
@@ -2808,10 +2790,9 @@ impl<'a> RustTypeIndex<'a> {
                                                     .map(String::as_str)
                                                     .unwrap_or("");
                                                 if sc == parent_scope
-                                                    && symbols.get(id).is_some_and(|s| {
-                                                        filter.matches(s.kind)
-                                                            && (!s.is_test || caller_is_test)
-                                                    })
+                                                    && symbols
+                                                        .get(id)
+                                                        .is_some_and(|s| filter.matches(s))
                                                 {
                                                     push_unique(&mut out, id.clone());
                                                 }
@@ -2863,9 +2844,7 @@ impl<'a> RustTypeIndex<'a> {
                     {
                         for id in ids {
                             if sym_in_scope(id)
-                                && symbols.get(id).is_some_and(|s| {
-                                    filter.matches(s.kind) && (!s.is_test || caller_is_test)
-                                })
+                                && symbols.get(id).is_some_and(|s| filter.matches(s))
                             {
                                 push_unique(&mut out, id.clone());
                             }
@@ -2934,23 +2913,74 @@ impl<'a> RustTypeIndex<'a> {
                 }
             }
         }
-        !named && ty.contains("::") && external_path(ty)
+        !named
+            && ((ty.contains("::") && external_path(ty))
+                || self.inherits_import(file, scope, test, root, external_path))
     }
 
     /// A named import owns this binding even when its definition is in
     /// an unindexed dependency. A same-spelling workspace item cannot
     /// stand in for that dependency.
     pub(super) fn imported(&self, file: &str, caller: &str, name: &str, test: bool) -> bool {
+        let scope = self
+            .symbol_mod_scopes
+            .get(caller)
+            .map_or("", String::as_str);
         self.file_uses_by_local
             .get(&(file, name))
             .is_some_and(|uses| {
-                let scope = self
-                    .symbol_mod_scopes
-                    .get(caller)
-                    .map_or("", String::as_str);
                 uses.iter()
                     .any(|u| u.mod_scope == scope && (test || !u.is_test))
             })
+            || self.inherits_import(file, scope, test, name, |_| true)
+    }
+
+    // Resolution can fail because an import points outside the index.
+    // A glob of that module still inherits its visible named bindings,
+    // not an unrelated workspace item with the same spelling.
+    fn inherits_import(
+        &self,
+        file: &str,
+        scope: &str,
+        test: bool,
+        name: &str,
+        matches: impl Fn(&str) -> bool,
+    ) -> bool {
+        let Some(globs) = self.file_uses_by_local.get(&(file, "*")) else {
+            return false;
+        };
+        let bound = |module: &str, target: &str, private: bool| {
+            self.file_uses_by_local
+                .get(&(module, name))
+                .is_some_and(|uses| {
+                    uses.iter().any(|item| {
+                        item.mod_scope == target
+                            && (private || item.is_pub)
+                            && (test || !item.is_test)
+                            && matches(&item.target_path)
+                    })
+                })
+        };
+        globs.iter().any(|glob| {
+            if glob.mod_scope != scope || (!test && glob.is_test) {
+                return false;
+            }
+            if glob.target_path == "super" && !scope.is_empty() {
+                let parent = scope.rsplit_once("::").map_or("", |(p, _)| p);
+                return bound(file, parent, true);
+            }
+            self.resolve_module_files(file, &glob.target_path)
+                .iter()
+                .any(|module| bound(module, "", self.inside_module(file, module)))
+        })
+    }
+
+    fn inside_module(&self, file: &str, module: &str) -> bool {
+        file == module
+            || self
+                .module_ancestors
+                .get(file)
+                .is_some_and(|parents| parents.contains(module))
     }
 
     /// Resolve a module- or crate-qualified Rust call (e.g. `codex_app_server_daemon::run`,
@@ -2967,11 +2997,6 @@ impl<'a> RustTypeIndex<'a> {
         include_types: bool,
         symbols: &HashMap<String, Symbol>,
     ) -> Vec<(String, Confidence)> {
-        let filter = if include_types {
-            RustSymFilter::TypesAndConsts
-        } else {
-            RustSymFilter::ValuesOnly
-        };
         let raw_segs: Vec<&str> = qual.split("::").filter(|s| !s.is_empty()).collect();
         if raw_segs.is_empty() {
             return Vec::new();
@@ -2981,6 +3006,12 @@ impl<'a> RustTypeIndex<'a> {
             .get(caller_id)
             .map(String::as_str)
             .unwrap_or("");
+        let filter = if include_types {
+            RustSymFilter::TypesAndConsts
+        } else {
+            RustSymFilter::ValuesOnly
+        }
+        .for_caller(caller_file, caller_scope, caller_is_test);
 
         let mut alias_paths: Vec<Vec<&str>> = Vec::new();
         if let Some(uses) = self.file_uses_by_local.get(&(caller_file, raw_segs[0])) {
@@ -3021,10 +3052,7 @@ impl<'a> RustTypeIndex<'a> {
                             .get(id.as_str())
                             .map(String::as_str)
                             .unwrap_or("");
-                        if sc == target_scope
-                            && symbols.get(id).is_some_and(|s| {
-                                filter.matches(s.kind) && (!s.is_test || caller_is_test)
-                            })
+                        if sc == target_scope && symbols.get(id).is_some_and(|s| filter.matches(s))
                         {
                             push_unique(&mut out, id.clone());
                         }
@@ -3156,7 +3184,11 @@ impl<'a> RustTypeIndex<'a> {
                             caller_file,
                             mod_path,
                             target_sym,
-                            RustSymFilter::TypesOnly,
+                            RustSymFilter::TypesOnly.for_caller(
+                                caller_file,
+                                caller_scope,
+                                caller_is_test,
+                            ),
                             symbols,
                             0,
                             &mut visited,
@@ -3190,7 +3222,11 @@ impl<'a> RustTypeIndex<'a> {
                         caller_file,
                         &u.target_path,
                         &tsym.name,
-                        RustSymFilter::TypesOnly,
+                        RustSymFilter::TypesOnly.for_caller(
+                            caller_file,
+                            caller_scope,
+                            caller_is_test,
+                        ),
                         symbols,
                         0,
                         &mut visited,
@@ -3227,7 +3263,11 @@ impl<'a> RustTypeIndex<'a> {
                             caller_file,
                             mod_path,
                             target_sym,
-                            RustSymFilter::TypesOnly,
+                            RustSymFilter::TypesOnly.for_caller(
+                                caller_file,
+                                caller_scope,
+                                caller_is_test,
+                            ),
                             symbols,
                             0,
                             &mut visited,
@@ -3728,13 +3768,8 @@ impl<'a> RustTypeIndex<'a> {
             }
             if qualifier.is_none()
                 && !caller_scope.is_empty()
-                && let Some(tid) = self.resolve_imported_type_in_scope(
-                    &ext.file,
-                    name,
-                    caller_scope,
-                    false,
-                    symbols,
-                )
+                && let Some(tid) =
+                    self.resolve_imported_type_in_scope(&ext.file, name, caller_scope, symbols)
             {
                 return vec![RustChainState::Type(tid, 0)];
             }

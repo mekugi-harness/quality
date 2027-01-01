@@ -1,4 +1,5 @@
 pub mod bash;
+pub mod evidence;
 pub mod go;
 pub mod guards;
 pub mod justfile;

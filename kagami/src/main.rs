@@ -1,6 +1,8 @@
 mod blast;
 mod dead;
+mod git;
 mod hook;
+mod leftovers;
 mod reuse;
 
 use anyhow::Result;
@@ -24,7 +26,7 @@ use std::path::{Path, PathBuf};
 #[command(
     name = "kagami",
     version,
-    about = "Polyglot code-graph & canonical-IR analyzer (blast-radius, dead, similar)"
+    about = "Polyglot code-graph & canonical-IR analyzer (blast-radius, dead, similar, leftovers)"
 )]
 struct Cli {
     /// Repository root directory
@@ -210,6 +212,18 @@ enum Commands {
         #[arg(long, default_value_t = 100)]
         limit: usize,
     },
+    /// Find what a change left behind. --path selects causes, not consequences.
+    Leftovers {
+        /// Starting commit (no implicit merge base)
+        #[arg(long, default_value = "HEAD")]
+        base: String,
+        /// Ending commit (defaults to the working tree, including untracked sources)
+        #[arg(long)]
+        head: Option<String>,
+        /// Max sites in Markdown (0 = all sites)
+        #[arg(long, default_value_t = 12)]
+        limit: usize,
+    },
     /// Return a JSON/Markdown table of structurally similar functions via canonical IR
     Similar {
         /// Find accessible implementations, grouping helpers and local closures
@@ -251,7 +265,7 @@ enum Commands {
 fn is_known_subcommand(arg: &std::ffi::OsStr) -> bool {
     matches!(
         arg.to_str(),
-        Some("blast-radius" | "dead" | "similar" | "hook" | "help")
+        Some("blast-radius" | "dead" | "similar" | "leftovers" | "hook" | "help")
     )
 }
 
@@ -441,7 +455,7 @@ fn build_multi_root_commands(
         .collect()
 }
 
-fn expand_command(args: &[OsString]) -> String {
+fn expand_command(args: &[OsString], limit: usize) -> String {
     let mut parts = vec!["kagami".to_owned()];
     let mut args = args.iter().skip(1);
     for arg in args.by_ref() {
@@ -471,7 +485,7 @@ fn expand_command(args: &[OsString]) -> String {
             ordered.push(shell_quote_arg(&value));
         }
     }
-    ordered.push("--limit 0".into());
+    ordered.push(format!("--limit {limit}"));
     let tail = args
         .map(|a| shell_quote_arg(&a.to_string_lossy()))
         .collect::<Vec<_>>();
@@ -603,11 +617,21 @@ fn main() -> Result<()> {
             *file = path;
         }
     }
+    let fmt: Format = cli.format.into();
+    // A comparison uses each input's own configuration, not the local
+    // checkout's (possibly unrelated or even invalid) .kagami.toml.
+    if let Commands::Leftovers { base, head, limit } = cli.command {
+        let report = leftovers::run(&root, &base, head.as_deref(), target.paths, !cli.no_cache);
+        println!("{}", report.render(fmt, limit, &normalized_args)?);
+        if leftovers::unavailable(&report) {
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
     let cfg = KagamiConfig::load(&root)?;
     let extra_ignores = cfg.build_ignore_globset()?;
     let test_paths = cfg.build_test_paths_globset()?;
     let resolved_paths = resolve_path_filters(Some(&root), &target.paths)?;
-    let fmt: Format = cli.format.into();
 
     let build_query =
         |files: &[kagami::walker::DiscoveredFile], scoped: bool| -> Result<QueryGraph> {
@@ -620,7 +644,7 @@ fn main() -> Result<()> {
         };
 
     match cli.command {
-        Commands::Hook { .. } => unreachable!(),
+        Commands::Hook { .. } | Commands::Leftovers { .. } => unreachable!(),
         Commands::BlastRadius {
             file_path: _,
             symbol,
@@ -663,7 +687,7 @@ fn main() -> Result<()> {
                 format: fmt,
                 focus: &focus,
                 scope: &target.paths,
-                expand: &expand_command(&normalized_args),
+                expand: &expand_command(&normalized_args, 0),
                 limit,
                 batch: is_batch,
             }
@@ -772,7 +796,7 @@ fn main() -> Result<()> {
             }
             print!(
                 "{}",
-                dead::render(&report, fmt, limit, &expand_command(&normalized_args))?
+                dead::render(&report, fmt, limit, &expand_command(&normalized_args, 0))?
             );
         }
         Commands::Similar {
@@ -819,7 +843,7 @@ fn main() -> Result<()> {
                     uses: &uses,
                     format: fmt,
                     cache: !cli.no_cache,
-                    expand: &expand_command(&normalized_args),
+                    expand: &expand_command(&normalized_args, 0),
                 };
                 return display.run(files, opts, &cfg);
             }
