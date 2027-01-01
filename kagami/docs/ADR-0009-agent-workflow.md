@@ -2,10 +2,12 @@
 
 ## Status
 
-Proposed. This is a workflow for four analyses, not a fifth analysis
-command. The [CLI and hook contract](CONTRACT-cli.md) describes current
-behavior. Nothing here requires a new command from the agent on every
-edit.
+Partially implemented. All four analyses are available independently.
+The existing [agent hook](CONTRACT-cli.md#agent-hook) checks attributable
+leftovers at Stop alongside dead code and structural pairs. Automatic
+inspection, pre-write feedback and reuse searches are deferred. The
+workflow below describes the intended delivery points, not additional
+hooks to register.
 
 ## Context
 

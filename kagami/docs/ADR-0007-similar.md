@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. The [CLI contract](CONTRACT-cli.md) describes shipped behavior.
+Implemented. See the [CLI contract](CONTRACT-cli.md) for options and limits.
 
 ## Context
 
@@ -27,7 +27,7 @@ Structural similarity is evidence of shape, not shared responsibility.
 Keep `kagami similar` as the exploratory structural search, including
 its raw scores, pair filters, Markdown and fenced code support. Add a
 **reuse view** for the [agent workflow](ADR-0009-agent-workflow.md) and
-manual use. Proposed examples:
+manual use. Examples:
 
 ```text
 kagami similar --reuse --path src/cards --uses strings.Fields

@@ -2,7 +2,8 @@
 
 ## Status
 
-Proposed new command. It is not part of the [shipped CLI](CONTRACT-cli.md).
+Implemented in the CLI and at Stop. See the [CLI contract](CONTRACT-cli.md) for
+coverage and the distinction between verified and advisory findings.
 
 ## Context
 
@@ -15,7 +16,7 @@ helper is indistinguishable from old debt without the previous graph.
 ## Decision
 
 Answer **what did this change leave behind?** Compare two source
-snapshots without modifying either. The following forms are proposed:
+snapshots without modifying either:
 
 ```text
 kagami leftovers
@@ -95,7 +96,7 @@ or report a lookup on an unrelated module that still exports `exportCsv`.
 
 Suppose a change deletes the `Hosted` variant and its production handler.
 A library-only build passes, but eight test constructions survive in
-five untouched files. A proposed Markdown report starts with:
+five untouched files. An illustrative Markdown summary:
 
 ```text
 Removed Server::Hosted · src/server.rs:53 (base)

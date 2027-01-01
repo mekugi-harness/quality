@@ -26,16 +26,15 @@ use std::path::{Path, PathBuf};
 #[command(
     name = "kagami",
     version,
-    about = "Polyglot code-graph & canonical-IR analyzer (blast-radius, dead, similar, leftovers)"
+    about = "Trace callers, find unused or reusable code, and check for incomplete changes"
 )]
 struct Cli {
     /// Repository root directory
     #[arg(long, global = true, default_value = ".")]
     root: PathBuf,
 
-    /// Restrict scope to matching relative path globs (repeatable and accepts multiple values;
-    /// targets inside a nested git worktree or submodule re-root analysis to that checkout, and
-    /// multi-root targets error with per-root --root commands)
+    /// Paths or globs in one checkout (repeatable). Limits indexing for blast-radius,
+    /// causes for leftovers, or results for dead and similar
     #[arg(long = "path", global = true, num_args = 1.., action = clap::ArgAction::Append)]
     paths: Vec<String>,
 
@@ -43,7 +42,7 @@ struct Cli {
     #[arg(long, global = true)]
     no_cache: bool,
 
-    /// Override cache base directory (default: $XDG_CACHE_HOME/kagami or $HOME/.cache/kagami)
+    /// Cache base directory (overrides $KAGAMI_CACHE_DIR)
     #[arg(long = "cache-dir", global = true)]
     cache_dir: Option<PathBuf>,
 
@@ -157,17 +156,17 @@ enum Commands {
         #[arg(long, hide = true)]
         capture: Option<String>,
     },
-    /// Return a symbol, its references, and relationships across languages
+    /// Trace uses of a file, symbol or Markdown heading and show related definitions
     BlastRadius {
         /// File path relative to repo root
         #[arg(required_unless_present = "targets", conflicts_with = "targets")]
         file_path: Option<String>,
-        /// Symbol name (or Type.Method / Type::method; optional — defaults to <doc> for Markdown or file-level <file> for code)
+        /// Exact name, Type.Method, Type::method, name@line or #slug (default: whole file)
         symbol: Option<String>,
         /// Query multiple targets in the same index; repeat for each file or symbol
         #[arg(long = "target", num_args = 1..=2, value_names = ["FILE", "SYMBOL"], action = clap::ArgAction::Append)]
         targets: Vec<String>,
-        /// Display matching paths only, without restricting discovery
+        /// Display only matching paths without restricting discovery (put after target)
         #[arg(long, num_args = 1.., action = clap::ArgAction::Append)]
         focus: Vec<String>,
         /// Max traversal depth (0 = unbounded)
@@ -188,11 +187,11 @@ enum Commands {
         /// Exclude Markdown documents and sections from results
         #[arg(long)]
         no_docs: bool,
-        /// Max rows in the first view (0 = all rows and sites)
+        /// Markdown rows per target (0 = all rows and sites)
         #[arg(long, default_value_t = 12)]
         limit: usize,
     },
-    /// Return symbols with no reachable call site
+    /// Audit a snapshot for unreachable code and broken documentation
     Dead {
         /// Explain why one symbol is live, dead or excluded from the report
         #[arg(long, num_args = 2, value_names = ["FILE", "SYMBOL"])]
@@ -200,22 +199,22 @@ enum Commands {
         /// Reachability scope (prod excludes test callers)
         #[arg(long, value_enum, default_value = "prod")]
         scope: CliDeadScope,
-        /// Comma-separated language filter (go,rust,ts,js,svelte,just,sh,md,php,swift)
+        /// Languages, comma-separated (go,rust,ts,js,svelte,just,sh,md,php,swift,json-schema)
         #[arg(long, value_parser = language_filter)]
         lang: Option<HashSet<Language>>,
         /// Explicit allowlist path (defaults to .deadcode-allowlist if present)
         #[arg(long)]
         allowlist: Option<PathBuf>,
-        /// Exclude unreachable call cycles (report only 0-caller symbols)
+        /// Omit unreachable symbols with incoming references
         #[arg(long)]
         no_clusters: bool,
         /// Minimum confidence level to report (heuristic, resolved, exact)
         #[arg(long = "min-confidence", value_enum, default_value = "heuristic")]
         min_confidence: CliConfidence,
-        /// Symbol kinds to report (callables, types, docs, code, all; defaults to code, or docs when --lang md is passed)
+        /// Findings to report (default: code; docs for --lang md; all for md plus code)
         #[arg(long, value_enum)]
         kinds: Option<CliDeadKinds>,
-        /// Max rows in markdown output (0 = unlimited)
+        /// Max findings in Markdown (0 = unlimited)
         #[arg(long, default_value_t = 100)]
         limit: usize,
     },
@@ -231,18 +230,18 @@ enum Commands {
         #[arg(long, default_value_t = 12)]
         limit: usize,
     },
-    /// Return a JSON/Markdown table of structurally similar functions via canonical IR
+    /// Compare structural pairs, or look for reusable helpers with --reuse
     Similar {
-        /// Find accessible implementations, grouping helpers and local closures
+        /// Find reusable implementations for --path, grouping helpers and local closures
         #[arg(long)]
         reuse: bool,
-        /// Require an operation, type or identifier (repeat for all)
+        /// With --reuse, find code using all named operations, types or identifiers (repeatable)
         #[arg(long, requires = "reuse", value_name = "NAME")]
         uses: Vec<String>,
-        /// Compare stdin as the complete prospective file without saving it
+        /// With --reuse, read the complete proposed file from stdin without saving it
         #[arg(long, requires = "reuse", value_name = "FILE")]
         draft: Option<String>,
-        /// Comma-separated language filter (go,rust,ts,js,svelte,just,sh,md,php,swift)
+        /// Languages, comma-separated (go,rust,ts,js,svelte,just,sh,md,php,swift,json-schema)
         #[arg(long, value_parser = language_filter)]
         lang: Option<HashSet<Language>>,
         /// Exclude Markdown prose sections and fenced code blocks
@@ -254,7 +253,7 @@ enum Commands {
         /// Minimum similarity score in [0.0, 1.0]
         #[arg(long = "min-similarity", default_value_t = 0.85)]
         min_similarity: f64,
-        /// Minimum canonical IR nodes per function
+        /// Minimum IR nodes for structural pairs (not exact small-helper matches)
         #[arg(long, default_value_t = 12)]
         min_nodes: usize,
         /// Compare raw IR across languages, not access across incompatible runtimes

@@ -79,7 +79,7 @@ impl View {
         if self.outside_focus > 0 {
             writeln!(
                 out,
-                "Outside --focus: {} direct consumers ({} impacts in total).",
+                "Outside --focus · direct consumers: {} · total impacts: {}",
                 self.consumers_outside_focus, self.outside_focus
             )
             .unwrap();
@@ -87,7 +87,7 @@ impl View {
         if self.siblings_outside_focus > 0 {
             writeln!(
                 out,
-                "Outside --focus: {} siblings.",
+                "Outside --focus · siblings: {}",
                 self.siblings_outside_focus
             )
             .unwrap();
@@ -95,7 +95,7 @@ impl View {
         if self.unresolved_outside_focus > 0 {
             writeln!(
                 out,
-                "Partial: {} unresolved receiver sites outside --focus.",
+                "Partial: unresolved receiver sites outside --focus: {}.",
                 self.unresolved_outside_focus
             )
             .unwrap();
@@ -264,7 +264,7 @@ impl View {
         if !impact.unresolved.is_empty() {
             writeln!(
                 out,
-                "Partial: {} unresolved receiver sites (not counted as consumers).",
+                "Partial: unresolved receiver sites: {} (not counted as consumers).",
                 impact.unresolved.len()
             )
             .unwrap();
