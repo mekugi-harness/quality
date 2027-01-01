@@ -65,7 +65,7 @@ fields and exit codes.
    would satisfy the same constraints. In `run` this is advisory even
    when forced. It can run alongside the critics.
 6. An optional [decision log](ADR-0001-critic-falsifier-routing.md) tracks consecutive reports on the
-   same file and production growth after a blocking round. A hard stop
+   same file and production growth between rounds. A hard stop
    prevents inference. A growth warning instead requests a design
    reassessment and preserves new findings.
 

@@ -3232,14 +3232,12 @@ impl KagamiIndex {
         self.inner.head.as_ref().err().map(String::as_str)
     }
 
-    /// Apply the same pinned-file boundary to critic locations and proof hops.
-    pub fn check_head_span(&self, file: &str, [lo, hi]: [usize; 2]) -> Result<(), String> {
+    pub fn head_line_count(&self, file: &str) -> Result<usize, String> {
         let head = self.resolve_ref(false)?;
         if !head.known_paths.contains(file) {
             return Err(format!("nonexistent file '{file}' at head"));
         }
-        let total = head
-            .trace_files
+        head.trace_files
             .get(file)
             .map(|ext| ext.total_lines)
             // Extractors use a minimum span of one even for empty files.
@@ -3255,7 +3253,22 @@ impl KagamiIndex {
                     .insert(file.to_owned(), count);
                 Some(count)
             })
-            .ok_or_else(|| format!("cannot check lines in '{file}' at head"))?;
+            .ok_or_else(|| format!("cannot check lines in '{file}' at head"))
+    }
+
+    // Advisory notes can also cite files deleted by the change.
+    pub fn advisory_line_count(&self, file: &str) -> Option<usize> {
+        match self.head_paths() {
+            Some(paths) if paths.contains(file) => self.head_line_count(file).ok(),
+            None if git::file_exists_at_ref(&self.inner.repo, &self.inner.head_sha, file) => {
+                git_blob_line_count(&self.inner.repo, &self.inner.head_sha, file)
+            }
+            _ => git_blob_line_count(&self.inner.repo, &self.inner.base_sha, file),
+        }
+    }
+
+    pub fn check_head_span(&self, file: &str, [lo, hi]: [usize; 2]) -> Result<(), String> {
+        let total = self.head_line_count(file)?;
         if lo == 0 || lo > hi || hi > total {
             return Err(format!(
                 "invalid or out-of-range line {file}:{lo}-{hi} (file has {total} lines at head)"

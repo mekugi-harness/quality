@@ -49,6 +49,11 @@ kantei plan --working-tree --format json
 mchanges amber1..amber3 | kantei plan --patch -
 ```
 
+For a commit range, the base must be an ancestor of the head. If the
+branches diverged, merge or rebase onto the intended base. To review
+only branch changes, use `--base "$(git merge-base main HEAD)"`.
+Kantei rejects a divergent range before inference or decision-log updates.
+
 `--staged`, `--working-tree`, and `--patch <path|->` compare against
 `HEAD` by default. Only `--working-tree` includes untracked,
 non-ignored files. When `--base` is omitted and a patch cannot apply
@@ -152,9 +157,10 @@ kantei run --base "$base" --decision-log "$state/decisions.json"
 kantei run --base "$base" --decision-log "$state/decisions.json"
 ```
 
-If a fix grows production code by more than 15% of the prior blocking
-round's additions (at least 20 lines), Kantei still reviews it. On
-`redesign_required`, read the findings and stop automatic fixes.
+If the prior round added at least 20 production lines and net growth
+exceeds 15% of those additions, Kantei still reviews the change. It
+can return `redesign_required` even if neither round found blockers.
+Read the findings and stop automatic fixes on that verdict.
 Reassess the root cause and simpler alternatives. Repeated reports on
 the same file for three consecutive rounds stop the next review before
 inference (`circuit_breaker`).

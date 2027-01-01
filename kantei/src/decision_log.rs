@@ -139,8 +139,7 @@ pub fn compare_rounds(
         || metrics.prod_lines_added.saturating_sub(baseline),
         |delta| delta.max(0) as usize,
     );
-    let redesign_required =
-        baseline >= 20 && prior_blockers > 0 && growth as f64 / baseline as f64 > 0.15;
+    let redesign_required = baseline >= 20 && growth as f64 / baseline as f64 > 0.15;
     Ok(Some(RoundChange {
         prior_prod_lines_added: baseline,
         prod_net_loc_delta: net,

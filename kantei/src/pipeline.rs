@@ -193,7 +193,28 @@ struct CriticBloatNote {
     estimated_loc_saved: usize,
 }
 
-fn semantic_bloat(raw: serde_json::Value, paths: &HashSet<String>) -> Vec<BloatCandidate> {
+// Some providers append digits to the second integer of a line pair.
+// Only recover a multi-digit suffix when exactly one prefix is in bounds.
+// Never guess between prefixes, fix starts, or relax falsifier proof checks.
+fn critic_lines([start, end]: [usize; 2], total: usize) -> Option<[usize; 2]> {
+    if start == 0 || start > end || start > total {
+        return None;
+    }
+    if end <= total {
+        return Some([start, end]);
+    }
+    let mut prefix = end / 10;
+    while prefix > total {
+        prefix /= 10;
+    }
+    (prefix >= start && prefix / 10 < start && prefix <= end / 100).then_some([start, prefix])
+}
+
+fn semantic_bloat(
+    raw: serde_json::Value,
+    paths: &HashSet<String>,
+    mut line_count: impl FnMut(&str) -> Option<usize>,
+) -> Vec<BloatCandidate> {
     let serde_json::Value::Array(rows) = raw else {
         return Vec::new();
     };
@@ -201,19 +222,19 @@ fn semantic_bloat(raw: serde_json::Value, paths: &HashSet<String>) -> Vec<BloatC
         .filter_map(|row| serde_json::from_value::<CriticBloatNote>(row).ok())
         .filter(|row| {
             paths.contains(&row.file)
-                && row.lines[0] > 0
-                && row.lines[1] >= row.lines[0]
                 && !row.rationale.trim().is_empty()
                 && prompts::BLOAT_KINDS.contains(&row.kind.as_str())
         })
-        .map(|row| BloatCandidate {
-            id: String::new(),
-            source: "advisory_critic".into(),
-            file: row.file,
-            lines: row.lines,
-            kind: row.kind,
-            rationale: row.rationale,
-            estimated_loc_saved: row.estimated_loc_saved,
+        .filter_map(|row| {
+            Some(BloatCandidate {
+                lines: critic_lines(row.lines, line_count(&row.file)?)?,
+                id: String::new(),
+                source: "advisory_critic".into(),
+                file: row.file,
+                kind: row.kind,
+                rationale: row.rationale,
+                estimated_loc_saved: row.estimated_loc_saved,
+            })
         })
         .collect()
 }
@@ -250,9 +271,9 @@ const VALID_TEST_QUALITY_KINDS: &[&str] = &[
     "slow_or_sleep_test",
 ];
 
-fn filter_perf_findings<F>(raw: serde_json::Value, mut file_exists: F) -> Vec<PerfFinding>
+fn filter_perf_findings<F>(raw: serde_json::Value, mut line_count: F) -> Vec<PerfFinding>
 where
-    F: FnMut(&str) -> bool,
+    F: FnMut(&str) -> Option<usize>,
 {
     let Some(items) = raw.as_array() else {
         return Vec::new();
@@ -263,10 +284,11 @@ where
         .filter(|p| {
             let file = p.file.trim();
             let kind = p.kind.trim();
-            !file.is_empty()
-                && !p.hot_path.trim().is_empty()
-                && VALID_PERF_KINDS.contains(&kind)
-                && file_exists(file)
+            !file.is_empty() && !p.hot_path.trim().is_empty() && VALID_PERF_KINDS.contains(&kind)
+        })
+        .filter_map(|mut p| {
+            p.lines = critic_lines(p.lines, line_count(p.file.trim())?)?;
+            Some(p)
         })
         .enumerate()
         .map(|(i, p)| PerfFinding {
@@ -283,10 +305,10 @@ where
 
 fn filter_test_quality_findings<F>(
     raw: serde_json::Value,
-    mut file_exists: F,
+    mut line_count: F,
 ) -> Vec<TestQualityFinding>
 where
-    F: FnMut(&str) -> bool,
+    F: FnMut(&str) -> Option<usize>,
 {
     let Some(items) = raw.as_array() else {
         return Vec::new();
@@ -301,7 +323,10 @@ where
                 && !t.test_name.trim().is_empty()
                 && !t.summary.trim().is_empty()
                 && VALID_TEST_QUALITY_KINDS.contains(&kind)
-                && file_exists(file)
+        })
+        .filter_map(|mut t| {
+            t.lines = critic_lines(t.lines, line_count(t.file.trim())?)?;
+            Some(t)
         })
         .enumerate()
         .map(|(i, t)| TestQualityFinding {
@@ -1114,13 +1139,14 @@ async fn finish_approach(
     }
 }
 
-pub async fn run_review(mut opts: RunOptions) -> Result<ReviewReport> {
+pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let mut prior = Vec::new();
     let mut rereview = None;
+    let mut prior_head = None;
     if let Some(id) = opts.rereview {
         let report = crate::transcript::previous(&opts.diff.target.repo, &id)
             .map_err(|e| PreflightError(format!("cannot rereview session: {e:#}")))?;
-        opts.diff.target.base = Some(report.target.head_sha);
+        prior_head = Some(report.target.head_sha);
         prior = report.blocking_findings;
         rereview = Some(crate::types::Rereview {
             parent_session_id: id,
@@ -1133,7 +1159,7 @@ pub async fn run_review(mut opts: RunOptions) -> Result<ReviewReport> {
                 .collect(),
         });
     }
-    let (target, mut kantei_cfg) = opts.diff.resolve()?;
+    let (target, mut kantei_cfg) = opts.diff.resolve(prior_head.as_deref())?;
     let base_sha = target.base_sha.clone();
     let head_sha = target.head_sha.clone();
     let mut provider = opts.review.resolve(
@@ -1625,20 +1651,31 @@ pub async fn run_review(mut opts: RunOptions) -> Result<ReviewReport> {
             let prod_paths = Arc::clone(&prod_paths);
             let model = model.clone();
             async move {
-                let ctx = Arc::clone(&advisory.read_ctx);
+                let index = advisory.read_ctx.kagami.clone();
                 let Some((parsed, diagnostic)) = advisory.run(model, advisory_plan).await? else {
                     return Ok(None);
                 };
-                let file_exists = |file: &str| {
-                    git::file_exists_at_ref(&ctx.repo, &ctx.head_sha, file)
-                        || git::file_exists_at_ref(&ctx.repo, &ctx.base_sha, file)
-                };
-                Ok(Some((
+                let outcome = tokio::task::spawn_blocking(move || {
+                    // Deleted and unindexed files may require a full blob read.
+                    let mut counts = HashMap::new();
+                    let mut line_count = |file: &str| {
+                        *counts
+                            .entry(file.to_owned())
+                            .or_insert_with(|| index.advisory_line_count(file))
+                    };
                     AdvisoryOutcome {
-                        bloat: semantic_bloat(parsed.bloat_candidates, &prod_paths),
+                        bloat: semantic_bloat(
+                            parsed.bloat_candidates,
+                            &prod_paths,
+                            &mut line_count,
+                        ),
                         doc_findings: parsed
                             .doc_and_wording_findings
                             .into_iter()
+                            .filter_map(|mut d| {
+                                d.lines = critic_lines(d.lines, line_count(&d.file)?)?;
+                                Some(d)
+                            })
                             .enumerate()
                             .map(|(i, d)| DocWordingFinding {
                                 id: format!("D-{:03}", i + 1),
@@ -1647,14 +1684,15 @@ pub async fn run_review(mut opts: RunOptions) -> Result<ReviewReport> {
                                 summary: d.summary,
                             })
                             .collect(),
-                        perf_findings: filter_perf_findings(parsed.perf_findings, file_exists),
+                        perf_findings: filter_perf_findings(parsed.perf_findings, &mut line_count),
                         test_quality_findings: filter_test_quality_findings(
                             parsed.test_quality_findings,
-                            file_exists,
+                            line_count,
                         ),
-                    },
-                    diagnostic,
-                )))
+                    }
+                })
+                .await?;
+                Ok(Some((outcome, diagnostic)))
             }
         };
         let approach_handle = tokio::spawn(
@@ -1713,8 +1751,14 @@ pub async fn run_review(mut opts: RunOptions) -> Result<ReviewReport> {
     had_stage_error |= !raw_candidates.is_empty() && index.head_error().is_some();
     let (deduped_candidates, mut rejected_findings) = tokio::task::spawn_blocking(move || {
         let mut rejected = Vec::new();
-        let eligible = |cand: &ShardCandidate| {
+        let eligible = |cand: &mut ShardCandidate| {
             if let Err(notes) = index.check_head_span(&cand.file, cand.lines) {
+                if let Ok(total) = index.head_line_count(&cand.file)
+                    && let Some(lines) = critic_lines(cand.lines, total)
+                {
+                    cand.lines = lines;
+                    return true;
+                }
                 rejected.push(RejectedFinding {
                     id: format!("R-{:03}", rejected.len() + 1),
                     file: cand.file.clone(),
@@ -2295,7 +2339,7 @@ mod tests {
 
         let parsed: AdvisoryCriticResponse = serde_json::from_str(response_json(raw)).unwrap();
         let filtered = filter_perf_findings(parsed.perf_findings, |f| {
-            f == "src/stream.rs" || f == "src/render.ts"
+            (f == "src/stream.rs" || f == "src/render.ts").then_some(100)
         });
         assert_eq!(filtered.len(), 2);
         assert_eq!(filtered[0].id, "P-001");
@@ -2312,7 +2356,7 @@ mod tests {
     fn test_advisory_response_defaults_perf_findings_when_omitted() {
         let raw = r#"{"doc_and_wording_findings": null}"#;
         let parsed: AdvisoryCriticResponse = serde_json::from_str(raw).unwrap();
-        assert!(filter_perf_findings(parsed.perf_findings, |_| true).is_empty());
+        assert!(filter_perf_findings(parsed.perf_findings, |_| Some(100)).is_empty());
     }
 
     #[test]
@@ -2339,7 +2383,9 @@ mod tests {
             ]
         }"#;
         let parsed: AdvisoryCriticResponse = serde_json::from_str(response_json(raw)).unwrap();
-        let filtered = filter_perf_findings(parsed.perf_findings, |f| f == "src/stream.rs");
+        let filtered = filter_perf_findings(parsed.perf_findings, |f| {
+            (f == "src/stream.rs").then_some(100)
+        });
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].id, "P-001");
         assert_eq!(filtered[0].summary, "Valid advisory note");
@@ -2396,7 +2442,7 @@ mod tests {
 
         let parsed: AdvisoryCriticResponse = serde_json::from_str(response_json(raw)).unwrap();
         let filtered = filter_test_quality_findings(parsed.test_quality_findings, |f| {
-            f == "src/auth_test.rs" || f == "src/router.rs"
+            (f == "src/auth_test.rs" || f == "src/router.rs").then_some(250)
         });
         assert_eq!(filtered.len(), 2);
         assert_eq!(filtered[0].id, "T-001");
@@ -2432,8 +2478,9 @@ mod tests {
             ]
         }"#;
         let parsed: AdvisoryCriticResponse = serde_json::from_str(response_json(raw)).unwrap();
-        let filtered =
-            filter_test_quality_findings(parsed.test_quality_findings, |f| f == "src/router.rs");
+        let filtered = filter_test_quality_findings(parsed.test_quality_findings, |f| {
+            (f == "src/router.rs").then_some(100)
+        });
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].id, "T-001");
         assert_eq!(filtered[0].test_name, "test_retry_backoff");

@@ -370,7 +370,7 @@ fn render_markdown(r: &ReviewReport) -> String {
     if let Some(change) = &r.diff_metrics.round_change {
         out.push_str(&format!("- {}\n\n", change.summary()));
         if change.redesign_required {
-            out.push_str("### Redesign required\n\nStop automatic fixes. The fix grew by more than 15% after a blocking round. Review the root cause and simpler alternatives before editing.\n\n");
+            out.push_str("### Redesign required\n\nStop automatic fixes. Production growth exceeded 15% of the prior round's additions. Review the root cause and simpler alternatives before editing.\n\n");
         }
     }
     if r.diff_metrics.circuit_breaker_triggered {
