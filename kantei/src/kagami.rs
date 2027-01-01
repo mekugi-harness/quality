@@ -19,7 +19,7 @@ use kagami::ir::IrFunc;
 use kagami::ir::similar::{SimilarOptions, SimilarPair, find_similar_all_cancellable};
 use kagami::lang::{CancelledError, ParseControl, is_test_path};
 use kagami::model::{Confidence, Edge, EdgeKind, Language, RustUseItem, Span, Symbol, SymbolKind};
-use kagami::walker::detect_language;
+use kagami::walker::{META_DIRS, detect_language, is_vendored_rel_path};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -53,21 +53,6 @@ const MAX_BOUNDARY_SUMMARY_SYMBOLS: usize = 30;
 const MAX_BOUNDARY_EXTERNAL_FILES: usize = 8;
 const MAX_BOUNDARY_BRIDGES_PER_SYMBOL: usize = 8;
 const MAX_TRACE_BFS_DEPTH: usize = 3;
-
-const META_DIRS: &[&str] = &[
-    ".git",
-    ".svn",
-    ".hg",
-    ".bzr",
-    ".kagami",
-    ".worktrees",
-    "node_modules",
-    "target",
-    ".svelte-kit",
-    "dist",
-    "build",
-    "__pycache__",
-];
 
 pub fn is_markdown_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
@@ -855,12 +840,6 @@ fn has_meta_dir_component(rel_path: &str) -> bool {
     false
 }
 
-fn is_vendored_path(rel_path: &str) -> bool {
-    rel_path.contains("/vendor/")
-        || rel_path.starts_with("vendor/")
-        || rel_path.starts_with("third_party/")
-}
-
 fn is_minified_asset(rel_path: &str) -> bool {
     let lower = rel_path.to_ascii_lowercase();
     lower.ends_with(".min.js") || lower.ends_with(".min.css")
@@ -1339,7 +1318,7 @@ fn build_indexed_ref(
                 {
                     continue;
                 }
-                if is_vendored_path(&blob.path) && !focus_paths.contains(&blob.path) {
+                if is_vendored_rel_path(&blob.path) && !focus_paths.contains(&blob.path) {
                     continue;
                 }
                 if detect_language(Path::new(&blob.path)).is_none() {
@@ -3848,7 +3827,7 @@ fn extract_removed_interface_names(diff_text: &str) -> Vec<String> {
 fn should_skip_removed_interface_file(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     is_historical_doc_path(path)
-        || is_vendored_path(path)
+        || is_vendored_rel_path(path)
         || is_minified_asset(path)
         || lower.ends_with(".snap")
         || lower.ends_with(".lock")

@@ -109,6 +109,16 @@ pub struct Symbol {
     pub package_or_module: String,
 }
 
+impl Symbol {
+    /// External Rust members are kept for navigation and excluded from
+    /// cleanup. A derive or lint suppression is not an execution root.
+    pub(crate) fn is_entry_root(&self) -> bool {
+        self.is_entrypoint
+            && !(self.lang == Language::Rust
+                && matches!(self.kind, SymbolKind::Field | SymbolKind::Variant))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeKind {
@@ -178,7 +188,8 @@ pub struct RawRef {
     pub qualifier: Option<String>,
     pub kind: EdgeKind,
     pub line: usize,
-    /// Optional structured receiver type/field chain for precise method resolution (Go).
+    /// Structured receiver type/field chain. Rust and JS/TS dot calls
+    /// with an unknown receiver keep an empty chain, unlike module paths.
     #[serde(default)]
     pub receiver_chain: Option<Vec<ReceiverStep>>,
 }
@@ -193,7 +204,7 @@ pub struct BridgeHint {
     pub confidence: Confidence,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BridgeKind {
     WireContract,

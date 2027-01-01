@@ -18,17 +18,21 @@ pub fn format_location(file: &str, span: Span) -> String {
     }
 }
 
+pub fn blast_heading(report: &BlastRadiusReport) -> String {
+    format!(
+        "## Blast Radius: `{}` ({} — `{}`)\n\n",
+        report.target.qualified_name,
+        report.target.lang.as_str(),
+        format_location(&report.target.file, report.target.span),
+    )
+}
+
 pub fn render_blast(report: &BlastRadiusReport, fmt: Format, limit: usize) -> Result<String> {
     match fmt {
         Format::Json => Ok(serde_json::to_string_pretty(report)?),
         Format::Md => {
             let mut out = String::new();
-            out.push_str(&format!(
-                "## Blast Radius: `{}` ({} — `{}`)\n\n",
-                report.target.qualified_name,
-                report.target.lang.as_str(),
-                format_location(&report.target.file, report.target.span),
-            ));
+            out.push_str(&blast_heading(report));
             out.push_str(&format!("Total impacted: **{}**", report.total_impacted));
             if !report.by_language.is_empty() {
                 let langs: Vec<String> = report
@@ -192,7 +196,10 @@ pub fn render_dead_explanation(report: &DeadExplanation, fmt: Format) -> Result<
         }
         ExplanationStatus::Dead { reason, confidence } => {
             let detail = if *reason == "unreferenced" {
-                "No eligible incoming references."
+                match report.scope {
+                    crate::graph::dead::DeadScope::Prod => "No eligible production references.",
+                    crate::graph::dead::DeadScope::All => "No eligible incoming references.",
+                }
             } else if *confidence == crate::model::Confidence::Heuristic
                 && !target.is_dynamic_candidate
             {
@@ -218,6 +225,11 @@ pub fn render_dead_explanation(report: &DeadExplanation, fmt: Format) -> Result<
                     "--no-clusters hides unreachable symbols with incoming references."
                 }
                 DeadExclusion::RustMacro => "Internal Rust macros are omitted from dead reports.",
+                DeadExclusion::InternalOrGenerated
+                    if target.is_entrypoint && !target.is_entry_root() =>
+                {
+                    "A Rust attribute indicates implicit access or suppresses the unused check."
+                }
                 DeadExclusion::InternalOrGenerated => {
                     "Internal or generated symbols are omitted from dead reports."
                 }
@@ -233,7 +245,11 @@ pub fn render_similar(pairs: &[SimilarPair], fmt: Format) -> Result<String> {
         Format::Json => Ok(serde_json::to_string_pretty(pairs)?),
         Format::Md => {
             let mut out = String::new();
-            out.push_str(&format!("## Similar Functions ({} pairs)\n\n", pairs.len()));
+            let unit = if pairs.len() == 1 { "pair" } else { "pairs" };
+            out.push_str(&format!(
+                "## Similar Functions ({} {unit})\n\n",
+                pairs.len()
+            ));
             if pairs.is_empty() {
                 out.push_str("_No similar pairs found above threshold._\n");
                 return Ok(out);

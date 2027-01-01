@@ -1,13 +1,17 @@
 pub mod blast;
 pub mod bridges;
 pub mod dead;
+pub mod impact;
 pub mod markdown;
+pub mod reuse;
 mod rust_index;
+pub mod sources;
 mod tsconfig;
 
 use crate::cache::{
     CacheStore, CachedFile, CargoManifestEntry, FileStat, GraphManifest, GraphSnapshot, IrManifest,
-    IrSigCache, ManifestEntry, PARSER_VERSION, QuerySnapshot,
+    IrSigCache, ManifestEntry, PARSER_VERSION, QuerySnapshot, SiteIndex, SourceGaps,
+    UnresolvedMember,
 };
 use crate::config::{MarkdownConfig, normalize_rel_path};
 use crate::graph::markdown::PathExistence;
@@ -25,7 +29,7 @@ use crate::walker::{DiscoveredFile, detect_language};
 use anyhow::Result;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -123,11 +127,25 @@ pub struct InterfaceImpl {
     pub method_ids: Vec<String>,
 }
 
+fn first_site<K>(
+    entry: std::collections::hash_map::Entry<'_, K, u32>,
+    index: usize,
+) -> Option<u32> {
+    use std::collections::hash_map::Entry;
+    match entry {
+        Entry::Occupied(first) => Some(*first.get()),
+        Entry::Vacant(slot) => {
+            slot.insert(index as u32);
+            None
+        }
+    }
+}
+
 /// Interned edge deduplicator that avoids per-edge `String` clones by mapping known symbol IDs
 /// to dense `u32` indices.
 pub(crate) struct EdgeDedup<'a> {
     sym_to_idx: FxHashMap<&'a str, u32>,
-    seen_interned: FxHashSet<(u32, u32, EdgeKind)>,
+    seen_interned: FxHashMap<(u32, u32, EdgeKind), u32>,
     seen_fallback: FxHashSet<(String, String, EdgeKind)>,
 }
 
@@ -135,7 +153,7 @@ impl<'a> EdgeDedup<'a> {
     pub(crate) fn with_index(sym_to_idx: FxHashMap<&'a str, u32>, capacity: usize) -> Self {
         Self {
             sym_to_idx,
-            seen_interned: FxHashSet::with_capacity_and_hasher(capacity, Default::default()),
+            seen_interned: FxHashMap::with_capacity_and_hasher(capacity, Default::default()),
             seen_fallback: FxHashSet::default(),
         }
     }
@@ -150,14 +168,11 @@ impl<'a> EdgeDedup<'a> {
     }
 
     #[inline]
-    pub(crate) fn insert_indices(&mut self, from: u32, to: u32, kind: EdgeKind) -> bool {
-        self.seen_interned.insert((from, to, kind))
-    }
-
-    #[inline]
     pub(crate) fn insert_str(&mut self, from: &str, to: &str, kind: EdgeKind) -> bool {
         if let (Some(&fi), Some(&ti)) = (self.sym_to_idx.get(from), self.sym_to_idx.get(to)) {
-            self.seen_interned.insert((fi, ti, kind))
+            self.seen_interned
+                .insert((fi, ti, kind), u32::MAX)
+                .is_none()
         } else {
             self.seen_fallback
                 .insert((from.to_string(), to.to_string(), kind))
@@ -173,6 +188,17 @@ pub enum QueryGraph {
 }
 
 impl QueryGraph {
+    /// Take the indexed result of [CodeGraph::build_for_query]. A plain
+    /// graph retains only the first edge, not the rest of each site's evidence.
+    pub fn into_snapshot(self) -> Result<QuerySnapshot> {
+        match self {
+            Self::Snapshot(snap) => Ok(snap),
+            Self::Full(_) => anyhow::bail!(
+                "graph has no site index; build a query snapshot from the original inputs"
+            ),
+        }
+    }
+
     pub fn apply_test_paths(&mut self, test_paths: &globset::GlobSet) {
         match self {
             Self::Full(graph) => graph.apply_test_paths(test_paths),
@@ -181,6 +207,9 @@ impl QueryGraph {
                     if test_paths.is_match(&sym.file) {
                         sym.is_test = true;
                     }
+                }
+                for call in &mut snap.sites.unresolved {
+                    call.test |= test_paths.is_match(&call.file);
                 }
                 for anchor in &mut snap.graph.file_doc_refs {
                     if let Some(path) = snap.graph.files.get(anchor.target_file_idx as usize) {
@@ -249,7 +278,8 @@ enum BuildKind {
     IrSignatures,
 }
 
-fn source_hash(lang: Language, bytes: &[u8], md_fp: &[u8]) -> String {
+/// Content key for one extract, including the Markdown dialect when relevant.
+pub fn source_hash(lang: Language, bytes: &[u8], md_fp: &[u8]) -> String {
     if lang != Language::Markdown {
         return blake3::hash(bytes).to_hex().to_string();
     }
@@ -257,6 +287,18 @@ fn source_hash(lang: Language, bytes: &[u8], md_fp: &[u8]) -> String {
     hash.update(bytes);
     hash.update(md_fp);
     hash.finalize().to_hex().to_string()
+}
+
+/// Syntax used to refine a code edge must describe the indexed bytes,
+/// even if the source provider now points at a different revision.
+fn read_code(read: &impl Fn(&str) -> Option<String>, path: &str, digest: &str) -> Option<String> {
+    read(path).filter(|src| blake3::hash(src.as_bytes()).to_hex().as_str() == digest)
+}
+
+impl QuerySnapshot {
+    fn read_code(&self, read: &impl Fn(&str) -> Option<String>, path: &str) -> Option<String> {
+        read_code(read, path, self.sites.hashes.get(path)?)
+    }
 }
 
 /// Read each input once for graph and similarity queries. Only whole-repo
@@ -269,14 +311,20 @@ fn load_extracts(
     md_cfg: &MarkdownConfig,
     md_fp: &[u8],
     profile_start: Option<std::time::Instant>,
-) -> (Vec<FileExtract>, Vec<ManifestEntry>) {
-    // A scoped Git query can reuse individual blobs without decoding cache.bin.
-    let prev_cache = store
+) -> (Vec<FileExtract>, Vec<ManifestEntry>, SourceGaps) {
+    // Scoped and IR-only Git queries can use individual shared blobs.
+    // In particular, the hook just populated them during source capture.
+    let checkout = store.filter(|s| s.uses_checkout_cache());
+    let need_manifest =
+        checkout.is_some() && matches!(build, BuildKind::WholeRepo | BuildKind::IrSignatures);
+    let (prev_cache, recovery) = checkout
         .filter(|s| {
-            s.uses_checkout_cache()
-                && (!matches!(build, BuildKind::Scoped) || s.shared_blobs_dir().is_none())
+            !matches!(build, BuildKind::Scoped | BuildKind::IrSignatures)
+                || s.shared_blobs_dir().is_none()
         })
-        .map(CacheStore::load);
+        .map(CacheStore::load_with_recovery)
+        .unzip();
+    let mut recovery = recovery.unwrap_or_default();
     let loaded = std::time::Instant::now();
     let md_fp_hash = *blake3::hash(md_fp).as_bytes();
     let md_fp_changed = prev_cache.as_ref().is_some_and(|c| c.md_fp != md_fp_hash);
@@ -285,22 +333,21 @@ fn load_extracts(
     enum Probe {
         Unchanged,
         Retag(FileStat),
-        Loaded(Box<CachedFile>),
+        Loaded(Box<CachedFile>, Option<usize>),
     }
 
     let probes: Vec<_> = files
         .par_iter()
         .enumerate()
         .filter_map(|(idx, df)| {
-            let (cached, stat) = match &prev_cache {
-                Some(cache) => (
-                    cache
-                        .files
-                        .get(&df.rel_path)
-                        .filter(|c| c.extract.lang == df.lang),
-                    FileStat::from_path(&df.abs_path).unwrap_or_default(),
-                ),
-                None => (None, FileStat::default()),
+            let cached = prev_cache
+                .as_ref()
+                .and_then(|cache| cache.files.get(&df.rel_path))
+                .filter(|c| c.extract.lang == df.lang);
+            let stat = if need_manifest || prev_cache.is_some() {
+                FileStat::from_path(&df.abs_path).unwrap_or_default()
+            } else {
+                FileStat::default()
             };
             if (df.lang != Language::Markdown || !md_fp_changed)
                 && cached.is_some_and(|entry| entry.stat == stat)
@@ -312,25 +359,57 @@ fn load_extracts(
             if cached.is_some_and(|entry| entry.extract.blake3 == hash) {
                 return Some((idx, Probe::Retag(stat)));
             }
+            let mut gap = None;
             let extract = store
-                .and_then(|s| s.load_shared_blob(&df.rel_path, df.lang, &hash))
+                .and_then(|s| s.load_shared_evidence(&df.rel_path, df.lang, &hash))
+                .map(|(extract, facts)| {
+                    gap = facts.and_then(|f| f.recovery_line);
+                    extract
+                })
                 .or_else(|| {
-                    let src = String::from_utf8_lossy(&bytes);
-                    let extract =
-                        lang::extract_file_with_config(&df.rel_path, df.lang, &src, hash, md_cfg)
-                            .ok()?;
-                    if let Some(store) = store {
+                    let src = std::str::from_utf8(&bytes).ok()?;
+                    let (extract, recovery) = lang::extract_observing(
+                        &df.rel_path,
+                        df.lang,
+                        src,
+                        hash,
+                        md_cfg,
+                        ParseControl::default(),
+                        |_| {},
+                    )
+                    .ok()?;
+                    gap = recovery;
+                    // Bare blobs contain no diagnostics. Only share partial
+                    // parses when accompanied by their full syntax facts.
+                    if gap.is_none()
+                        && let Some(store) = store
+                    {
                         store.save_shared_blob(&extract);
                     }
                     Some(extract)
                 })?;
-            Some((idx, Probe::Loaded(Box::new(CachedFile { stat, extract }))))
+            Some((
+                idx,
+                Probe::Loaded(Box::new(CachedFile { stat, extract }), gap),
+            ))
         })
         .collect();
     let parsed = std::time::Instant::now();
 
     let mut extracts = Vec::with_capacity(probes.len());
-    let mut manifest = Vec::new();
+    let mut manifest = Vec::with_capacity(if need_manifest { probes.len() } else { 0 });
+    let mut keep = |cached: CachedFile| {
+        if need_manifest {
+            manifest.push(ManifestEntry {
+                rel_path: cached.extract.file.clone(),
+                lang: cached.extract.lang,
+                stat: cached.stat,
+                blake3: cached.extract.blake3.clone(),
+            });
+        }
+        extracts.push(cached.extract);
+    };
+    let mut gaps = SourceGaps::default();
     if let (Some(store), Some(mut cache)) = (store, prev_cache) {
         let mut active = Vec::with_capacity(probes.len());
         let mut changed = cache.version != PARSER_VERSION || md_fp_changed;
@@ -346,7 +425,12 @@ fn load_extracts(
                         entry.stat = stat;
                     }
                 }
-                Probe::Loaded(file) => {
+                Probe::Loaded(file, gap) => {
+                    if let Some(line) = gap {
+                        recovery.insert(path.clone(), line);
+                    } else {
+                        recovery.remove(path);
+                    }
                     cache.files.insert(path.clone(), *file);
                 }
             }
@@ -366,31 +450,26 @@ fn load_extracts(
             cache.files.retain(|rel, _| root.join(rel).exists());
         }
         if changed || prev_len != cache.files.len() {
-            store.save(&cache);
+            recovery.retain(|path, _| cache.files.contains_key(path));
+            store.save_with_recovery(&cache, &recovery);
         }
 
-        let need_manifest = matches!(build, BuildKind::WholeRepo | BuildKind::IrSignatures);
-        if need_manifest {
-            manifest.reserve(active.len());
-        }
         // Move out the requested extracts in input order, without cloning.
         for path in active {
             if let Some(cached) = cache.files.remove(path) {
-                if need_manifest {
-                    manifest.push(ManifestEntry {
-                        rel_path: cached.extract.file.clone(),
-                        lang: cached.extract.lang,
-                        stat: cached.stat,
-                        blake3: cached.extract.blake3.clone(),
-                    });
+                if let Some(line) = recovery.remove(path) {
+                    gaps.recovered.insert(path.to_owned(), line);
                 }
-                extracts.push(cached.extract);
+                keep(cached);
             }
         }
     } else {
         for (_, probe) in probes {
-            if let Probe::Loaded(file) = probe {
-                extracts.push(file.extract);
+            if let Probe::Loaded(file, gap) = probe {
+                if let Some(line) = gap {
+                    gaps.recovered.insert(file.extract.file.clone(), line);
+                }
+                keep(*file);
             }
         }
     }
@@ -412,7 +491,137 @@ fn load_extracts(
         );
         eprintln!("[profile]   {label}cache_save: {:.3}s", saved.as_secs_f64());
     }
-    (extracts, manifest)
+    if extracts.len() != files.len() {
+        let indexed: FxHashSet<_> = extracts.iter().map(|e| e.file.as_str()).collect();
+        gaps.skipped = files
+            .iter()
+            .filter(|f| !indexed.contains(f.rel_path.as_str()))
+            .map(|f| f.rel_path.clone())
+            .collect();
+    }
+    (extracts, manifest, gaps)
+}
+
+/// A full graph with the package metadata used during resolution. Keep
+/// it for reuse queries: an ordinary CodeGraph can be edge-only and
+/// cannot reconstruct dependency boundaries from a later source reader.
+pub struct SourceIndex {
+    graph: CodeGraph,
+    cargo: HashMap<String, String>,
+    go_modules: Vec<(String, String)>,
+    incomplete: BTreeSet<String>,
+    skipped: Vec<String>,
+    proposed: Option<String>,
+}
+
+impl SourceIndex {
+    /// Build from a single in-memory snapshot without filesystem access.
+    pub fn from_sources<'a, S, B>(
+        sources: &'a [(S, B)],
+        opts: &SourceBuildOptions<'a>,
+    ) -> Result<Self>
+    where
+        S: AsRef<str> + Sync,
+        B: AsRef<[u8]> + Sync,
+    {
+        let (mut index, _) = CodeGraph::index_sources(sources, opts, |_, _| None::<()>)?;
+        // A listed manifest with no readable contents is not the same
+        // as a checkout with no manifest at all.
+        let paths = sources
+            .iter()
+            .map(|(path, _)| path.as_ref())
+            .chain(opts.known_paths.into_iter().flatten().map(String::as_str));
+        for path in paths.filter(|p| p.ends_with("Cargo.toml")) {
+            let path = normalize_rel_path(path);
+            if (path == "Cargo.toml" || path.ends_with("/Cargo.toml"))
+                && !index.cargo.contains_key(&path)
+            {
+                index.incomplete.insert(path);
+            }
+        }
+        Ok(index)
+    }
+
+    /// Index one checkout, optionally substituting a complete draft.
+    /// Only the other files' extracts can enter the disk cache.
+    pub fn build(
+        root: &Path,
+        files: &[DiscoveredFile],
+        use_cache: bool,
+        cfg: &crate::config::KagamiConfig,
+        draft: Option<(&str, &str)>,
+    ) -> Result<Self> {
+        let md_cfg = &cfg.markdown;
+        let md = md_cfg.fingerprint_bytes();
+        let store = CacheStore::new(root);
+        let (mut extracts, _, gaps) = load_extracts(
+            root,
+            files,
+            use_cache.then_some(&store),
+            BuildKind::WithExtracts,
+            md_cfg,
+            &md,
+            None,
+        );
+        let mut proposed = None;
+        if let Some((path, text)) = draft {
+            let language = detect_language(Path::new(path))
+                .ok_or_else(|| anyhow::anyhow!("unsupported draft: {path}"))?;
+            let draft = lang::extract_file_with_config(
+                path,
+                language,
+                text,
+                source_hash(language, text.as_bytes(), &md),
+                md_cfg,
+            )?;
+            if !root.join(path).exists() {
+                proposed = Some(path.to_owned());
+            }
+            extracts.retain(|e| e.file != path);
+            extracts.push(draft);
+            extracts.sort_unstable_by(|a, b| a.file.cmp(&b.file));
+        }
+        let mut cargo = HashMap::new();
+        let mut gaps_in_cargo = BTreeSet::new();
+        let rust = extracts
+            .iter()
+            .filter(|e| e.lang == Language::Rust)
+            .map(|e| e.file.as_str())
+            .collect::<Vec<_>>();
+        for path in collect_cargo_manifest_paths(root, &rust) {
+            match fs::read_to_string(root.join(&path)) {
+                Ok(contents) => {
+                    cargo.insert(path, contents);
+                }
+                Err(_) => {
+                    gaps_in_cargo.insert(path);
+                }
+            }
+        }
+        let crates = discover_cargo_crates_from_manifests(&cargo, &extracts);
+        let mut index = CodeGraph::from_extracts_internal(
+            extracts,
+            crates,
+            PathExistence::Fs(root),
+            md_cfg.build_roots_globset()?.as_ref(),
+            ParseControl::default(),
+            None,
+            None,
+        )?;
+        index.incomplete.extend(gaps_in_cargo);
+        index.cargo = cargo;
+        index.proposed = proposed;
+        index.skipped = gaps.skipped;
+        if let Some(paths) = cfg.build_test_paths_globset()? {
+            index.graph.apply_test_paths(&paths);
+        }
+        Ok(index)
+    }
+
+    /// Reuse the same graph for other analyses without a second parse.
+    pub fn graph(&self) -> &CodeGraph {
+        &self.graph
+    }
 }
 
 pub struct CodeGraph {
@@ -523,6 +732,17 @@ impl CodeGraph {
         strict_literals: bool,
         md_cfg: &MarkdownConfig,
     ) -> Result<IrSigCache> {
+        Self::load_ir_query(root, files, use_cache, strict_literals, md_cfg).map(|(sig, _)| sig)
+    }
+
+    /// Read-only signature query with gaps from the same indexed inputs.
+    pub fn load_ir_query(
+        root: &Path,
+        files: &[DiscoveredFile],
+        use_cache: bool,
+        strict_literals: bool,
+        md_cfg: &MarkdownConfig,
+    ) -> Result<(IrSigCache, SourceGaps)> {
         let prof = std::env::var_os("KAGAMI_PROFILE").is_some();
         let t0 = std::time::Instant::now();
         let store = CacheStore::new(root);
@@ -549,7 +769,7 @@ impl CodeGraph {
             return Ok(sig);
         }
 
-        let (mut extracts, manifest_entries) = load_extracts(
+        let (mut extracts, manifest_entries, gaps) = load_extracts(
             root,
             files,
             use_cache.then_some(&store),
@@ -569,13 +789,15 @@ impl CodeGraph {
         let sig = crate::ir::similar::build_ir_sig_cache(&extracts, fingerprint, strict_literals);
         let t_sig = t0.elapsed();
 
-        if use_cache {
+        // A skipped input has no manifest entry. Persisting this query
+        // would replay its gap when the file leaves the index.
+        if use_cache && gaps.skipped.is_empty() {
             let manifest = IrManifest {
                 version: PARSER_VERSION,
                 fingerprint,
                 files: manifest_entries,
             };
-            store.save_ir_sig(&sig);
+            store.save_ir_query(&sig, &gaps);
             store.save_ir_manifest_parts(&manifest, &cargo);
         }
 
@@ -590,7 +812,7 @@ impl CodeGraph {
                 (t0.elapsed() - t_sig).as_secs_f64()
             );
         }
-        Ok(sig)
+        Ok((sig, gaps))
     }
 
     fn build_internal(
@@ -643,11 +865,14 @@ impl CodeGraph {
         if let Some(cargo_paths) = &cargo_paths
             && let Some(snapshot) =
                 try_load_validated_snapshot(&store, root, files, cargo_paths, &md_fp, prof, t0)
+            // CacheStore::save_graph persists only edges. It is still
+            // valid for graph-only readers but not for site queries.
+            && (!compact || snapshot.sites.hashes.len() == files.len())
         {
             return Ok(QueryGraph::Snapshot(snapshot));
         }
 
-        let (extracts, manifest_entries) = load_extracts(
+        let (extracts, manifest_entries, gaps) = load_extracts(
             root,
             files,
             use_cache.then_some(&store),
@@ -663,6 +888,10 @@ impl CodeGraph {
         let t_crates = t0.elapsed();
         let md_roots = md_cfg.build_roots_globset().ok().flatten();
         let mut groups = FieldGroups::default();
+        let mut sites = SiteIndex {
+            gaps,
+            ..Default::default()
+        };
         let g = Self::from_extracts_internal(
             extracts,
             crate_roots,
@@ -670,7 +899,9 @@ impl CodeGraph {
             md_roots.as_ref(),
             ParseControl::default(),
             compact.then_some(&mut groups),
-        )?;
+            (compact || use_snapshot).then_some(&mut sites),
+        )?
+        .graph;
         let t_graph = t0.elapsed();
 
         let manifest = cargo_entries.map(|cargo_entries| {
@@ -683,21 +914,22 @@ impl CodeGraph {
                 watched_paths: g.watched_paths.clone(),
             }
         });
-        let grouped = !groups.reads.is_empty();
-        let result = if (manifest.is_some() || grouped)
+        let result = if (manifest.is_some() || compact)
             && let Some(snap) = g.snapshot(manifest.as_ref().map_or([0; 32], |m| m.fingerprint))
         {
-            let snapshot = QuerySnapshot::new(snap, groups.targets, groups.reads);
-            if let Some(manifest) = manifest {
+            let snapshot = QuerySnapshot::new(snap, groups.targets, groups.reads, sites);
+            if let Some(manifest) = manifest
+                && snapshot.sites.gaps.skipped.is_empty()
+            {
                 store.save_query_snapshot(&snapshot);
                 store.save_manifest(&manifest);
             }
-            if grouped {
+            if compact {
                 QueryGraph::Snapshot(snapshot)
             } else {
                 QueryGraph::Full(g)
             }
-        } else if grouped {
+        } else if compact {
             anyhow::bail!("unindexed graph endpoint");
         } else {
             QueryGraph::Full(g)
@@ -767,6 +999,19 @@ impl CodeGraph {
         B: AsRef<[u8]> + Sync,
         T: Send,
     {
+        Self::index_sources(sources, opts, inspect).map(|(index, facts)| (index.graph, facts))
+    }
+
+    fn index_sources<'a, S, B, T>(
+        sources: &'a [(S, B)],
+        opts: &SourceBuildOptions<'a>,
+        inspect: impl Fn(&str, lang::structure::Syntax<'_>) -> Option<T> + Sync,
+    ) -> Result<(SourceIndex, HashMap<String, T>)>
+    where
+        S: AsRef<str> + Sync,
+        B: AsRef<[u8]> + Sync,
+        T: Send,
+    {
         let control = ParseControl {
             cancel: opts.cancel,
             parse_timeout_micros: opts.parse_timeout_micros,
@@ -778,47 +1023,7 @@ impl CodeGraph {
         let md_roots = opts.markdown.build_roots_globset()?;
         let md_fp = opts.markdown.fingerprint_bytes();
 
-        let mut merged_manifests: HashMap<String, String> =
-            HashMap::with_capacity(opts.cargo_manifests.len());
-        for (rel, content) in &opts.cargo_manifests {
-            merged_manifests.insert(normalize_rel_path(rel), content.clone());
-        }
-        let mut virtual_text_files: HashMap<String, String> = HashMap::new();
-
-        let mut virtual_paths: HashSet<String> = HashSet::with_capacity(
-            sources.len() + merged_manifests.len() + opts.known_paths.map_or(0, HashSet::len),
-        );
-        let mut virtual_files: HashSet<String> = HashSet::with_capacity(
-            sources.len() + merged_manifests.len() + opts.known_paths.map_or(0, HashSet::len),
-        );
-        let mut insert_virtual_path = |raw: &str| {
-            let norm = normalize_rel_path(raw);
-            let is_explicit_dir = norm.ends_with('/');
-            let trimmed = norm.trim_end_matches('/');
-            if trimmed.is_empty() {
-                return;
-            }
-            if !is_explicit_dir {
-                virtual_files.insert(trimmed.to_string());
-            }
-            virtual_paths.insert(trimmed.to_string());
-            let mut parent = trimmed;
-            while let Some((dir, _)) = parent.rsplit_once('/') {
-                if !virtual_paths.insert(dir.to_string()) {
-                    break;
-                }
-                parent = dir;
-            }
-        };
-
-        for rel in merged_manifests.keys() {
-            insert_virtual_path(rel);
-        }
-        if let Some(known) = opts.known_paths {
-            for rel in known {
-                insert_virtual_path(rel);
-            }
-        }
+        let mut tree = sources::VirtualTree::new(opts, sources.len());
 
         struct WorkItem<'b> {
             rel_path: String,
@@ -836,26 +1041,8 @@ impl CodeGraph {
             if trimmed.is_empty() {
                 continue;
             }
-            insert_virtual_path(trimmed);
             let raw_bytes = bytes.as_ref();
-            if (trimmed == "Cargo.toml" || trimmed.ends_with("/Cargo.toml"))
-                && !merged_manifests.contains_key(trimmed)
-                && let Ok(text) = std::str::from_utf8(raw_bytes)
-            {
-                merged_manifests.insert(trimmed.to_string(), text.to_string());
-            }
-            if (trimmed == "go.mod" || trimmed.ends_with("/go.mod"))
-                && !virtual_text_files.contains_key(trimmed)
-                && let Ok(text) = std::str::from_utf8(raw_bytes)
-            {
-                virtual_text_files.insert(trimmed.to_string(), text.to_string());
-            }
-            if (trimmed.ends_with(".json") || trimmed.ends_with(".jsonc"))
-                && !virtual_text_files.contains_key(trimmed)
-                && let Ok(text) = std::str::from_utf8(raw_bytes)
-            {
-                virtual_text_files.insert(trimmed.to_string(), text.to_string());
-            }
+            tree.insert(trimmed, raw_bytes);
             if let Some(ignores) = opts.extra_ignores
                 && ignores.is_match(trimmed)
             {
@@ -893,7 +1080,7 @@ impl CodeGraph {
                         }
                     },
                 ) {
-                    Ok(extract) => Ok(Some((extract, facts))),
+                    Ok((extract, _)) => Ok(Some((extract, facts))),
                     Err(err) if err.is::<CancelledError>() || control.is_cancelled() => {
                         Err(CancelledError.into())
                     }
@@ -902,9 +1089,16 @@ impl CodeGraph {
             })
             .collect();
         let mut by_file = HashMap::new();
+        let mut skipped = Vec::new();
         let extracts: Vec<FileExtract> = parsed?
             .into_iter()
-            .flatten()
+            .zip(work)
+            .filter_map(|(parsed, item)| {
+                if parsed.is_none() {
+                    skipped.push(item.rel_path);
+                }
+                parsed
+            })
             .map(|(extract, facts)| {
                 if let Some(value) = facts {
                     by_file.insert(extract.file.clone(), value);
@@ -917,23 +1111,12 @@ impl CodeGraph {
             return Err(CancelledError.into());
         }
 
-        let crate_roots = discover_cargo_crates_from_manifests(&merged_manifests, &extracts);
-        let mut graph = Self::from_extracts_internal(
-            extracts,
-            crate_roots,
-            PathExistence::Virtual {
-                paths: &virtual_paths,
-                files: &virtual_files,
-                text_files: &virtual_text_files,
-            },
-            md_roots.as_ref(),
-            control,
-            None,
-        )?;
+        let mut index = tree.resolve(extracts, md_roots.as_ref(), control, None, None)?;
         if let Some(tp) = opts.test_paths {
-            graph.apply_test_paths(tp);
+            index.graph.apply_test_paths(tp);
         }
-        Ok((graph, by_file))
+        index.skipped = skipped;
+        Ok((index, by_file))
     }
 
     pub fn from_extracts(extracts: Vec<FileExtract>) -> Self {
@@ -964,8 +1147,10 @@ impl CodeGraph {
             md_extra_roots,
             ParseControl::default(),
             None,
+            None,
         )
         .expect("from_extracts_internal is infallible without cancellation")
+        .graph
     }
 
     fn from_extracts_internal(
@@ -975,13 +1160,47 @@ impl CodeGraph {
         md_extra_roots: Option<&globset::GlobSet>,
         control: ParseControl<'_>,
         mut field_groups: Option<&mut FieldGroups>,
-    ) -> Result<Self> {
+        mut sites: Option<&mut SiteIndex>,
+    ) -> Result<SourceIndex> {
         if control.is_cancelled() {
             return Err(CancelledError.into());
         }
+        if let Some(sites) = sites.as_deref_mut() {
+            sites.hashes = extracts
+                .iter()
+                .map(|ext| (ext.file.clone(), ext.blake3.clone()))
+                .collect();
+        }
+        // A Rust associated function with no self parameter cannot be
+        // called through a receiver. Keep the distinction after dropping IR.
+        let associated: FxHashSet<_> = extracts
+            .iter()
+            .filter(|ext| ext.lang == Language::Rust)
+            .flat_map(|ext| &ext.ir_funcs)
+            .filter(|f| f.name.contains("::") && f.params.first().is_none_or(|p| p != "self"))
+            .map(|f| f.symbol_id.clone())
+            .collect();
         let prof = std::env::var_os("KAGAMI_PROFILE").is_some();
         let t0 = std::time::Instant::now();
-        crate::graph::rust_index::propagate_rust_cfg_test_modules(&mut extracts, &crate_roots);
+        let mut rust_modules =
+            rust_index::propagate_rust_cfg_test_modules(&mut extracts, &crate_roots);
+        if let Some(sites) = sites.as_deref_mut() {
+            for ext in &mut extracts {
+                if !ext.is_generated
+                    && ext
+                        .ir_funcs
+                        .iter()
+                        .any(|f| crate::lang::guards::candidate(&f.body))
+                {
+                    sites.guard_files.push(ext.file.clone());
+                }
+                // Compact queries keep only guard eligibility. Release IR
+                // before allocating resolution indexes and edges.
+                if field_groups.is_some() {
+                    ext.ir_funcs = Vec::new();
+                }
+            }
+        }
         let total_syms: usize = extracts.iter().map(|e| e.symbols.len()).sum();
         let mut symbols: HashMap<String, Symbol> = HashMap::with_capacity(total_syms);
         let mut known_files: HashSet<&str> = HashSet::with_capacity(extracts.len());
@@ -1052,11 +1271,13 @@ impl CodeGraph {
         let tsconfig_index = TsConfigIndex::build(&extracts, path_check, &mut watched_paths);
         let mut seen_go_mod_watched: HashSet<String> =
             watched_paths.iter().map(|(p, _)| p.clone()).collect();
+        let mut incomplete = BTreeSet::new();
         let module_roots = markdown::discover_go_modules(
             path_check,
             &extracts,
             &mut watched_paths,
             &mut seen_go_mod_watched,
+            &mut incomplete,
         );
 
         let mut go_modules = HashMap::new();
@@ -1067,13 +1288,25 @@ impl CodeGraph {
                 .or_insert_with(|| go_package_path(dir, &module_roots));
         }
 
+        if let Some(sites) = sites.as_deref_mut() {
+            dead::index_files(
+                sites,
+                &extracts,
+                &known_files,
+                &tsconfig_index,
+                std::mem::take(&mut rust_modules.incoming),
+                &go_modules,
+            );
+        }
         let mut native_qnames = PhpSwiftIndex::default();
         for ext in &extracts {
             for sym in &ext.symbols {
                 if matches!(sym.lang, Language::Php | Language::Swift) {
                     native_qnames.add(sym, ext);
                 }
-                if matches!(sym.kind, SymbolKind::Field | SymbolKind::Variant) {
+                if matches!(sym.kind, SymbolKind::Field | SymbolKind::Variant)
+                    || rust_index::is_associated_const(sym)
+                {
                     continue;
                 }
                 if sym.kind == SymbolKind::Method {
@@ -1154,7 +1387,7 @@ impl CodeGraph {
             .iter()
             .map(|(k, v)| (k.clone(), (v.src_dir.clone(), v.lib_file.clone())))
             .collect();
-        let rust_index = RustTypeIndex::build(&extracts, &symbols, crate_roots);
+        let rust_index = RustTypeIndex::build(&extracts, &symbols, crate_roots, rust_modules);
         let t_rust = t0.elapsed();
         if control.is_cancelled() {
             return Err(CancelledError.into());
@@ -1182,21 +1415,22 @@ impl CodeGraph {
             sym_langs.push(sym.lang);
         }
 
+        #[derive(Clone, Copy)]
         struct RawResolvedEdge<'a> {
             group: Option<&'a [String]>,
             from_idx: u32,
             to_idx: u32,
             kind: EdgeKind,
             confidence: Confidence,
-            file_idx: u32,
+            ref_idx: u32,
             line: u32,
             cross_lang: bool,
         }
 
-        let per_file_edges_res: Result<Vec<Vec<RawResolvedEdge>>> = extracts
+        let record_sites = sites.is_some();
+        let per_file_edges_res: Result<Vec<_>> = extracts
             .par_iter()
-            .enumerate()
-            .map(|(file_idx, ext)| {
+            .map(|ext| {
                 if control.is_cancelled() {
                     return Err(CancelledError.into());
                 }
@@ -1216,7 +1450,8 @@ impl CodeGraph {
                 let mut qbuf = String::with_capacity(64);
                 let mut mod_spec_cache: FxHashMap<String, Option<String>> = FxHashMap::default();
                 let mut local_edges: Vec<RawResolvedEdge> = Vec::new();
-                let mut seen_refs = FxHashSet::default();
+                let mut seen_refs = FxHashMap::<_, (std::ops::Range<usize>, bool)>::default();
+                let mut unresolved = Vec::new();
                 let mut last_from: (&str, Option<u32>) = ("", None);
                 for (ref_idx, r) in ext.refs.iter().enumerate() {
                     if ref_idx & 63 == 0 && control.is_cancelled() {
@@ -1235,17 +1470,47 @@ impl CodeGraph {
                             None => continue,
                         }
                     };
-                    // Edge dedup keeps the first line. Resolve identical inputs once
-                    // per file, without merging shadowed receivers or distinct callers.
-                    if !seen_refs.insert((
+                    // Resolve identical inputs once per caller. Repeat only the
+                    // compact site, never the receiver/type search.
+                    use std::collections::hash_map::Entry;
+                    let gap = || UnresolvedMember {
+                        kind: r.kind,
+                        package: ext.package_or_module.clone(),
+                        name: r.target_name.clone(),
+                        file: ext.file.clone(),
+                        line: r.line as u32,
+                        lang: ext.lang,
+                        test: symbols[&r.from_symbol_id].is_test,
+                    };
+                    let (recorded, has_gap) = match seen_refs.entry((
                         from_idx,
                         r.kind,
                         r.target_name.as_str(),
                         r.qualifier.as_deref(),
                         r.receiver_chain.as_deref(),
                     )) {
-                        continue;
-                    }
+                        Entry::Occupied(entry) => {
+                            if record_sites {
+                                let (edges, has_gap) = entry.get();
+                                if *has_gap {
+                                    unresolved.push(gap());
+                                }
+                                for idx in edges.clone() {
+                                    let edge: RawResolvedEdge = local_edges[idx];
+                                    if edge.line != r.line as u32 {
+                                        local_edges.push(RawResolvedEdge {
+                                            line: r.line as u32,
+                                            ..edge
+                                        });
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        Entry::Vacant(slot) => {
+                            slot.insert((local_edges.len()..local_edges.len(), false))
+                        }
+                    };
                     let resolved = if ext.lang == Language::Rust && r.kind == EdgeKind::FieldRead {
                         if let Some(hits) = resolve_typed_field(
                             ext,
@@ -1257,12 +1522,16 @@ impl CodeGraph {
                         ) {
                             hits
                         } else {
-                            let fields = rust_index.lookup_fields_in_crate(
+                            let (fields, external) = rust_index.lookup_fields_in_crate(
                                 &ext.file,
                                 &ext.package_or_module,
                                 &r.target_name,
                                 symbols[&r.from_symbol_id].is_test,
                             );
+                            if record_sites && external {
+                                unresolved.push(gap());
+                                *has_gap = true;
+                            }
                             // Keep one reference to the bucket through parallel
                             // resolution, even for consumers needing all pairs.
                             if let Some(first) = fields.first() {
@@ -1272,11 +1541,12 @@ impl CodeGraph {
                                     to_idx: sym_to_idx[first.as_str()],
                                     kind: r.kind,
                                     confidence: Confidence::Heuristic,
-                                    file_idx: file_idx as u32,
+                                    ref_idx: ref_idx as u32,
                                     line: r.line as u32,
                                     cross_lang: false,
                                 });
                             }
+                            recorded.end = local_edges.len();
                             continue;
                         }
                     } else {
@@ -1308,11 +1578,47 @@ impl CodeGraph {
                     } else {
                         resolved
                     };
+                    if record_sites
+                        && resolved.is_empty()
+                        && r.kind == EdgeKind::Calls
+                        && r.receiver_chain.as_ref().is_none_or(Vec::is_empty)
+                        && r.qualifier.as_ref().is_some_and(|q| {
+                            q.starts_with(char::is_lowercase)
+                                && q.chars().all(|c| c.is_alphanumeric() || c == '_')
+                                && !alias_map.contains_key(q.as_str())
+                        })
+                        && by_pkg_name
+                            .get(&(
+                                ext.lang,
+                                ext.package_or_module.as_str(),
+                                r.target_name.as_str(),
+                            ))
+                            .is_some_and(|ids| {
+                                ids.iter().any(|id| {
+                                    let candidate = &symbols[id];
+                                    candidate.kind == SymbolKind::Method
+                                        && !associated.contains(id)
+                                        && (ext.lang != Language::Rust
+                                            || rust_index
+                                                .is_visible_from_file(&ext.file, candidate))
+                                })
+                            })
+                    {
+                        unresolved.push(gap());
+                        *has_gap = true;
+                    }
                     let is_go_linkname = ext.lang == Language::Go
                         && r.qualifier
                             .as_deref()
                             .is_some_and(|q| q.starts_with("go:linkname:"));
                     for (target_id, conf) in resolved {
+                        if ext.lang == Language::Rust
+                            && r.kind == EdgeKind::Calls
+                            && r.receiver_chain.is_some()
+                            && associated.contains(&target_id)
+                        {
+                            continue;
+                        }
                         let Some(&to_idx) = sym_to_idx.get(target_id.as_str()) else {
                             continue;
                         };
@@ -1325,8 +1631,16 @@ impl CodeGraph {
                             from_idx,
                             to_idx,
                             kind: r.kind,
-                            confidence: conf,
-                            file_idx: file_idx as u32,
+                            // A dynamic loader may consume the default export
+                            // (e.g. React.lazy); the import alone is not a call.
+                            confidence: if r.kind == EdgeKind::Imports
+                                && r.target_name == "<default>"
+                            {
+                                Confidence::Heuristic
+                            } else {
+                                conf
+                            },
+                            ref_idx: ref_idx as u32,
                             line: r.line as u32,
                             cross_lang,
                         });
@@ -1337,14 +1651,15 @@ impl CodeGraph {
                                 to_idx: from_idx,
                                 kind: r.kind,
                                 confidence: conf,
-                                file_idx: file_idx as u32,
+                                ref_idx: ref_idx as u32,
                                 line: r.line as u32,
                                 cross_lang,
                             });
                         }
                     }
+                    recorded.end = local_edges.len();
                 }
-                Ok(local_edges)
+                Ok((local_edges, unresolved))
             })
             .collect();
         let per_file_edges = per_file_edges_res?;
@@ -1353,20 +1668,55 @@ impl CodeGraph {
             return Err(CancelledError.into());
         }
 
-        let total_raw_edges: usize = per_file_edges.iter().map(Vec::len).sum();
+        let total_raw_edges: usize = per_file_edges.iter().map(|(edges, _)| edges.len()).sum();
         let mut edges: Vec<Edge> = Vec::with_capacity(total_raw_edges);
         let mut seen = EdgeDedup::with_index(sym_to_idx, total_raw_edges);
         let mut group_ids = FxHashMap::default();
-        let mut seen_reads = FxHashSet::default();
-        for file_edges in per_file_edges {
+        let mut seen_reads = FxHashMap::default();
+        for (ext, (file_edges, unresolved)) in extracts.iter().zip(per_file_edges) {
+            if let Some(sites) = sites.as_deref_mut() {
+                sites.unresolved.extend(unresolved);
+            }
+            let repeated = sites
+                .as_ref()
+                .map(|_| lang::site::repeated_names(ext))
+                .unwrap_or_default();
             for re in file_edges {
-                let mut emit = |to_idx: u32| {
+                let reference = &ext.refs[re.ref_idx as usize];
+                let mut emit = |edges: &mut Vec<Edge>, to_idx: u32, indexed: Option<u32>| {
+                    if re.kind == EdgeKind::Calls
+                        && let Some(sites) = sites.as_deref_mut()
+                        && let Some(binding) = crate::lang::site::Binding::for_call(
+                            ext.lang,
+                            reference,
+                            &symbols[sym_ids[to_idx as usize]],
+                            repeated.contains(&(re.line, reference.target_name.as_str())),
+                        )
+                    {
+                        let id = indexed.unwrap_or(edges.len() as u32);
+                        let names = sites
+                            .bindings
+                            .entry(SiteIndex::binding_key(id, re.line))
+                            .or_default();
+                        if !names.contains(&binding) {
+                            names.push(binding);
+                        }
+                    }
+                    if let Some(first) = indexed {
+                        let prior = &mut edges[first as usize];
+                        if prior.line == re.line as usize {
+                            prior.confidence = prior.confidence.max(re.confidence);
+                        } else if let Some(sites) = sites.as_deref_mut() {
+                            sites.repeats.push((first, re.line, re.confidence));
+                        }
+                        return;
+                    }
                     edges.push(Edge {
                         from: sym_ids[re.from_idx as usize].to_string(),
                         to: sym_ids[to_idx as usize].to_string(),
                         kind: re.kind,
                         confidence: re.confidence,
-                        file: extracts[re.file_idx as usize].file.clone(),
+                        file: ext.file.clone(),
                         line: re.line as usize,
                         cross_lang: re.cross_lang,
                         via_bridge: None,
@@ -1376,31 +1726,34 @@ impl CodeGraph {
                     // A field belongs to one crate/name bucket. Its production
                     // list is a subset of its test-visible list.
                     let key = (re.to_idx, fields.len());
-                    if !seen_reads.insert((re.from_idx, key)) {
-                        continue;
-                    }
                     if let Some(groups) = field_groups.as_deref_mut() {
                         let id = *group_ids.entry(key).or_insert_with(|| {
                             groups.targets.push(fields.to_vec());
                             groups.targets.len() - 1
                         });
-                        // The representative only lives until snapshot conversion.
-                        emit(re.to_idx);
-                        groups.reads.push((edges.len() - 1, id));
+                        let first = first_site(seen_reads.entry((re.from_idx, key)), edges.len());
+                        if first.is_none() {
+                            groups.reads.push((edges.len(), id));
+                        }
+                        emit(&mut edges, re.to_idx, first);
                     } else {
                         for field in fields {
                             let to_idx = seen.sym_to_idx[field.as_str()];
-                            if to_idx != re.from_idx
-                                && seen.insert_indices(re.from_idx, to_idx, re.kind)
-                            {
-                                emit(to_idx);
+                            if to_idx != re.from_idx {
+                                let first = first_site(
+                                    seen.seen_interned.entry((re.from_idx, to_idx, re.kind)),
+                                    edges.len(),
+                                );
+                                emit(&mut edges, to_idx, first);
                             }
                         }
                     }
-                } else if re.from_idx != re.to_idx
-                    && seen.insert_indices(re.from_idx, re.to_idx, re.kind)
-                {
-                    emit(re.to_idx);
+                } else if re.from_idx != re.to_idx {
+                    let first = first_site(
+                        seen.seen_interned.entry((re.from_idx, re.to_idx, re.kind)),
+                        edges.len(),
+                    );
+                    emit(&mut edges, re.to_idx, first);
                 }
             }
         }
@@ -1409,7 +1762,7 @@ impl CodeGraph {
         if control.is_cancelled() {
             return Err(CancelledError.into());
         }
-        bridges::materialize_bridges(&extracts, &symbols, &mut edges);
+        bridges::materialize(&extracts, &symbols, &mut edges, sites);
         materialize_wails_bindings(
             &extracts,
             &go_index,
@@ -1478,7 +1831,7 @@ impl CodeGraph {
         if control.is_cancelled() {
             return Err(CancelledError.into());
         }
-        let (outgoing, incoming) = if field_groups.as_ref().is_some_and(|g| !g.reads.is_empty()) {
+        let (outgoing, incoming) = if field_groups.is_some() {
             Default::default()
         } else {
             build_adjacency_lists(&symbols, &edges)
@@ -1536,17 +1889,24 @@ impl CodeGraph {
             .map(|ext| ext.file.clone())
             .collect();
 
-        Ok(Self {
-            extracts,
-            symbols,
-            edges,
-            outgoing,
-            incoming,
-            interface_impls,
-            unresolved_doc_links: md_res.unresolved_doc_links,
-            file_doc_refs: md_res.file_doc_refs,
-            watched_paths,
-            go_build_tagged_files,
+        Ok(SourceIndex {
+            graph: Self {
+                extracts,
+                symbols,
+                edges,
+                outgoing,
+                incoming,
+                interface_impls,
+                unresolved_doc_links: md_res.unresolved_doc_links,
+                file_doc_refs: md_res.file_doc_refs,
+                watched_paths,
+                go_build_tagged_files,
+            },
+            go_modules: module_roots,
+            incomplete,
+            cargo: HashMap::new(),
+            proposed: None,
+            skipped: Vec::new(),
         })
     }
 }
@@ -1560,7 +1920,9 @@ fn rust_manifest_paths(root: &Path, files: &[DiscoveredFile]) -> Vec<String> {
     collect_cargo_manifest_paths(root, &rust_rel_paths)
 }
 
-fn collect_repo_manifest_paths(root: &Path, files: &[DiscoveredFile]) -> Vec<String> {
+/// Auxiliary Cargo, Go and script configurations consulted when resolving
+/// code in this checkout, including inherited tsconfig files.
+pub fn collect_repo_manifest_paths(root: &Path, files: &[DiscoveredFile]) -> Vec<String> {
     let mut paths = rust_manifest_paths(root, files);
 
     let mut checked_go_dirs: FxHashSet<String> = FxHashSet::default();
@@ -1752,7 +2114,7 @@ fn try_load_validated_ir_sig(
     md_fp: &[u8],
     strict_literals: bool,
     profile_start: Option<std::time::Instant>,
-) -> Option<IrSigCache> {
+) -> Option<(IrSigCache, SourceGaps)> {
     let (mut manifest, mut cargo) = store.load_ir_manifest_parts()?;
     let expected_fp = compute_repo_fingerprint(&manifest.files, &cargo, md_fp);
     if manifest.fingerprint != expected_fp {
@@ -1762,7 +2124,7 @@ fn try_load_validated_ir_sig(
     manifest_dirty |= validate_manifests(root, cargo_paths, &mut cargo)?;
     let t_stat = profile_start.map(|start| start.elapsed());
 
-    let sig = store.load_ir_sig()?;
+    let (sig, gaps) = store.load_ir_query()?;
     if sig.fingerprint != manifest.fingerprint || sig.strict_literals != strict_literals {
         return None;
     }
@@ -1779,7 +2141,7 @@ fn try_load_validated_ir_sig(
     if manifest_dirty {
         store.save_ir_manifest_parts(&manifest, &cargo);
     }
-    Some(sig)
+    Some((sig, gaps))
 }
 
 fn hydrate_graph(snap: GraphSnapshot) -> Option<CodeGraph> {
@@ -2906,6 +3268,10 @@ fn resolve_ts_exported_symbol(
     {
         return Some(id.clone());
     }
+    // ECMAScript export * does not forward a default binding.
+    if target_name == "<default>" {
+        return None;
+    }
     let mut visited: HashSet<String> = HashSet::new();
     visited.insert(start_file.to_string());
     let mut queue: std::collections::VecDeque<(String, usize)> = std::collections::VecDeque::new();
@@ -2933,8 +3299,7 @@ fn resolve_ts_exported_symbol(
             }
         }
     }
-    // Fallback for same-name non-exported fallback (e.g. Svelte components or default bindings)
-    by_file_name.get(&(start_file, target_name)).cloned()
+    None
 }
 
 fn resolve_ts_module_file(qual: &str, known_files: &HashSet<&str>) -> Option<String> {
@@ -3336,45 +3701,40 @@ fn resolve_typed_field(
         .get(&r.from_symbol_id)
         .map(|s| s.is_test)
         .unwrap_or(false);
-    if let Some(ref chain) = r.receiver_chain {
-        let resolved_targets: Vec<String> = rust_index
-            .resolve_receiver_chains(
-                ext,
-                &r.from_symbol_id,
-                chain,
-                by_file_name,
-                by_pkg_name,
-                symbols,
-            )
-            .into_iter()
-            .filter_map(|(tid, depth)| if depth == 0 { Some(tid) } else { None })
-            .collect();
-        if !resolved_targets.is_empty() {
-            let mut hits: Vec<(String, Confidence)> = Vec::new();
-            let mut seen_ids: FxHashSet<String> = FxHashSet::default();
-            let mut has_concrete_struct = false;
-            for target_type_id in &resolved_targets {
-                if symbols
-                    .get(target_type_id.as_str())
-                    .is_some_and(|s| s.kind == SymbolKind::Struct)
-                {
-                    has_concrete_struct = true;
-                }
-                for fid in rust_index.lookup_fields_on_type(
-                    target_type_id,
-                    &r.target_name,
-                    caller_is_test,
-                    symbols,
-                ) {
-                    if seen_ids.insert(fid.clone()) {
-                        hits.push((fid, Confidence::Resolved));
-                    }
-                }
-            }
-            if !hits.is_empty() || has_concrete_struct {
-                return Some(hits);
+    let resolved_targets = rust_index.resolve_receiver_chains(
+        ext,
+        &r.from_symbol_id,
+        r.receiver_chain.as_deref()?,
+        by_file_name,
+        by_pkg_name,
+        symbols,
+    )?;
+    if resolved_targets.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut hits: Vec<(String, Confidence)> = Vec::new();
+    let mut seen_ids: FxHashSet<String> = FxHashSet::default();
+    let mut has_concrete_struct = false;
+    for target_type_id in &resolved_targets {
+        if symbols
+            .get(target_type_id.as_str())
+            .is_some_and(|s| s.kind == SymbolKind::Struct)
+        {
+            has_concrete_struct = true;
+        }
+        for fid in rust_index.lookup_fields_on_type(
+            target_type_id,
+            &r.target_name,
+            caller_is_test,
+            symbols,
+        ) {
+            if seen_ids.insert(fid.clone()) {
+                hits.push((fid, Confidence::Resolved));
             }
         }
+    }
+    if !hits.is_empty() || has_concrete_struct {
+        return Some(hits);
     }
     None
 }
@@ -3458,6 +3818,17 @@ fn resolve_ref(
     mod_spec_cache: &mut FxHashMap<String, Option<String>>,
     qbuf: &mut String,
 ) -> Vec<(String, Confidence)> {
+    if ext.lang == Language::Just {
+        // Recipe dependencies name recipes. Bare shell commands do not:
+        // an explicit `just build` has its own ExecTarget bridge.
+        if r.kind == EdgeKind::RecipeDep
+            && let Some(id) = by_file_name.get(&(ext.file.as_str(), r.target_name.as_str()))
+            && symbols[id].kind == SymbolKind::Recipe
+        {
+            return vec![(id.clone(), Confidence::Resolved)];
+        }
+        return vec![];
+    }
     // 0. Direct symbol ID match (e.g. Svelte component -> <module> script block)
     if r.qualifier.is_none() && symbols.contains_key(&r.target_name) {
         return vec![(r.target_name.clone(), Confidence::Resolved)];
@@ -3549,6 +3920,28 @@ fn resolve_ref(
                 symbols,
             ),
         };
+    }
+    if ext.lang == Language::Rust
+        && r.kind == EdgeKind::TypeRef
+        && let Some(owner) = &r.qualifier
+        && owner
+            .rsplit("::")
+            .next()
+            .is_some_and(|s| s.starts_with(char::is_uppercase))
+    {
+        let variants = rust_index.resolve_qualified_variant(
+            &ext.file,
+            &ext.package_or_module,
+            &ext.imports,
+            &r.from_symbol_id,
+            owner,
+            &r.target_name,
+            symbols.get(&r.from_symbol_id).is_some_and(|s| s.is_test),
+            symbols,
+        );
+        if !variants.is_empty() {
+            return variants;
+        }
     }
     if ext.lang == Language::Rust && r.kind == EdgeKind::VariantConstruct {
         let caller_is_test = symbols
@@ -3643,65 +4036,53 @@ fn resolve_ref(
     // 0c. Precise Rust receiver/field/method-return chain resolution
     if ext.lang == Language::Rust
         && let Some(ref chain) = r.receiver_chain
+        && let Some(resolved_targets) = rust_index.resolve_receiver_chains(
+            ext,
+            &r.from_symbol_id,
+            chain,
+            by_file_name,
+            by_pkg_name,
+            symbols,
+        )
     {
-        let resolved_targets: Vec<String> = rust_index
-            .resolve_receiver_chains(
-                ext,
-                &r.from_symbol_id,
-                chain,
-                by_file_name,
-                by_pkg_name,
-                symbols,
-            )
-            .into_iter()
-            .filter_map(|(tid, depth)| if depth == 0 { Some(tid) } else { None })
-            .collect();
-        if !resolved_targets.is_empty() {
-            let caller_is_test = symbols
-                .get(&r.from_symbol_id)
-                .map(|s| s.is_test)
-                .unwrap_or(false);
-            let mut hits: Vec<(String, Confidence)> = Vec::new();
-            let mut seen_ids: FxHashSet<String> = FxHashSet::default();
-            for target_type_id in resolved_targets {
-                let methods = rust_index.lookup_methods_on_type(
-                    &target_type_id,
-                    &r.target_name,
-                    caller_is_test,
-                );
-                if !methods.is_empty() {
-                    for id in methods {
-                        if seen_ids.insert(id.clone()) {
-                            hits.push((id, Confidence::Resolved));
-                        }
+        let caller_is_test = symbols[&r.from_symbol_id].is_test;
+        let mut hits: Vec<(String, Confidence)> = Vec::new();
+        let mut seen_ids: FxHashSet<String> = FxHashSet::default();
+        for target_type_id in resolved_targets {
+            let methods =
+                rust_index.lookup_methods_on_type(&target_type_id, &r.target_name, caller_is_test);
+            if !methods.is_empty() {
+                for id in methods {
+                    if seen_ids.insert(id.clone()) {
+                        hits.push((id, Confidence::Resolved));
                     }
-                    continue;
                 }
-                if symbols
+                continue;
+            }
+            if symbols
+                .get(&target_type_id)
+                .map(|s| s.kind == SymbolKind::Trait)
+                .unwrap_or(false)
+                && rust_index
+                    .trait_methods
                     .get(&target_type_id)
-                    .map(|s| s.kind == SymbolKind::Trait)
+                    .map(|ms| ms.contains(&r.target_name))
                     .unwrap_or(false)
-                    && rust_index
-                        .trait_methods
-                        .get(&target_type_id)
-                        .map(|ms| ms.contains(&r.target_name))
-                        .unwrap_or(false)
-                    && seen_ids.insert(target_type_id.clone())
-                {
-                    hits.push((target_type_id, Confidence::Resolved));
-                }
+                && seen_ids.insert(target_type_id.clone())
+            {
+                hits.push((target_type_id, Confidence::Resolved));
             }
-            if !hits.is_empty() {
-                return hits;
-            }
-            return rust_index.resolve_extension_trait_methods(
-                &ext.file,
-                &r.from_symbol_id,
-                &r.target_name,
-                caller_is_test,
-                symbols,
-            );
         }
+        if !hits.is_empty() {
+            return hits;
+        }
+        return rust_index.resolve_extension_trait_methods(
+            &ext.file,
+            &r.from_symbol_id,
+            &r.target_name,
+            caller_is_test,
+            symbols,
+        );
     }
 
     // 1. O(1) same-file match
@@ -3719,7 +4100,14 @@ fn resolve_ref(
                 r.kind == EdgeKind::TypeRef,
                 symbols,
             );
-            if !bare.is_empty() {
+            if !bare.is_empty()
+                || rust_index.imported(
+                    &ext.file,
+                    &r.from_symbol_id,
+                    r.target_name.trim_end_matches('!'),
+                    caller_is_test,
+                )
+            {
                 return bare;
             }
         }
@@ -3800,21 +4188,33 @@ fn resolve_ref(
             }
             return out;
         }
+        // A lexical receiver can have the same spelling as an imported
+        // module path, including when a parameter shadows the namespace.
+        let script_receiver = r.receiver_chain.is_some()
+            && matches!(
+                ext.lang,
+                Language::TypeScript | Language::JavaScript | Language::Svelte
+            );
         // Exact file-path qualifier (relative Svelte component, <script module>, or TS/JS relative import)
-        if let Some(id) = by_file_name.get(&(qual.as_str(), r.target_name.as_str())) {
+        if !script_receiver
+            && let Some(id) = by_file_name.get(&(qual.as_str(), r.target_name.as_str()))
+            && (!rel_import_paths.contains(qual.as_str())
+                || symbols[id].visibility == Visibility::Public)
+        {
             return vec![(id.clone(), Confidence::Resolved)];
         }
         if matches!(
             ext.lang,
             Language::TypeScript | Language::JavaScript | Language::Svelte
-        ) && known_files.contains(qual.as_str())
+        ) && !script_receiver
+            && known_files.contains(qual.as_str())
             && let Some((cls, method)) = r.target_name.split_once('.')
             && let Some(id) =
                 ts_index.resolve_class_method(qual, cls, method, by_file_name, symbols)
         {
             return vec![(id, Confidence::Resolved)];
         }
-        if rel_import_paths.contains(qual.as_str()) {
+        if !script_receiver && rel_import_paths.contains(qual.as_str()) {
             // Select the first existing target module by path priority before looking up the binding
             // so we never fall through to a lower-priority file (e.g. worker/index.ts when worker.ts exists).
             let target_file =
@@ -3894,35 +4294,12 @@ fn resolve_ref(
             return Vec::new();
         }
 
-        for sep in [".", "::"] {
-            qbuf.clear();
-            qbuf.push_str(qual);
-            qbuf.push_str(sep);
-            qbuf.push_str(&r.target_name);
-            if let Some(ids) = by_lang_qname.get(&(ext.lang, qbuf.as_str())) {
-                let visible_ids: Vec<&String> = if ext.lang == Language::Rust {
-                    ids.iter()
-                        .filter(|id| {
-                            symbols
-                                .get(*id)
-                                .is_some_and(|s| rust_index.is_visible_from_file(&ext.file, s))
-                        })
-                        .collect()
-                } else {
-                    ids.iter().collect()
-                };
-                if !visible_ids.is_empty() && visible_ids.len() <= 3 {
-                    return visible_ids
-                        .into_iter()
-                        .map(|id| (id.clone(), Confidence::Resolved))
-                        .collect();
-                }
-            }
-        }
-
-        // Rust associated call through a type or module-qualified type (e.g. `TypeAlias::new()`,
+        let rust_receiver =
+            ext.lang == Language::Rust && r.kind == EdgeKind::Calls && r.receiver_chain.is_some();
+        // Rust associated value through a type or module-qualified type (e.g. `TypeAlias::new()`,
         // `imp::SleepInhibitor::new()`).
         let is_rust_path_qual = ext.lang == Language::Rust
+            && !rust_receiver
             && !qual.is_empty()
             && qual
                 .bytes()
@@ -3951,7 +4328,7 @@ fn resolve_ref(
                 let mut out = Vec::new();
                 let mut seen_ids: FxHashSet<String> = FxHashSet::default();
                 for tid in tids {
-                    for id in rust_index.lookup_direct_methods_on_type(
+                    for id in rust_index.lookup_direct_values_on_type(
                         &tid,
                         &r.target_name,
                         caller_is_test,
@@ -3962,6 +4339,41 @@ fn resolve_ref(
                     }
                 }
                 return out;
+            }
+            if rust_index.external_type(&symbols[&r.from_symbol_id], qual) {
+                return Vec::new();
+            }
+        }
+
+        // A standard type not shadowed in the caller's scope cannot
+        // refer to a qualified spelling from an unrelated module.
+        if !rust_receiver
+            && !(ext.lang == Language::Rust && crate::lang::rust::is_rust_builtin_type(qual))
+        {
+            for sep in [".", "::"] {
+                qbuf.clear();
+                qbuf.push_str(qual);
+                qbuf.push_str(sep);
+                qbuf.push_str(&r.target_name);
+                if let Some(ids) = by_lang_qname.get(&(ext.lang, qbuf.as_str())) {
+                    let visible_ids: Vec<&String> = if ext.lang == Language::Rust {
+                        ids.iter()
+                            .filter(|id| {
+                                symbols
+                                    .get(*id)
+                                    .is_some_and(|s| rust_index.is_visible_from_file(&ext.file, s))
+                            })
+                            .collect()
+                    } else {
+                        ids.iter().collect()
+                    };
+                    if !visible_ids.is_empty() && visible_ids.len() <= 3 {
+                        return visible_ids
+                            .into_iter()
+                            .map(|id| (id.clone(), Confidence::Resolved))
+                            .collect();
+                    }
+                }
             }
         }
 
@@ -3981,7 +4393,14 @@ fn resolve_ref(
                 include_types,
                 symbols,
             );
-            if !path_matches.is_empty() {
+            if !path_matches.is_empty()
+                || rust_index.imported(
+                    &ext.file,
+                    &r.from_symbol_id,
+                    qual.split("::").next().unwrap_or(qual),
+                    caller_is_test,
+                )
+            {
                 return path_matches;
             }
             let mod_matches = rust_index.resolve_rust_module_qualified(
@@ -4003,6 +4422,15 @@ fn resolve_ref(
                     .collect();
                 if !visible.is_empty() {
                     return visible;
+                }
+            }
+            if include_types {
+                qbuf.clear();
+                qbuf.push_str(qual);
+                qbuf.push_str("::");
+                qbuf.push_str(&r.target_name);
+                if rust_index.external_type(&symbols[&r.from_symbol_id], qbuf) {
+                    return Vec::new();
                 }
             }
         }
@@ -4072,7 +4500,8 @@ fn resolve_ref(
             by_file_method_name.get(&(ext.file.as_str(), r.target_name.as_str()))
             && id != &r.from_symbol_id
         {
-            results.push((id.clone(), Confidence::Resolved));
+            // The spelling is locally unique, but the receiver did not resolve.
+            results.push((id.clone(), Confidence::Heuristic));
             found_method = true;
         }
         // For Rust receiver calls where receiver type is external (e.g. sqlx::SqliteConnection),
@@ -4114,13 +4543,9 @@ fn resolve_ref(
                     owner_matched = by_owner(qual);
                 }
                 if !owner_matched.is_empty() && owner_matched.len() <= 4 {
-                    let conf = if owner_matched.len() == 1 {
-                        Confidence::Resolved
-                    } else {
-                        Confidence::Heuristic
-                    };
+                    // A variable named after a type is not a type binding.
                     for id in owner_matched {
-                        results.push((id.clone(), conf));
+                        results.push((id.clone(), Confidence::Heuristic));
                     }
                     return results;
                 }
@@ -4196,13 +4621,8 @@ fn resolve_ref(
                 }
             }
             if !too_many && !candidate_methods.is_empty() && candidate_methods.len() <= 4 {
-                let conf = if candidate_methods.len() == 1 {
-                    Confidence::Resolved
-                } else {
-                    Confidence::Heuristic
-                };
                 for id in candidate_methods {
-                    results.push((id, conf));
+                    results.push((id, Confidence::Heuristic));
                 }
             }
         }
@@ -4211,6 +4631,12 @@ fn resolve_ref(
         }
     }
 
+    // A package or import alone cannot establish a receiver's type.
+    let confidence = if r.qualifier.is_some() && r.kind == EdgeKind::Calls {
+        Confidence::Heuristic
+    } else {
+        Confidence::Resolved
+    };
     // 3. O(1) same-package/module match
     if !ext.package_or_module.is_empty()
         && let Some(ids) = by_pkg_name.get(&(
@@ -4237,15 +4663,17 @@ fn resolve_ref(
                     .take(5)
                     .collect()
             } else if r.qualifier.is_some() {
-                let ts_family = matches!(
+                // An unresolved receiver call cannot name a free function
+                // elsewhere in the package. Module paths were handled above.
+                let methods_only = matches!(
                     ext.lang,
-                    Language::TypeScript | Language::JavaScript | Language::Svelte
+                    Language::Rust | Language::TypeScript | Language::JavaScript | Language::Svelte
                 ) && r.kind == EdgeKind::Calls;
                 ids.iter()
                     .filter(|id| {
                         *id != &r.from_symbol_id
                             && symbols.get(*id).is_some_and(|s| {
-                                (!ts_family || s.kind == SymbolKind::Method)
+                                (!methods_only || s.kind == SymbolKind::Method)
                                     && (ext.lang != Language::Rust
                                         || rust_index.is_visible_from_file(&ext.file, s))
                             })
@@ -4266,7 +4694,7 @@ fn resolve_ref(
         if !filtered.is_empty() && filtered.len() <= 4 {
             return filtered
                 .into_iter()
-                .map(|id| (id.clone(), Confidence::Resolved))
+                .map(|id| (id.clone(), confidence))
                 .collect();
         }
     }
@@ -4362,10 +4790,7 @@ fn resolve_ref(
                 .map(|id| (*id).clone())
                 .collect();
             if !imported.is_empty() && imported.len() <= 4 {
-                return imported
-                    .into_iter()
-                    .map(|id| (id, Confidence::Resolved))
-                    .collect();
+                return imported.into_iter().map(|id| (id, confidence)).collect();
             }
         }
         if cands.len() <= 3 && r.target_name.len() >= 5 {

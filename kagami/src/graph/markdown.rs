@@ -5,7 +5,7 @@ use crate::model::{
 };
 use globset::{GlobBuilder, GlobSet};
 use rustc_hash::FxHashSet;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 const ROOT_DOC_NAMES: &[&str] = &[
@@ -383,8 +383,13 @@ pub(crate) fn resolve_markdown_graph_with_paths(
     let go_modules = if let Some(roots) = module_roots {
         roots
     } else {
-        discovered =
-            discover_go_modules(path_check, extracts, &mut watched_paths, &mut seen_watched);
+        discovered = discover_go_modules(
+            path_check,
+            extracts,
+            &mut watched_paths,
+            &mut seen_watched,
+            &mut BTreeSet::new(),
+        );
         &discovered
     };
 
@@ -1111,7 +1116,7 @@ pub(crate) fn resolve_markdown_graph_with_paths(
         let fallback_owner = ext
             .symbols
             .iter()
-            .find(|s| s.is_entrypoint)
+            .find(|s| s.is_entry_root())
             .or_else(|| ext.symbols.first())
             .map(|s| s.id.clone());
         for imp in &ext.md_imports {
@@ -1194,6 +1199,7 @@ pub(super) fn discover_go_modules(
     extracts: &[FileExtract],
     watched: &mut Vec<(String, bool)>,
     seen_watched: &mut HashSet<String>,
+    incomplete: &mut BTreeSet<String>,
 ) -> Vec<(String, String)> {
     if !path_check.has_backend() {
         return Vec::new();
@@ -1223,6 +1229,8 @@ pub(super) fn discover_go_modules(
                 && let Some(mod_path) = parse_go_mod_module_path(&content)
             {
                 modules.push((dir.clone(), mod_path));
+            } else if path_check.is_file_and_watch(&rel_mod, watched, seen_watched) {
+                incomplete.insert(rel_mod);
             }
             if dir.is_empty() {
                 break;
@@ -1238,7 +1246,7 @@ pub(super) fn discover_go_modules(
     modules
 }
 
-fn parse_go_mod_module_path(content: &str) -> Option<String> {
+pub(super) fn parse_go_mod_module_path(content: &str) -> Option<String> {
     for line in content.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("module")
@@ -1642,7 +1650,8 @@ fn passes_code_shaped_gate(ident: &str, has_parens: bool) -> bool {
     has_upper && has_lower
 }
 
-fn parse_line_fragment(frag: &str) -> Option<(usize, usize)> {
+/// Parse a source link's L12 or L12-L20 fragment. Check bounds separately.
+pub fn parse_line_fragment(frag: &str) -> Option<(usize, usize)> {
     let rest = frag.strip_prefix('L')?;
     if let Some((a, b)) = rest.split_once("-L") {
         let start = a.parse::<usize>().ok()?;
@@ -1717,7 +1726,8 @@ fn resolve_doc_or_repo_path(current_file: &str, raw: &str, known_files: &HashSet
     lexical
 }
 
-pub(crate) fn resolve_lexical_path(current_file: &str, target: &str) -> String {
+/// Resolve a documentation target relative to its containing source.
+pub fn resolve_lexical_path(current_file: &str, target: &str) -> String {
     let target_norm = target.replace('\\', "/");
     let mut parts: Vec<&str> = if target_norm.starts_with('/') {
         Vec::new()

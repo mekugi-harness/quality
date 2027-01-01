@@ -34,6 +34,11 @@ pub struct Syntax<'a> {
 }
 
 impl<'a> Syntax<'a> {
+    /// First line affected by unsupported syntax, if any.
+    pub fn first_gap(&self) -> Option<usize> {
+        super::syntax_gap(self.root, self.src)
+    }
+
     /// Visit facts at one-based lines, skipping comments, parse errors
     /// and Rust items gated solely to tests. Cancellation returns None.
     pub fn visit(self, mut emit: impl FnMut(usize, Fact<'a>)) -> Option<()> {

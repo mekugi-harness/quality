@@ -544,6 +544,23 @@ fn scoped_git_blast_uses_shared_blobs_and_leaves_checkout_cache_untouched() {
     assert!(has_blob(&edited));
     assert_eq!(checkout(), warm);
 
+    // The Stop hook also runs similarity after populating shared blobs.
+    // Its IR refresh must not decode and rewrite the full graph cache.
+    let similar = &["similar", "--min-nodes", "1", "--no-tests"];
+    let expected = run(similar, &["--no-cache"]);
+    assert!(!expected.as_array().unwrap().is_empty());
+    assert_eq!(run(similar, &[]), expected);
+    assert!(checkout() == warm, "similar rewrote the graph cache");
+    let sig = backdate(store.ir_sig_path());
+    assert_eq!(run(similar, &[]), expected);
+    assert_eq!(
+        fs::metadata(store.ir_sig_path())
+            .unwrap()
+            .modified()
+            .unwrap(),
+        sig
+    );
+
     let after = run(&["dead"], &[]);
     assert_ne!(after, before);
     assert_eq!(after, run(&["dead"], &["--no-cache"]));

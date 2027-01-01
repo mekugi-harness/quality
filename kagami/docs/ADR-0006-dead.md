@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. The [CLI contract](CONTRACT-cli.md) describes shipped behavior.
+Implemented. See the [CLI contract](CONTRACT-cli.md) for options and limits.
 
 ## Context
 

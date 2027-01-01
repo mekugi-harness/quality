@@ -8,8 +8,9 @@ ignore = [
 ]
 
 [dead]
-# Optional path to a dead-code allowlist file (relative to repo root or absolute).
-# If omitted, kagami automatically loads `.deadcode-allowlist` at the repo root when present.
+# The dead audit accepts an absolute path too. To compare snapshots with
+# leftovers, keep the rules in the checkout and use a relative path.
+# The default is `.deadcode-allowlist` at the repository root.
 allowlist = ".deadcode-allowlist"
 
 [markdown]

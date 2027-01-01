@@ -23,19 +23,23 @@ fn ambiguous_reads_preserve_edges_and_query_results() {
 struct B { start: u32, end: u32 }
 #[cfg(test)]
 struct Test { start: u32 }
-fn typed_first(a: A, r: std::ops::Range<u32>) {
+fn typed_first(a: A, r: <Projection as Data>::Range) {
     let _ = a.start;
     let _ = r.start;
 }
-fn fallback_first(a: A, r: std::ops::Range<u32>) {
+fn fallback_first(a: A, r: <Projection as Data>::Range) {
     let _ = r.start;
     let _ = a.start;
     let _ = r.start;
 }
-fn unreachable(r: std::ops::Range<u32>) { let _ = r.end; }
+fn unreachable(r: <Projection as Data>::Range) { let _ = r.end; }
 #[test]
 fn test_reader() { let _ = (0..1).start; }
-fn main() { typed_first(A { start: 0, end: 1 }, 0..1); }
+fn main() { typed_first(A { start: 0, end: 1 }, B { start: 0, end: 1 }); }
+// An associated type that needs trait projection remains ambiguous.
+trait Data { type Range; }
+struct Projection;
+impl Data for Projection { type Range = B; }
 "#,
     )
     .unwrap();
@@ -130,6 +134,35 @@ fn main() { typed_first(A { start: 0, end: 1 }, 0..1); }
     store.save_graph(&snapshot);
     let reloaded = CodeGraph::try_load_cached_snapshot(root, &files).unwrap();
     assert_eq!(reloaded.edges.len(), full.edges.len());
+
+    // A site query after the public round trip needs the repeated reads,
+    // even though the saved public graph contains just the first edge.
+    let snap = CodeGraph::build_for_query(root, &files, true, false, &md)
+        .unwrap()
+        .into_snapshot()
+        .unwrap();
+    let opts = BlastOptions {
+        direction: Direction::Callers,
+        depth: 1,
+        include_tests: true,
+        include_docs: true,
+        cross_lang: true,
+        include_env: false,
+    };
+    let report = kagami::graph::impact::ImpactIndex::new(&snap, &opts, |path| {
+        fs::read_to_string(root.join(path)).ok()
+    })
+    .analyze("src/main.rs", "A::start")
+    .unwrap();
+    assert!(
+        report
+            .consumers
+            .iter()
+            .any(|site| site.owner.symbol == "fallback_first"
+                && site.confidence == Confidence::Heuristic
+                && site.lines == [10, 12]),
+        "{report:?}"
+    );
     for graph in [&full, &cached] {
         for (reader, line, confidence, fallback_line) in [
             ("typed_first", 6, Confidence::Resolved, 7),
@@ -228,7 +261,7 @@ pub fn len() {}
     };
     assert_eq!(
         targets("exact"),
-        [("HttpClient::dispatch", Confidence::Resolved)]
+        [("HttpClient::dispatch", Confidence::Heuristic)]
     );
     assert_eq!(
         targets("suffix"),
@@ -239,7 +272,7 @@ pub fn len() {}
     );
     assert_eq!(
         targets("visible"),
-        [("UserAccess::config", Confidence::Resolved)]
+        [("UserAccess::config", Confidence::Heuristic)]
     );
     assert!(targets("ambiguous").is_empty());
     assert!(targets("common").is_empty());

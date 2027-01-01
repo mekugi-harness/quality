@@ -9,9 +9,14 @@ use rustc_hash::FxHashMap;
 use serde::Serialize;
 use std::collections::{HashSet, VecDeque};
 
+mod audit;
 mod explain;
+mod files;
+
+pub use audit::{Audit, Branch, Cycle, Detail, Explained, Exposure, InternalEdge};
 pub(super) use explain::explain_snapshot;
 pub use explain::{DeadExplanation, Evidence, ExplanationStatus, ProofStep};
+pub(super) use files::index_files;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -93,6 +98,21 @@ impl Default for DeadOptions {
 }
 
 impl DeadOptions {
+    /// Rule identities used both to keep a definition live and to locate
+    /// the original rule when explaining a change in its reachability.
+    pub fn matching_rules<'a>(&'a self, sym: &'a Symbol) -> impl Iterator<Item = &'a str> {
+        let keys = [&sym.name, &sym.qualified_name, &sym.file];
+        keys.into_iter()
+            .enumerate()
+            .filter(move |&(i, key)| !keys[..i].contains(&key))
+            .filter_map(|(_, key)| self.allowlist.get(key))
+            .chain(
+                std::iter::once_with(|| self.allowlist.get(&format!("{}:{}", sym.file, sym.name)))
+                    .flatten(),
+            )
+            .map(String::as_str)
+    }
+
     pub fn matches_path(&self, path: &str) -> bool {
         matches_path_scope(path, self.path_filter.as_ref(), self.exact_paths.as_ref())
     }
@@ -171,20 +191,13 @@ fn root_reason(sym: &Symbol, opts: &DeadOptions) -> Option<&'static str> {
     if sym.is_test {
         return (opts.scope == DeadScope::All).then_some("test");
     }
-    if sym.is_entrypoint {
+    if sym.is_entry_root() {
         Some("entrypoint")
     } else if is_virtual_kind(sym.kind) {
         Some("virtual")
     } else if sym.is_generated && sym.lang != Language::Markdown {
         Some("generated")
-    } else if !opts.allowlist.is_empty()
-        && (opts.allowlist.contains(&sym.name)
-            || opts.allowlist.contains(&sym.qualified_name)
-            || opts.allowlist.contains(&sym.file)
-            || opts
-                .allowlist
-                .contains(&format!("{}:{}", sym.file, sym.name)))
-    {
+    } else if !opts.allowlist.is_empty() && opts.matching_rules(sym).next().is_some() {
         Some("allowlist")
     } else {
         None
@@ -307,6 +320,8 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
                     }
                     if let Some(&to_idx) = id_to_idx.get(edge.to.as_str())
                         && !live[to_idx]
+                        && !(edge.kind == EdgeKind::TypeRef
+                            && sym_list[to_idx].kind == SymbolKind::Variant)
                     {
                         live[to_idx] = true;
                         queue.push_back(to_idx);
@@ -361,6 +376,7 @@ pub fn analyze_dead(graph: &CodeGraph, opts: &DeadOptions) -> DeadReport {
                             if e.from == target_id
                                 || matches!(e.kind, EdgeKind::EnvRef | EdgeKind::InterfaceCall)
                                 || e.kind == EdgeKind::Implements
+                                || (e.kind == EdgeKind::TypeRef && sym.kind == SymbolKind::Variant)
                             {
                                 return false;
                             }
@@ -567,6 +583,7 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
     analyze_grouped_snapshot(snap, &[], opts)
 }
 
+#[derive(Clone, Copy)]
 enum Cause {
     Root(&'static str),
     Edge(usize),
@@ -675,6 +692,9 @@ fn mark_snapshot<'a>(
         let from_is_md = snap.symbols[from].lang == Language::Markdown;
         let skip_for_liveness = matches!(ce.kind, EdgeKind::EnvRef | EdgeKind::InterfaceCall)
             || ce.kind == EdgeKind::DocRef
+            || (ce.kind == EdgeKind::TypeRef
+                && to < n
+                && snap.symbols[to].kind == SymbolKind::Variant)
             || (from_is_md && matches!(ce.kind, EdgeKind::WireRpc | EdgeKind::CliExec));
         if !skip_for_liveness {
             outgoing[from].push(edge_idx);
@@ -782,6 +802,9 @@ fn mark_snapshot<'a>(
         let to_is_md = to < n && snap.symbols[to].lang == Language::Markdown;
         let skip_for_liveness = matches!(ce.kind, EdgeKind::EnvRef | EdgeKind::InterfaceCall)
             || ce.kind == EdgeKind::DocRef
+            || (ce.kind == EdgeKind::TypeRef
+                && to < n
+                && snap.symbols[to].kind == SymbolKind::Variant)
             || (from_is_md && matches!(ce.kind, EdgeKind::WireRpc | EdgeKind::CliExec));
         if ce.kind == EdgeKind::EnvRef
             || ce.kind == EdgeKind::Implements
@@ -902,6 +925,16 @@ pub(super) fn analyze_grouped_snapshot(
     field_groups: &[Vec<u32>],
     opts: &DeadOptions,
 ) -> DeadReport {
+    let reach = mark_snapshot(snap, field_groups, opts, None);
+    snapshot_report(snap, field_groups, opts, &reach)
+}
+
+fn snapshot_report(
+    snap: &GraphSnapshot,
+    field_groups: &[Vec<u32>],
+    opts: &DeadOptions,
+    reach: &Reachability<'_>,
+) -> DeadReport {
     let n = snap.symbols.len();
     let has_allowlist = !opts.allowlist.is_empty();
     let Reachability {
@@ -910,7 +943,7 @@ pub(super) fn analyze_grouped_snapshot(
         outgoing,
         caller_counts,
         doc_idx_by_file,
-    } = mark_snapshot(snap, field_groups, opts, None);
+    } = reach;
     let mut dead_list = Vec::new();
     let mut unreferenced = 0usize;
     let mut unreachable_clusters = 0usize;
@@ -993,7 +1026,7 @@ pub(super) fn analyze_grouped_snapshot(
         }
 
         let live_from_tests = if opts.scope == DeadScope::Prod {
-            reachable_snapshot(snap, &outgoing, field_groups, None)
+            reachable_snapshot(snap, outgoing, field_groups, None)
         } else {
             Vec::new()
         };
@@ -1072,7 +1105,7 @@ fn is_known_test_entrypoint(sym: &crate::model::Symbol) -> bool {
     if !sym.is_test || sym.lang == Language::Markdown {
         return false;
     }
-    if sym.is_entrypoint {
+    if sym.is_entry_root() {
         return true;
     }
     match sym.lang {
@@ -1138,6 +1171,8 @@ fn reachable_graph(
                 }
                 if let Some(&to_idx) = id_to_idx.get(edge.to.as_str())
                     && !seen[to_idx]
+                    && !(edge.kind == EdgeKind::TypeRef
+                        && sym_list[to_idx].kind == SymbolKind::Variant)
                 {
                     seen[to_idx] = true;
                     queue.push_back(to_idx);

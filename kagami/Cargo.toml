@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Polyglot code-graph & canonical-IR analyzer (blast-radius, dead code, structural similarity)"
+description = "Offline caller tracing, reachability, helper reuse and change analysis"
 
 [features]
 default = ["cli"]

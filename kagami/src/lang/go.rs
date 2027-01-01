@@ -26,6 +26,41 @@ pub fn extract_with_control(
     extract_observing(rel_path, src, blake3_hex, control, &mut |_| {})
 }
 
+/// The Go grammar expects the first argument of new to be a type.
+/// Since Go 1.26, new can also take an expression. A single such call
+/// can consume the rest of a file as an ERROR node. Retry just the
+/// affected calls as ordinary functions, retaining offsets into the
+/// original source. Never trade one recovery tree for another.
+pub(super) fn parse(
+    parser: &mut Parser,
+    src: &str,
+    control: ParseControl<'_>,
+) -> Result<tree_sitter::Tree, super::ParseFailure> {
+    let tree = parse_with_control(parser, src, control)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        let mut input = std::borrow::Cow::Borrowed(src);
+        for (start, _) in src.match_indices("new") {
+            let end = start + 3;
+            if src[end..].trim_start().starts_with('(')
+                && let Some(name) = root.descendant_for_byte_range(start, end)
+                && name.kind() == "identifier"
+                && name.byte_range() == (start..end)
+                && name.parent().is_some_and(|parent| parent.has_error())
+            {
+                input.to_mut().replace_range(start..end, "_nw");
+            }
+        }
+        if let std::borrow::Cow::Owned(input) = input {
+            let retry = parse_with_control(parser, &input, control)?;
+            if !retry.root_node().has_error() {
+                return Ok(retry);
+            }
+        }
+    }
+    Ok(tree)
+}
+
 pub(super) fn extract_observing(
     rel_path: &str,
     src: &str,
@@ -35,7 +70,7 @@ pub(super) fn extract_observing(
 ) -> Result<FileExtract> {
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_go::LANGUAGE.into())?;
-    let tree = parse_with_control(&mut parser, src, control)
+    let tree = parse(&mut parser, src, control)
         .map_err(|err| parse_failure_to_anyhow(err, "Go", rel_path, control))?;
     on_tree(&tree);
 
@@ -1822,7 +1857,7 @@ fn extract_interface_members(node: Node<'_>, src: &str) -> (Vec<String>, Vec<Str
     (methods, embeds)
 }
 
-fn is_go_builtin_type(target: &str) -> bool {
+pub(super) fn is_go_builtin_type(target: &str) -> bool {
     matches!(
         target,
         "string"

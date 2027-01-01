@@ -3,8 +3,9 @@
 Three command-line tools for checking plans, source code, Git diffs and
 built web apps. Use them independently or as separate steps in CI.
 
-- [Kagami](https://github.com/mekugi-harness/quality/tree/main/kagami) traces callers, finds unreachable code and compares functions
-  across languages. It runs offline and is also a Rust library.
+- [Kagami](https://github.com/mekugi-harness/quality/tree/main/kagami) traces callers, finds unused code and suggests reusable
+  helpers. Its CLI also checks what a change left behind. Analysis runs
+  offline, with a Rust library for single snapshots.
 - [Kantei](https://github.com/mekugi-harness/quality/tree/main/kantei) compares plans with the user's request and reviews Git diffs.
   Its embedded Kagami analysis can preview diff coverage and supporting
   evidence without credentials.
@@ -42,10 +43,12 @@ cargo install --locked --git https://github.com/mekugi-harness/quality kagami
 
 ## Try it
 
-In a Git checkout with local edits, find unused code and see what Kantei
-would review. Neither command sends code to a model.
+From a Git checkout root, check what local edits left behind, audit the
+whole project for unused code, or preview a review. None of these commands
+sends code to a model.
 
 ```sh
+kagami leftovers
 kagami dead
 kantei plan --working-tree
 ```

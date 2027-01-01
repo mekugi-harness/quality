@@ -4,20 +4,9 @@ use super::{Range, receipts::Receipt};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub(super) fn git(root: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .current_dir(root)
-        .args(["--literal-pathspecs", "--no-optional-locks"])
-        .args(args)
-        .output()
-        .ok()?;
-    out.status.success().then(|| {
-        String::from_utf8_lossy(&out.stdout)
-            .trim_end_matches('\n')
-            .to_string()
-    })
+    crate::git::text(root, args).ok()
 }
 
 pub(super) fn root(dir: &Path) -> Option<PathBuf> {
@@ -25,7 +14,7 @@ pub(super) fn root(dir: &Path) -> Option<PathBuf> {
     Path::new(&root).canonicalize().ok()
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub(super) struct Pending {
     path: String,
     blob: String,
@@ -36,14 +25,23 @@ pub(super) struct Edits {
     pub pending: Vec<Pending>,
     pub touched: BTreeSet<String>,
     pub ranges: BTreeMap<String, Vec<Range>>,
-    direct: BTreeSet<String>,
+    pub direct: BTreeSet<String>,
 }
 
 impl Edits {
-    pub fn collect(root: &Path, receipts: &[Receipt], from: u64, pending: Vec<Pending>) -> Self {
+    pub fn collect(
+        root: &Path,
+        receipts: &[Receipt],
+        from: u64,
+        pending: Vec<Pending>,
+        accepts: fn(&Path) -> bool,
+    ) -> Self {
         let mut edits = Self::default();
         let mut worktrees: BTreeMap<_, _> = pending.into_iter().map(|p| (p.path, p.blob)).collect();
-        for r in receipts.iter().filter(|r| r.offset > from) {
+        for r in receipts
+            .iter()
+            .filter(|r| r.offset > from && accepts(&r.file))
+        {
             let Some(rel) = r.file.strip_prefix(root).ok().and_then(|p| p.to_str()) else {
                 continue;
             };
@@ -134,6 +132,7 @@ impl Edits {
                     "--first-parent",
                     "--no-merges",
                     "--name-only",
+                    "--no-renames",
                     "--pretty=format:",
                     "-z",
                     &revision,

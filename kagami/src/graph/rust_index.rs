@@ -1,9 +1,11 @@
 use crate::graph::InterfaceImpl;
+use crate::lang::rust::inline_import_path;
 use crate::model::{
     Confidence, Edge, EdgeKind, FileExtract, Language, ReceiverStep, RustUseItem, Symbol,
     SymbolKind, Visibility,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
@@ -15,7 +17,36 @@ enum RustSymFilter {
     TypesAndConsts,
 }
 
+// A test caller can see test-only definitions and re-exports. Keep that
+// selection through every module traversal, not just same-file lookup.
+#[derive(Clone, Copy)]
+struct ModuleFilter<'a> {
+    kind: RustSymFilter,
+    test: bool,
+    file: &'a str,
+    scope: &'a str,
+}
+
+impl ModuleFilter<'_> {
+    fn matches(self, sym: &Symbol) -> bool {
+        self.kind.matches(sym.kind) && (!sym.is_test || self.test)
+    }
+
+    fn includes(self, item: &RustUseItem, scope: &str, private: bool) -> bool {
+        (item.is_pub || private) && item.mod_scope == scope && (!item.is_test || self.test)
+    }
+}
+
 impl RustSymFilter {
+    fn for_caller<'a>(self, file: &'a str, scope: &'a str, test: bool) -> ModuleFilter<'a> {
+        ModuleFilter {
+            kind: self,
+            test,
+            file,
+            scope,
+        }
+    }
+
     fn matches(self, kind: SymbolKind) -> bool {
         let is_type = matches!(
             kind,
@@ -46,11 +77,10 @@ pub struct CargoCrateInfo {
     pub target_root_dirs: Vec<String>,
 }
 
-/// Discover Rust crate names from Cargo.toml files ([lib].name and [package].name)
-/// and map each Rust crate identifier (with '-' replaced by '_') to its crate root info.
-/// Return the sorted list of relative `Cargo.toml` paths discovered in ancestor directories
-/// of all Rust files. Used to detect Cargo manifest changes for graph cache invalidation.
-pub fn collect_cargo_manifest_paths(root: &Path, rust_rel_paths: &[&str]) -> Vec<String> {
+/// Probe the same ancestors for disk caching and in-memory reuse analysis.
+pub(super) fn cargo_manifest_candidates<'a>(
+    rust_rel_paths: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
     let mut checked_dirs: FxHashSet<String> = FxHashSet::default();
     let mut found: Vec<String> = Vec::new();
 
@@ -68,9 +98,7 @@ pub fn collect_cargo_manifest_paths(root: &Path, rust_rel_paths: &[&str]) -> Vec
             } else {
                 format!("{}/Cargo.toml", dir)
             };
-            if root.join(&manifest_rel).is_file() {
-                found.push(manifest_rel);
-            }
+            found.push(manifest_rel);
             if dir.is_empty() {
                 break;
             }
@@ -82,6 +110,12 @@ pub fn collect_cargo_manifest_paths(root: &Path, rust_rel_paths: &[&str]) -> Vec
     }
 
     found.sort();
+    found
+}
+
+pub fn collect_cargo_manifest_paths(root: &Path, rust_rel_paths: &[&str]) -> Vec<String> {
+    let mut found = cargo_manifest_candidates(rust_rel_paths.iter().copied());
+    found.retain(|path| root.join(path).is_file());
     found
 }
 
@@ -349,43 +383,62 @@ fn discover_path_loaded_files(
     path_loaded_files
 }
 
-/// Propagate `#[cfg(test)]` transitively from parent Rust files to external child `mod` files
-/// (both `mod foo;` and `#[path = "..."] mod foo;`). Any Rust module file that has incoming `mod`
-/// declarations and is not reachable from any non-test crate/file root via non-test `mod` edges
-/// is marked test-only.
-pub fn propagate_rust_cfg_test_modules(
-    extracts: &mut [FileExtract],
-    crate_roots: &HashMap<String, CargoCrateInfo>,
-) {
-    let target_roots: FxHashSet<String> = crate_roots
-        .values()
-        .flat_map(|info| info.target_roots.iter().cloned())
-        .collect();
-    let target_root_dirs: FxHashSet<String> = crate_roots
-        .values()
-        .flat_map(|info| info.target_root_dirs.iter().cloned())
-        .collect();
+/// A prospective source without a matching mod declaration. Its
+/// conventional parent is a proposal, never a resolved import.
+#[derive(Debug, serde::Serialize)]
+pub struct UnlinkedModule {
+    pub file: String,
+    pub parent: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct ModuleFiles {
+    pub unlinked: Option<UnlinkedModule>,
+    pub incoming: FxHashSet<String>,
+    pub parents: FxHashMap<String, Vec<String>>,
+    pub prod_children: FxHashMap<String, Vec<String>>,
+}
+
+impl ModuleFiles {
+    pub fn ancestors<'a>(&self, files: impl IntoIterator<Item = &'a str>) -> FxHashSet<String> {
+        let mut visible = FxHashSet::default();
+        let mut queue: Vec<_> = files.into_iter().map(str::to_owned).collect();
+        while let Some(file) = queue.pop() {
+            if visible.insert(file.clone())
+                && let Some(owners) = self.parents.get(&file)
+            {
+                queue.extend(owners.iter().cloned());
+            }
+        }
+        visible
+    }
+}
+
+/// Resolve external module declarations once using the same owner rules
+/// for test propagation and visibility from a proposed destination.
+fn module_files(
+    extracts: &[FileExtract],
+    target_roots: &FxHashSet<String>,
+    target_root_dirs: &FxHashSet<String>,
+    proposed: Option<&str>,
+    mut observe: impl FnMut(&str, &crate::model::RustModPath, &str),
+) -> ModuleFiles {
     let known_rust_files: FxHashSet<String> = extracts
         .iter()
         .filter(|e| e.lang == Language::Rust)
         .map(|e| e.file.clone())
+        .chain(proposed.map(str::to_owned))
         .collect();
     if known_rust_files.is_empty() {
-        return;
+        return Default::default();
     }
     let known_refs: FxHashSet<&str> = known_rust_files.iter().map(String::as_str).collect();
-    let path_loaded_files = discover_path_loaded_files(
-        extracts,
-        &known_refs,
-        &target_roots,
-        &target_root_dirs,
-        true,
-    );
+    let path_loaded_files =
+        discover_path_loaded_files(extracts, &known_refs, target_roots, target_root_dirs, true);
 
-    let mut has_incoming_mod: FxHashSet<String> = FxHashSet::default();
-    let mut prod_children: FxHashMap<String, Vec<String>> = FxHashMap::default();
+    let mut modules = ModuleFiles::default();
 
-    for ext in extracts.iter() {
+    for ext in extracts {
         if ext.lang != Language::Rust || ext.rust_mod_paths.is_empty() {
             continue;
         }
@@ -395,8 +448,8 @@ pub fn propagate_rust_cfg_test_modules(
                 &ext.file,
                 &mp.mod_scope,
                 mp.path.is_some(),
-                &target_roots,
-                &target_root_dirs,
+                target_roots,
+                target_root_dirs,
                 &path_loaded_files,
             );
             if let Some(ref raw_path) = mp.path {
@@ -421,10 +474,15 @@ pub fn propagate_rust_cfg_test_modules(
                 if child_file == ext.file {
                     continue;
                 }
-                has_incoming_mod.insert(child_file.clone());
+                observe(&ext.file, mp, &child_file);
+                modules.incoming.insert(child_file.clone());
+                push_unique(
+                    modules.parents.entry(child_file.clone()).or_default(),
+                    ext.file.clone(),
+                );
                 if !mp.is_test && !ext.is_test_file {
                     push_unique(
-                        prod_children.entry(ext.file.clone()).or_default(),
+                        modules.prod_children.entry(ext.file.clone()).or_default(),
                         child_file,
                     );
                 }
@@ -432,6 +490,76 @@ pub fn propagate_rust_cfg_test_modules(
         }
     }
 
+    if let Some(file) = proposed
+        && !modules.incoming.contains(file)
+        && !is_rust_crate_root_file(file, target_roots, target_root_dirs)
+    {
+        let mut dir = file.rsplit_once('/').map_or("", |(dir, _)| dir);
+        if file.ends_with("/mod.rs") {
+            dir = dir.rsplit_once('/').map_or("", |(dir, _)| dir);
+        }
+        let mut parents = known_rust_files.iter().filter(|owner| {
+            owner.as_str() != file
+                && rust_mod_base_dirs(
+                    owner,
+                    "",
+                    false,
+                    target_roots,
+                    target_root_dirs,
+                    &path_loaded_files,
+                )
+                .iter()
+                .any(|base| base == dir)
+        });
+        let parent = parents.next().filter(|_| parents.next().is_none()).cloned();
+        if let Some(parent) = &parent {
+            modules
+                .parents
+                .insert(file.to_owned(), vec![parent.clone()]);
+        }
+        modules.unlinked = Some(UnlinkedModule {
+            file: file.to_owned(),
+            parent,
+        });
+    }
+    modules
+}
+
+pub(super) fn cargo_modules(
+    extracts: &[FileExtract],
+    crate_roots: &HashMap<String, CargoCrateInfo>,
+    proposed: Option<&str>,
+    observe: impl FnMut(&str, &crate::model::RustModPath, &str),
+) -> (ModuleFiles, FxHashSet<String>) {
+    let target_roots: FxHashSet<String> = crate_roots
+        .values()
+        .flat_map(|info| info.target_roots.iter().cloned())
+        .collect();
+    let target_root_dirs: FxHashSet<String> = crate_roots
+        .values()
+        .flat_map(|info| info.target_root_dirs.iter().cloned())
+        .collect();
+    let modules = module_files(
+        extracts,
+        &target_roots,
+        &target_root_dirs,
+        proposed,
+        observe,
+    );
+    (modules, target_roots)
+}
+
+/// Propagate `#[cfg(test)]` transitively from parent Rust files to external child `mod` files
+/// (both `mod foo;` and `#[path = "..."] mod foo;`). Any Rust module file that has incoming `mod`
+/// declarations and is not reachable from any non-test crate/file root via non-test `mod` edges
+/// is marked test-only.
+pub fn propagate_rust_cfg_test_modules(
+    extracts: &mut [FileExtract],
+    crate_roots: &HashMap<String, CargoCrateInfo>,
+) -> ModuleFiles {
+    let (mut modules, target_roots) = cargo_modules(extracts, crate_roots, None, |_, _, _| {});
+    let has_incoming_mod = &mut modules.incoming;
+    let prod_children = &modules.prod_children;
     let lib_roots: FxHashSet<&str> = crate_roots
         .values()
         .map(|info| info.lib_file.as_str())
@@ -442,7 +570,7 @@ pub fn propagate_rust_cfg_test_modules(
         if ext.lang != Language::Rust {
             continue;
         }
-        let has_prod_entry = ext.symbols.iter().any(|s| s.is_entrypoint && !s.is_test);
+        let has_prod_entry = ext.symbols.iter().any(|s| s.is_entry_root() && !s.is_test);
         let is_prod_lib_root = !ext.is_test_file && lib_roots.contains(ext.file.as_str());
         if ((!ext.is_test_file && !has_incoming_mod.contains(&ext.file))
             || has_prod_entry
@@ -485,7 +613,10 @@ pub fn propagate_rust_cfg_test_modules(
         }
     }
 
-    mark_rust_library_public_methods(extracts, &lib_roots, &prod_children, &target_roots);
+    mark_rust_library_public_methods(extracts, &lib_roots, prod_children, &target_roots);
+    has_incoming_mod.extend(target_roots);
+    has_incoming_mod.extend(lib_roots.into_iter().map(str::to_owned));
+    modules
 }
 
 /// Mark `pub` methods on `pub` structs, enums, and traits reachable from an active Cargo
@@ -586,17 +717,42 @@ fn mark_rust_library_public_methods(
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum RustChainState {
     Type(String, usize),
+    // A known non-local type still admits local extension traits.
+    External(usize),
     Tuple {
-        owner_file: String,
-        owner_pkg: String,
+        owner: String,
         elems: Vec<String>,
         depth: usize,
     },
 }
 
+impl RustChainState {
+    fn element(&self) -> Option<Self> {
+        let mut element = self.clone();
+        let depth = match &mut element {
+            Self::Type(_, d) | Self::External(d) | Self::Tuple { depth: d, .. } => d,
+        };
+        *depth = depth.checked_sub(1)?;
+        Some(element)
+    }
+}
+
+// Associated constants share the value namespace with functions, but
+// cannot be named as bare module constants or called via a receiver.
+pub(super) fn is_associated_const(sym: &Symbol) -> bool {
+    sym.lang == Language::Rust && sym.kind == SymbolKind::Const && sym.qualified_name.contains("::")
+}
+
+type AssociatedValues<'a> = FxHashMap<String, FxHashMap<&'a str, Vec<&'a Symbol>>>;
+
 pub struct RustTypeIndex<'a> {
+    module_ancestors: FxHashMap<&'a str, FxHashSet<String>>,
+    module_parents: FxHashMap<String, Vec<String>>,
+    trait_method_ids: HashSet<&'a str>,
+    crate_local_methods: FxHashSet<String>,
     file_imports: FxHashMap<&'a str, &'a [String]>,
     file_rust_uses: FxHashMap<&'a str, &'a [RustUseItem]>,
+    imported_modules: FxHashMap<(&'a str, &'a str), Vec<String>>,
     known_files: FxHashSet<&'a str>,
     crate_roots: HashMap<String, CargoCrateInfo>,
     file_to_crate_root: HashMap<&'a str, String>,
@@ -606,11 +762,10 @@ pub struct RustTypeIndex<'a> {
     file_inline_scopes: FxHashMap<&'a str, FxHashSet<&'a str>>,
     cfg_gated_ids: FxHashSet<String>,
     file_non_method_syms: FxHashMap<(&'a str, &'a str), Vec<String>>,
-    file_pub_uses_by_local: FxHashMap<(&'a str, &'a str), Vec<&'a RustUseItem>>,
     file_uses_by_local: FxHashMap<(&'a str, &'a str), Vec<&'a RustUseItem>>,
     file_mod_paths: FxHashMap<(&'a str, &'a str), Vec<String>>,
     mod_path_names: FxHashSet<&'a str>,
-    types_by_file_name: HashMap<(&'a str, &'a str), Vec<String>>,
+    types_by_scope: HashMap<(&'a str, &'a str, &'a str), Vec<String>>,
     types_by_pkg_name: HashMap<(String, &'a str), Vec<String>>,
     types_by_name: HashMap<&'a str, Vec<String>>,
     traits_by_file_name: HashMap<(&'a str, &'a str), String>,
@@ -618,9 +773,9 @@ pub struct RustTypeIndex<'a> {
     traits_by_name: HashMap<&'a str, Vec<String>>,
     methods_by_owner: FxHashMap<(&'a str, String), OwnerMethods<'a>>,
     module_symbols: FxHashMap<&'a str, Vec<&'a Symbol>>,
-    inherent_methods_by_type: HashMap<String, HashMap<String, Vec<String>>>,
-    trait_methods_by_type: HashMap<String, HashMap<String, Vec<String>>>,
-    test_methods_by_type: HashMap<String, HashMap<String, Vec<String>>>,
+    inherent_values_by_type: AssociatedValues<'a>,
+    trait_values_by_type: AssociatedValues<'a>,
+    test_values_by_type: AssociatedValues<'a>,
     fields_by_type: HashMap<String, HashMap<String, Vec<String>>>,
     fields_by_crate_name: HashMap<(String, String), FieldCandidates>,
     variants_by_enum: HashMap<String, HashMap<String, Vec<String>>>,
@@ -651,6 +806,7 @@ fn normalized_owner(name: &str) -> String {
 
 #[derive(Default)]
 struct FieldCandidates {
+    external: bool,
     all: Vec<String>,
     production: Vec<String>,
 }
@@ -660,6 +816,7 @@ impl<'a> RustTypeIndex<'a> {
         extracts: &'a [FileExtract],
         symbols: &HashMap<String, Symbol>,
         crate_roots: HashMap<String, CargoCrateInfo>,
+        modules: ModuleFiles,
     ) -> Self {
         let mut file_imports: FxHashMap<&'a str, &'a [String]> = FxHashMap::default();
         let mut file_rust_uses: FxHashMap<&'a str, &'a [RustUseItem]> = FxHashMap::default();
@@ -759,8 +916,6 @@ impl<'a> RustTypeIndex<'a> {
         let mut cfg_gated_ids: FxHashSet<String> = FxHashSet::default();
         let mut file_non_method_syms: FxHashMap<(&'a str, &'a str), Vec<String>> =
             FxHashMap::default();
-        let mut file_pub_uses_by_local: FxHashMap<(&'a str, &'a str), Vec<&'a RustUseItem>> =
-            FxHashMap::default();
         let mut file_uses_by_local: FxHashMap<(&'a str, &'a str), Vec<&'a RustUseItem>> =
             FxHashMap::default();
         let mut macro_defs_by_file: FxHashMap<(&'a str, &'a str), Vec<&'a str>> =
@@ -768,7 +923,7 @@ impl<'a> RustTypeIndex<'a> {
         let mut macro_defs_by_pkg: FxHashMap<(&'a str, &'a str), Vec<&'a str>> =
             FxHashMap::default();
         let mut macro_defs_by_name: FxHashMap<&'a str, Vec<&'a str>> = FxHashMap::default();
-        let mut types_by_file_name: HashMap<(&'a str, &'a str), Vec<String>> = HashMap::new();
+        let mut types_by_scope: HashMap<(&'a str, &'a str, &'a str), Vec<String>> = HashMap::new();
         let mut types_by_pkg_name: HashMap<(String, &'a str), Vec<String>> = HashMap::new();
         let mut types_by_name: HashMap<&'a str, Vec<String>> = HashMap::new();
         let mut traits_by_file_name: HashMap<(&'a str, &'a str), String> = HashMap::new();
@@ -819,12 +974,6 @@ impl<'a> RustTypeIndex<'a> {
                     .entry((ext.file.as_str(), u.local_name.as_str()))
                     .or_default()
                     .push(u);
-                if u.is_pub && !u.is_test && u.mod_scope.is_empty() {
-                    file_pub_uses_by_local
-                        .entry((ext.file.as_str(), u.local_name.as_str()))
-                        .or_default()
-                        .push(u);
-                }
             }
             for (mname, gen_items) in &ext.rust_macro_defs {
                 let f_ent = macro_defs_by_file
@@ -880,6 +1029,9 @@ impl<'a> RustTypeIndex<'a> {
                 cfg_gated_ids.insert(id.clone());
             }
             for sym in &ext.symbols {
+                if is_associated_const(sym) {
+                    continue;
+                }
                 if sym.kind == SymbolKind::Method {
                     let owner = sym.qualified_name.split("::").next().unwrap();
                     methods_by_owner
@@ -924,8 +1076,14 @@ impl<'a> RustTypeIndex<'a> {
                             | SymbolKind::Trait
                     )
                 {
-                    let entry = types_by_file_name
-                        .entry((ext.file.as_str(), sym.name.as_str()))
+                    // Built-in names can be shadowed in one inline module
+                    // without becoming visible throughout the file.
+                    let scope = ext
+                        .symbol_mod_scopes
+                        .get(&sym.id)
+                        .map_or("", String::as_str);
+                    let entry = types_by_scope
+                        .entry((ext.file.as_str(), scope, sym.name.as_str()))
                         .or_default();
                     let has_non_test = entry
                         .iter()
@@ -1061,8 +1219,17 @@ impl<'a> RustTypeIndex<'a> {
         }
 
         let mut idx = Self {
+            module_ancestors: known_files
+                .iter()
+                .filter(|file| modules.parents.contains_key(**file))
+                .map(|&file| (file, modules.ancestors([file])))
+                .collect(),
+            module_parents: modules.parents,
+            trait_method_ids,
+            crate_local_methods: FxHashSet::default(),
             file_imports,
             file_rust_uses,
+            imported_modules: FxHashMap::default(),
             known_files,
             crate_roots,
             file_to_crate_root,
@@ -1072,11 +1239,10 @@ impl<'a> RustTypeIndex<'a> {
             file_inline_scopes,
             cfg_gated_ids,
             file_non_method_syms,
-            file_pub_uses_by_local,
             file_uses_by_local,
             file_mod_paths,
             mod_path_names,
-            types_by_file_name,
+            types_by_scope,
             types_by_pkg_name,
             types_by_name,
             traits_by_file_name,
@@ -1084,9 +1250,9 @@ impl<'a> RustTypeIndex<'a> {
             traits_by_name,
             methods_by_owner,
             module_symbols,
-            inherent_methods_by_type: HashMap::new(),
-            trait_methods_by_type: HashMap::new(),
-            test_methods_by_type: HashMap::new(),
+            inherent_values_by_type: FxHashMap::default(),
+            trait_values_by_type: FxHashMap::default(),
+            test_values_by_type: FxHashMap::default(),
             fields_by_type: HashMap::new(),
             fields_by_crate_name: HashMap::new(),
             variants_by_enum: HashMap::new(),
@@ -1101,12 +1267,39 @@ impl<'a> RustTypeIndex<'a> {
             target_root_dirs,
         };
 
+        // A glob can be queried for every reference in a file. Resolve its
+        // path (including an absent external module) once per declaration.
+        // Only the files are shared: name, test and visibility checks still
+        // depend on the caller. Cache the parent for inline modules too.
+        let mut imports = FxHashMap::default();
+        for (&file, &uses) in &idx.file_rust_uses {
+            for item in uses {
+                let path = if item.local_name == "*" {
+                    item.target_path.as_str()
+                } else if let Some((path, _)) = item.target_path.rsplit_once("::") {
+                    path
+                } else {
+                    continue;
+                };
+                for module in [Some(path), path.rsplit_once("::").map(|(p, _)| p)]
+                    .into_iter()
+                    .flatten()
+                {
+                    imports
+                        .entry((file, module))
+                        .or_insert_with(|| idx.module_files_for_path(file, module));
+                }
+            }
+        }
+        idx.imported_modules = imports;
+
         // Resolve Deref targets in the impl Deref block's own module scope.
         for ((file, pkg, type_name), targets) in raw_deref_by_name {
             let imps = idx.file_imports.get(file).copied().unwrap_or(&[]);
-            if let Some(tid) = idx.resolve_type(file, pkg, imps, &type_name, symbols) {
+            if let Some(tid) = idx.resolve_type(file, pkg, imps, &type_name, "", symbols) {
                 for tname in targets {
-                    if let Some(target_id) = idx.resolve_type(file, pkg, imps, &tname, symbols) {
+                    if let Some(target_id) = idx.resolve_type(file, pkg, imps, &tname, "", symbols)
+                    {
                         let entry = idx.deref_target_ids.entry(tid.clone()).or_default();
                         if !entry.contains(&target_id) {
                             entry.push(target_id);
@@ -1116,9 +1309,13 @@ impl<'a> RustTypeIndex<'a> {
             }
         }
 
-        // Index Rust methods onto their owning concrete types, separating inherent vs trait methods.
-        for sym in symbols.values() {
-            if sym.lang != Language::Rust || sym.kind != SymbolKind::Method {
+        // Resolve both associated functions and constants through their owner.
+        for sym in extracts
+            .iter()
+            .filter(|ext| ext.lang == Language::Rust)
+            .flat_map(|ext| &ext.symbols)
+        {
+            if !matches!(sym.kind, SymbolKind::Method | SymbolKind::Const) {
                 continue;
             }
             if let Some((recv_type, _)) = sym.qualified_name.split_once("::") {
@@ -1127,32 +1324,54 @@ impl<'a> RustTypeIndex<'a> {
                     .get(sym.file.as_str())
                     .copied()
                     .unwrap_or(&[]);
-                if let Some(type_id) =
-                    idx.resolve_type(&sym.file, &sym.package_or_module, imps, recv_type, symbols)
-                {
-                    let type_is_test = symbols.get(&type_id).map(|s| s.is_test).unwrap_or(false);
-                    if sym.is_test && !type_is_test {
-                        idx.test_methods_by_type
-                            .entry(type_id)
-                            .or_default()
-                            .entry(sym.name.clone())
-                            .or_default()
-                            .push(sym.id.clone());
-                    } else if trait_method_ids.contains(sym.id.as_str()) {
-                        idx.trait_methods_by_type
-                            .entry(type_id)
-                            .or_default()
-                            .entry(sym.name.clone())
-                            .or_default()
-                            .push(sym.id.clone());
-                    } else {
-                        idx.inherent_methods_by_type
-                            .entry(type_id)
-                            .or_default()
-                            .entry(sym.name.clone())
-                            .or_default()
-                            .push(sym.id.clone());
+                let mut owners = idx.resolve_direct_types(
+                    &sym.file,
+                    &sym.package_or_module,
+                    imps,
+                    &sym.id,
+                    recv_type,
+                    sym.is_test,
+                    symbols,
+                );
+                if owners.len() > 1 {
+                    // A gated local impl does not add its members to
+                    // the alternative type imported on another platform.
+                    let scope = idx
+                        .symbol_mod_scopes
+                        .get(&sym.id)
+                        .map_or("", String::as_str);
+                    if let Some(local) =
+                        idx.types_by_scope
+                            .get(&(sym.file.as_str(), scope, recv_type))
+                        && owners.iter().any(|id| local.contains(id))
+                    {
+                        owners.retain(|id| local.contains(id));
                     }
+                }
+                for type_id in owners {
+                    // A public inherent method on a non-public receiver
+                    // cannot satisfy a same-name guess in another crate.
+                    let owner = &symbols[&type_id];
+                    if sym.kind == SymbolKind::Method
+                        && sym.visibility == Visibility::Public
+                        && owner.visibility != Visibility::Public
+                        && !idx.trait_method_ids.contains(sym.id.as_str())
+                    {
+                        idx.crate_local_methods.insert(sym.id.clone());
+                    }
+                    let index = if sym.is_test && !owner.is_test {
+                        &mut idx.test_values_by_type
+                    } else if idx.trait_method_ids.contains(sym.id.as_str()) {
+                        &mut idx.trait_values_by_type
+                    } else {
+                        &mut idx.inherent_values_by_type
+                    };
+                    index
+                        .entry(type_id)
+                        .or_default()
+                        .entry(&sym.name)
+                        .or_default()
+                        .push(sym);
                 }
             }
         }
@@ -1172,9 +1391,13 @@ impl<'a> RustTypeIndex<'a> {
             } else {
                 SymbolKind::Enum
             };
+            let scope = idx
+                .symbol_mod_scopes
+                .get(&sym.id)
+                .map_or("", String::as_str);
             let owner_id = idx
-                .types_by_file_name
-                .get(&(sym.file.as_str(), owner_name))
+                .types_by_scope
+                .get(&(sym.file.as_str(), scope, owner_name))
                 .and_then(|cands| {
                     cands
                         .iter()
@@ -1212,6 +1435,13 @@ impl<'a> RustTypeIndex<'a> {
                     .fields_by_crate_name
                     .entry((crate_key.to_string(), sym.name.clone()))
                     .or_default();
+                // A bare field spelling does not link a caller to every
+                // derived wire type with that key. Their owner-qualified
+                // reads are indexed above, unknowns are coverage gaps.
+                if sym.is_entrypoint {
+                    fields.external = true;
+                    continue;
+                }
                 fields.all.push(sym.id.clone());
                 if !sym.is_test {
                     fields.production.push(sym.id.clone());
@@ -1309,10 +1539,17 @@ impl<'a> RustTypeIndex<'a> {
         owner_pkg: &str,
         owner_imports: &[String],
         type_name: &str,
+        scope: &str,
         symbols: &HashMap<String, Symbol>,
     ) -> Option<String> {
-        let tid =
-            self.resolve_type_raw(owner_file, owner_pkg, owner_imports, type_name, symbols)?;
+        let tid = self.resolve_type_raw_in_scope(
+            owner_file,
+            owner_pkg,
+            owner_imports,
+            type_name,
+            scope,
+            symbols,
+        )?;
         let (unwrapped, extra_depth) = self.unwrap_type_alias(tid.clone(), symbols, true);
         if extra_depth == 0 {
             Some(unwrapped)
@@ -1356,17 +1593,6 @@ impl<'a> RustTypeIndex<'a> {
             push_unique(&mut out, chosen);
         }
         out
-    }
-
-    fn resolve_type_raw(
-        &self,
-        owner_file: &str,
-        owner_pkg: &str,
-        owner_imports: &[String],
-        type_name: &str,
-        symbols: &HashMap<String, Symbol>,
-    ) -> Option<String> {
-        self.resolve_type_raw_in_scope(owner_file, owner_pkg, owner_imports, type_name, "", symbols)
     }
 
     fn resolve_type_raw_in_scope(
@@ -1426,7 +1652,11 @@ impl<'a> RustTypeIndex<'a> {
                                 owner_file,
                                 &expanded,
                                 short_name,
-                                RustSymFilter::TypesOnly,
+                                RustSymFilter::TypesOnly.for_caller(
+                                    owner_file,
+                                    caller_scope,
+                                    caller_is_test,
+                                ),
                                 symbols,
                                 0,
                                 &mut visited,
@@ -1441,9 +1671,9 @@ impl<'a> RustTypeIndex<'a> {
                 let mut visited = HashSet::new();
                 self.resolve_mod_path_into(
                     owner_file,
-                    mod_qual,
+                    &inline_import_path(caller_scope, mod_qual),
                     short_name,
-                    RustSymFilter::TypesOnly,
+                    RustSymFilter::TypesOnly.for_caller(owner_file, caller_scope, caller_is_test),
                     symbols,
                     0,
                     &mut visited,
@@ -1452,6 +1682,9 @@ impl<'a> RustTypeIndex<'a> {
                 if !out.is_empty() {
                     return out;
                 }
+            }
+            if self.external_type_in_scope(owner_file, caller_scope, caller_is_test, type_name) {
+                return Vec::new();
             }
             let Some(cands) = self.types_by_name.get(short_name) else {
                 return Vec::new();
@@ -1487,22 +1720,38 @@ impl<'a> RustTypeIndex<'a> {
             }
             return Vec::new();
         }
-        if let Some(ids) = self.types_by_file_name.get(&(owner_file, type_name))
-            && !ids.is_empty()
+        let local = self
+            .types_by_scope
+            .get(&(owner_file, caller_scope, type_name));
+        if let Some(ids) = local
+            && !ids.iter().any(|id| self.cfg_gated_ids.contains(id))
         {
             return ids.clone();
         }
         // Explicit `use` (and glob `use super::*;`) imports MUST take precedence over crate-wide fallback.
-        let imported = self.resolve_imported_types_in_scope_depth(
+        let imported = self.resolve_imported_types_in_scope(
             owner_file,
             type_name,
             caller_scope,
-            true,
+            caller_is_test,
             symbols,
-            0,
         );
+        if let Some(ids) = local {
+            let mut candidates = ids.clone();
+            for id in imported {
+                push_unique(&mut candidates, id);
+            }
+            return candidates;
+        }
         if !imported.is_empty() {
             return imported;
+        }
+        // An out-of-scope homonym does not shadow a standard library
+        // type or replace an explicit external import.
+        if crate::lang::rust::is_rust_builtin_type(type_name)
+            || self.external_type_in_scope(owner_file, caller_scope, caller_is_test, type_name)
+        {
+            return Vec::new();
         }
         let crate_key = self
             .file_to_crate_root
@@ -1563,163 +1812,65 @@ impl<'a> RustTypeIndex<'a> {
         owner_file: &str,
         type_name: &str,
         caller_scope: &str,
-        include_root_uses: bool,
         symbols: &HashMap<String, Symbol>,
     ) -> Option<String> {
-        let mut ids = self.resolve_imported_types_in_scope_depth(
+        let mut ids = self.resolve_imported_types_in_scope(
             owner_file,
             type_name,
             caller_scope,
-            include_root_uses,
+            false,
             symbols,
-            0,
         );
         if ids.len() == 1 { ids.pop() } else { None }
     }
 
-    fn resolve_imported_types_in_scope_depth(
+    fn resolve_imported_types_in_scope(
         &self,
         owner_file: &str,
         type_name: &str,
         caller_scope: &str,
-        include_root_uses: bool,
+        caller_is_test: bool,
         symbols: &HashMap<String, Symbol>,
-        depth: usize,
     ) -> Vec<String> {
-        if depth > 4 {
-            return Vec::new();
-        }
-        let mut scoped_resolved: Vec<String> = Vec::new();
-        let mut root_resolved: Vec<String> = Vec::new();
-        if let Some(uses) = self.file_uses_by_local.get(&(owner_file, type_name)) {
-            for u in uses {
-                let is_exact = u.mod_scope == caller_scope;
-                let is_root_fallback =
-                    include_root_uses && !caller_scope.is_empty() && u.mod_scope.is_empty();
-                if !u.is_test
-                    && (is_exact || is_root_fallback)
-                    && let Some((mod_path, target_sym)) = u.target_path.rsplit_once("::")
-                {
-                    let bucket = if is_exact {
-                        &mut scoped_resolved
-                    } else {
-                        &mut root_resolved
-                    };
-                    if mod_path == "super" && !u.mod_scope.is_empty() {
-                        let parent_scope =
-                            u.mod_scope.rsplit_once("::").map(|(p, _)| p).unwrap_or("");
-                        if let Some(ids) = self.file_non_method_syms.get(&(owner_file, target_sym))
-                        {
-                            let hits: Vec<&String> = ids
-                                .iter()
-                                .filter(|id| {
-                                    self.symbol_mod_scopes
-                                        .get(id.as_str())
-                                        .map(String::as_str)
-                                        .unwrap_or("")
-                                        == parent_scope
-                                        && symbols.get(*id).is_some_and(|s| {
-                                            !s.is_test
-                                                && matches!(
-                                                    s.kind,
-                                                    SymbolKind::Struct
-                                                        | SymbolKind::Enum
-                                                        | SymbolKind::Type
-                                                        | SymbolKind::Trait
-                                                )
-                                        })
-                                })
-                                .collect();
-                            if !hits.is_empty() && hits.len() <= 4 {
-                                for h in hits {
-                                    push_unique(bucket, h.clone());
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                    let mut hits = Vec::new();
-                    let mut visited = HashSet::new();
-                    self.resolve_mod_path_into(
-                        owner_file,
-                        mod_path,
-                        target_sym,
-                        RustSymFilter::TypesOnly,
-                        symbols,
-                        0,
-                        &mut visited,
-                        &mut hits,
-                    );
-                    if !hits.is_empty() && hits.len() <= 4 {
-                        for h in hits {
-                            push_unique(bucket, h);
-                        }
-                    }
-                }
+        // A parent's imports are not part of an inline module's scope.
+        // Explicit super paths and globs traverse that parent below.
+        let filter = RustSymFilter::TypesOnly.for_caller(owner_file, caller_scope, caller_is_test);
+        for lookup in [type_name, "*"] {
+            let Some(uses) = self.file_uses_by_local.get(&(owner_file, lookup)) else {
+                continue;
+            };
+            let mut ids = Vec::new();
+            let mut declared = false;
+            for u in uses
+                .iter()
+                .filter(|u| filter.includes(u, caller_scope, true))
+            {
+                declared = true;
+                let (module, name) = if lookup == "*" {
+                    (u.target_path.as_str(), type_name)
+                } else if let Some(pair) = u.target_path.rsplit_once("::") {
+                    pair
+                } else {
+                    continue;
+                };
+                self.resolve_mod_path_into(
+                    owner_file,
+                    &inline_import_path(caller_scope, module),
+                    name,
+                    filter,
+                    symbols,
+                    0,
+                    &mut HashSet::new(),
+                    &mut ids,
+                );
+            }
+            // A named import shadows any glob, including when its target
+            // is an unindexed external dependency.
+            if declared {
+                return if ids.len() <= 4 { ids } else { Vec::new() };
             }
         }
-        if scoped_resolved.is_empty()
-            && root_resolved.is_empty()
-            && let Some(glob_uses) = self.file_uses_by_local.get(&(owner_file, "*"))
-        {
-            for u in glob_uses {
-                let is_exact = u.mod_scope == caller_scope;
-                let is_root_fallback =
-                    include_root_uses && !caller_scope.is_empty() && u.mod_scope.is_empty();
-                if !u.is_test && (is_exact || is_root_fallback) {
-                    let bucket = if is_exact {
-                        &mut scoped_resolved
-                    } else {
-                        &mut root_resolved
-                    };
-                    let mut hits = Vec::new();
-                    let mut visited = HashSet::new();
-                    self.resolve_mod_path_into(
-                        owner_file,
-                        &u.target_path,
-                        type_name,
-                        RustSymFilter::TypesOnly,
-                        symbols,
-                        0,
-                        &mut visited,
-                        &mut hits,
-                    );
-                    // Also follow private `use ... as TypeAlias;` inherited from a parent module via `use super::*;`
-                    if hits.is_empty() && u.target_path == "super" {
-                        for mf in self.resolve_module_files(owner_file, &["super"]) {
-                            if mf != owner_file {
-                                for id in self.resolve_imported_types_in_scope_depth(
-                                    &mf,
-                                    type_name,
-                                    "",
-                                    false,
-                                    symbols,
-                                    depth + 1,
-                                ) {
-                                    push_unique(&mut hits, id);
-                                }
-                            }
-                        }
-                    }
-                    if !hits.is_empty() && hits.len() <= 4 {
-                        for h in hits {
-                            push_unique(bucket, h);
-                        }
-                    }
-                }
-            }
-        }
-        if !scoped_resolved.is_empty() {
-            if scoped_resolved.len() <= 4 {
-                scoped_resolved
-            } else {
-                Vec::new()
-            }
-        } else if root_resolved.len() <= 4 {
-            root_resolved
-        } else {
-            Vec::new()
-        }
+        Vec::new()
     }
 
     fn unwrap_type_alias(
@@ -1759,9 +1910,16 @@ impl<'a> RustTypeIndex<'a> {
             if d > 0 && !follow_wrappers {
                 break;
             }
-            let Some(next_id) =
-                self.resolve_type_raw(&sym.file, &sym.package_or_module, imps, target_ty, symbols)
-            else {
+            let Some(next_id) = self.resolve_type_raw_in_scope(
+                &sym.file,
+                &sym.package_or_module,
+                imps,
+                target_ty,
+                self.symbol_mod_scopes
+                    .get(&sym.id)
+                    .map_or("", String::as_str),
+                symbols,
+            ) else {
                 break;
             };
             if !visited.insert(next_id.clone()) {
@@ -1816,8 +1974,7 @@ impl<'a> RustTypeIndex<'a> {
         if let Some(id) = self.traits_by_file_name.get(&(owner_file, trait_name)) {
             return Some(id.clone());
         }
-        if let Some(id) =
-            self.resolve_imported_type_in_scope(owner_file, trait_name, "", true, symbols)
+        if let Some(id) = self.resolve_imported_type_in_scope(owner_file, trait_name, "", symbols)
             && symbols
                 .get(&id)
                 .is_some_and(|s| s.kind == SymbolKind::Trait)
@@ -1843,13 +2000,18 @@ impl<'a> RustTypeIndex<'a> {
 
     fn resolve_type_states_in_scope(
         &self,
-        owner_file: &str,
-        owner_pkg: &str,
-        owner_imports: &[String],
+        owner: &Symbol,
         raw_type: &str,
-        caller_scope: &str,
         symbols: &HashMap<String, Symbol>,
     ) -> Vec<RustChainState> {
+        // Resolve every segment in its declaration's scope, including
+        // fields and returned tuples defined outside the caller's file.
+        let owner_file = owner.file.as_str();
+        let owner_imports = self.file_imports.get(owner_file).copied().unwrap_or(&[]);
+        let caller_scope = self
+            .symbol_mod_scopes
+            .get(&owner.id)
+            .map_or("", String::as_str);
         let mut out = Vec::new();
         for branch in raw_type.split('|') {
             let mut ty = branch.trim();
@@ -1865,8 +2027,7 @@ impl<'a> RustTypeIndex<'a> {
                 let elems = split_tuple_norm_elems(&ty[1..ty.len() - 1]);
                 if elems.len() >= 2 {
                     let st = RustChainState::Tuple {
-                        owner_file: owner_file.to_string(),
-                        owner_pkg: owner_pkg.to_string(),
+                        owner: owner.id.clone(),
                         elems,
                         depth,
                     };
@@ -1876,15 +2037,30 @@ impl<'a> RustTypeIndex<'a> {
                     continue;
                 }
             }
-            for tid in self.resolve_types_raw_in_scope(
+            let types = self.resolve_types_raw_in_scope(
                 owner_file,
-                owner_pkg,
+                &owner.package_or_module,
                 owner_imports,
                 ty,
                 caller_scope,
-                false,
+                owner.is_test,
                 symbols,
-            ) {
+            );
+            if types.is_empty() {
+                // A local binding (even one called String) takes precedence.
+                // For Vec<T> we know the container, not the element.
+                let state = if self.external_type(owner, ty) {
+                    RustChainState::External(depth)
+                } else if depth > 0 {
+                    RustChainState::External(depth - 1)
+                } else {
+                    continue;
+                };
+                if !out.contains(&state) {
+                    out.push(state);
+                }
+            }
+            for tid in types {
                 if let Some(raw_alias) = self.type_aliases.get(&tid) {
                     let clean = raw_alias.strip_prefix('*').unwrap_or(raw_alias.as_str());
                     let mut adepth = 0usize;
@@ -1901,8 +2077,7 @@ impl<'a> RustTypeIndex<'a> {
                         let elems = split_tuple_norm_elems(&aty[1..aty.len() - 1]);
                         if elems.len() >= 2 {
                             let st = RustChainState::Tuple {
-                                owner_file: sym.file.clone(),
-                                owner_pkg: sym.package_or_module.clone(),
+                                owner: sym.id.clone(),
                                 elems,
                                 depth: depth + adepth,
                             };
@@ -1974,8 +2149,22 @@ impl<'a> RustTypeIndex<'a> {
     /// Enforce Rust crate-boundary visibility: Private and Internal (pub(crate)/pub(super)/pub(in ...))
     /// symbols are never visible to callers in a different Cargo crate.
     pub fn is_visible_from_file(&self, caller_file: &str, sym: &Symbol) -> bool {
-        if sym.visibility == Visibility::Public {
+        if sym.visibility == Visibility::Public && !self.crate_local_methods.contains(&sym.id) {
             return true;
+        }
+        // A private inherent method belongs to its declaring module and
+        // descendants. A trait implementation inherits the trait's scope.
+        if sym.visibility == Visibility::Private
+            && sym.kind == SymbolKind::Method
+            && sym.file != caller_file
+            && self.module_ancestors.contains_key(sym.file.as_str())
+            && !self.trait_method_ids.contains(sym.id.as_str())
+            && !self
+                .module_ancestors
+                .get(caller_file)
+                .is_some_and(|owners| owners.contains(&sym.file))
+        {
+            return false;
         }
         match (
             self.file_to_crate_root.get(caller_file),
@@ -2021,8 +2210,16 @@ impl<'a> RustTypeIndex<'a> {
         }
     }
 
-    fn resolve_module_files(&self, base_file: &str, segs: &[&str]) -> Vec<String> {
-        self.resolve_module_files_depth(base_file, segs, 0)
+    fn module_files_for_path(&self, file: &str, path: &str) -> Vec<String> {
+        let segs: Vec<_> = path.split("::").filter(|s| !s.is_empty()).collect();
+        self.resolve_module_files_depth(file, &segs, 0)
+    }
+
+    fn resolve_module_files<'b>(&'b self, file: &'b str, path: &'b str) -> Cow<'b, [String]> {
+        match self.imported_modules.get(&(file, path)) {
+            Some(files) => Cow::Borrowed(files),
+            None => Cow::Owned(self.module_files_for_path(file, path)),
+        }
     }
 
     fn resolve_module_files_depth(
@@ -2048,10 +2245,51 @@ impl<'a> RustTypeIndex<'a> {
         let is_dir_mod = matches!(file_name, "lib.rs" | "mod.rs" | "main.rs");
 
         if first == "crate" {
+            if segs.len() == 1 {
+                // A library and binary can share a source directory.
+                // Prefer the actual declaring crate, including #[path]
+                // modules and integration tests with their own roots.
+                let is_root = |file: &str| {
+                    is_rust_crate_root_file(file, &self.target_roots, &self.target_root_dirs)
+                };
+                if let Some(owners) = self.module_ancestors.get(base_file) {
+                    out.extend(owners.iter().filter(|file| is_root(file)).cloned());
+                    out.sort_unstable();
+                } else if is_root(base_file) {
+                    out.push(base_file.to_owned());
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
             if let Some(root) = self.file_to_crate_root.get(base_file) {
                 self.push_module_candidates(root, &segs[1..], &mut out);
             }
         } else if first == "super" {
+            // A #[path] child can live anywhere. Its parent and siblings
+            // are determined by mod declarations, not its directory.
+            if let Some(parents) = self.module_parents.get(base_file) {
+                for parent in parents {
+                    if segs.len() == 1 {
+                        push_unique(&mut out, parent.clone());
+                    } else {
+                        for child in self.resolve_module_files_depth(parent, &segs[1..], depth + 1)
+                        {
+                            if segs[1] == "super"
+                                || self
+                                    .module_ancestors
+                                    .get(child.as_str())
+                                    .is_some_and(|owners| owners.contains(parent))
+                            {
+                                push_unique(&mut out, child);
+                            }
+                        }
+                    }
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
             let mut super_count = 0usize;
             while segs.get(super_count) == Some(&"super") {
                 super_count += 1;
@@ -2173,7 +2411,7 @@ impl<'a> RustTypeIndex<'a> {
         mod_file: &str,
         inline_scope: &str,
         sym_name: &str,
-        filter: RustSymFilter,
+        filter: ModuleFilter<'_>,
         symbols: &HashMap<String, Symbol>,
         depth: usize,
         visited: &mut HashSet<(String, String)>,
@@ -2198,9 +2436,7 @@ impl<'a> RustTypeIndex<'a> {
                     .map(String::as_str)
                     .unwrap_or("")
                     == inline_scope
-                    && symbols
-                        .get(id)
-                        .is_some_and(|s| !s.is_test && filter.matches(s.kind))
+                    && symbols.get(id).is_some_and(|s| filter.matches(s))
                 {
                     push_unique(&mut direct_hits, id.clone());
                 }
@@ -2216,19 +2452,15 @@ impl<'a> RustTypeIndex<'a> {
         if had_direct_hits && !any_cfg {
             return;
         }
+        let private = filter.file == mod_file
+            && (filter.scope == inline_scope
+                || filter
+                    .scope
+                    .strip_prefix(inline_scope)
+                    .is_some_and(|rest| rest.starts_with("::")));
         let resolve_inline_use_target =
             |target_path: &str, out: &mut Vec<String>, visited: &mut HashSet<(String, String)>| {
-                // Inside inline `mod foo { pub use super::bar::Baz; }`, one leading `super::`
-                // climbs out of `foo` to `mod_file`'s enclosing scope rather than the parent file.
-                let adjusted = if let Some(rest) = target_path.strip_prefix("super::") {
-                    if let Some((parent_scope, _)) = inline_scope.rsplit_once("::") {
-                        format!("{}::{}", parent_scope, rest)
-                    } else {
-                        rest.to_string()
-                    }
-                } else {
-                    target_path.to_string()
-                };
+                let adjusted = inline_import_path(inline_scope, target_path);
                 if let Some((mp, tsym)) = adjusted.rsplit_once("::") {
                     self.resolve_mod_path_into(
                         mod_file,
@@ -2255,14 +2487,14 @@ impl<'a> RustTypeIndex<'a> {
             };
         if let Some(uses) = self.file_uses_by_local.get(&(mod_file, sym_name)) {
             for u in uses {
-                if u.is_pub && !u.is_test && u.mod_scope == inline_scope {
+                if filter.includes(u, inline_scope, private) {
                     resolve_inline_use_target(&u.target_path, out, visited);
                 }
             }
         }
         if let Some(glob_uses) = self.file_uses_by_local.get(&(mod_file, "*")) {
             for u in glob_uses {
-                if u.is_pub && !u.is_test && u.mod_scope == inline_scope {
+                if filter.includes(u, inline_scope, private) {
                     let target = format!("{}::{}", u.target_path, sym_name);
                     resolve_inline_use_target(&target, out, visited);
                 }
@@ -2276,13 +2508,28 @@ impl<'a> RustTypeIndex<'a> {
         base_file: &str,
         mod_path: &str,
         sym_name: &str,
-        filter: RustSymFilter,
+        filter: ModuleFilter<'_>,
         symbols: &HashMap<String, Symbol>,
         depth: usize,
         visited: &mut HashSet<(String, String)>,
         out: &mut Vec<String>,
     ) {
-        let mod_segs: Vec<&str> = mod_path.split("::").filter(|s| !s.is_empty()).collect();
+        // A leading super in an inline module can refer to a private
+        // binding in this same file, before any physical parent file.
+        if depth == 0 && mod_path == "super" && !filter.scope.is_empty() {
+            if let Some((parent, _)) = filter.scope.rsplit_once("::") {
+                self.resolve_symbol_in_inline_mod(
+                    base_file, parent, sym_name, filter, symbols, depth, visited, out,
+                );
+            } else {
+                for hit in self
+                    .resolve_symbol_in_module(base_file, sym_name, filter, symbols, depth, visited)
+                {
+                    push_unique(out, hit);
+                }
+            }
+            return;
+        }
         let before = out.len();
         // When a crate root (e.g. src/bin/tool/main.rs or app/entry.rs) calls `crate::api::...`
         // for its own inline module, resolve that inline module before searching library directories.
@@ -2311,8 +2558,8 @@ impl<'a> RustTypeIndex<'a> {
                 return;
             }
         }
-        for mf in self.resolve_module_files(base_file, &mod_segs) {
-            for hit in self.resolve_symbol_in_module(&mf, sym_name, filter, symbols, depth, visited)
+        for mf in self.resolve_module_files(base_file, mod_path).iter() {
+            for hit in self.resolve_symbol_in_module(mf, sym_name, filter, symbols, depth, visited)
             {
                 push_unique(out, hit);
             }
@@ -2330,19 +2577,19 @@ impl<'a> RustTypeIndex<'a> {
             );
         }
         // Check cross-file inline module (e.g. `crate::foo::inline_mod::helper`).
-        if out.len() == before && mod_segs.len() >= 2 {
-            let last_mod = mod_segs[mod_segs.len() - 1];
-            if !matches!(last_mod, "crate" | "super" | "self") {
-                for pf in self.resolve_module_files(base_file, &mod_segs[..mod_segs.len() - 1]) {
-                    if self
-                        .file_inline_scopes
-                        .get(pf.as_str())
-                        .is_some_and(|scopes| scopes.contains(last_mod))
-                    {
-                        self.resolve_symbol_in_inline_mod(
-                            &pf, last_mod, sym_name, filter, symbols, depth, visited, out,
-                        );
-                    }
+        if out.len() == before
+            && let Some((parent, last_mod)) = mod_path.trim_matches(':').rsplit_once("::")
+            && !matches!(last_mod, "crate" | "super" | "self")
+        {
+            for pf in self.resolve_module_files(base_file, parent).iter() {
+                if self
+                    .file_inline_scopes
+                    .get(pf.as_str())
+                    .is_some_and(|scopes| scopes.contains(last_mod))
+                {
+                    self.resolve_symbol_in_inline_mod(
+                        pf, last_mod, sym_name, filter, symbols, depth, visited, out,
+                    );
                 }
             }
         }
@@ -2352,7 +2599,7 @@ impl<'a> RustTypeIndex<'a> {
         &self,
         mod_file: &str,
         sym_name: &str,
-        filter: RustSymFilter,
+        filter: ModuleFilter<'_>,
         symbols: &HashMap<String, Symbol>,
         depth: usize,
         visited: &mut HashSet<(String, String)>,
@@ -2360,15 +2607,13 @@ impl<'a> RustTypeIndex<'a> {
         if depth > 4 || !visited.insert((mod_file.to_string(), sym_name.to_string())) {
             return Vec::new();
         }
-        let kind_matches = |s: &Symbol| -> bool { filter.matches(s.kind) };
         let mut out = Vec::new();
         if let Some(ids) = self.file_non_method_syms.get(&(mod_file, sym_name)) {
             let hits: Vec<String> = ids
                 .iter()
                 .filter(|id| {
                     symbols.get(*id).is_some_and(|s| {
-                        !s.is_test
-                            && kind_matches(s)
+                        filter.matches(s)
                             && self
                                 .symbol_mod_scopes
                                 .get(id.as_str())
@@ -2389,9 +2634,12 @@ impl<'a> RustTypeIndex<'a> {
                 }
             }
         }
+        // A private import is inherited through super::Name and
+        // super::* by descendants, not exported into sibling modules.
+        let private = self.inside_module(filter.file, mod_file);
         let mut reexport_hits = Vec::new();
-        if let Some(pub_uses) = self.file_pub_uses_by_local.get(&(mod_file, sym_name)) {
-            for u in pub_uses {
+        if let Some(uses) = self.file_uses_by_local.get(&(mod_file, sym_name)) {
+            for u in uses.iter().filter(|u| filter.includes(u, "", private)) {
                 if let Some((mod_path, target_sym)) = u.target_path.rsplit_once("::") {
                     self.resolve_mod_path_into(
                         mod_file,
@@ -2423,8 +2671,8 @@ impl<'a> RustTypeIndex<'a> {
         if !out.is_empty() {
             return out;
         }
-        if let Some(glob_uses) = self.file_pub_uses_by_local.get(&(mod_file, "*")) {
-            for u in glob_uses {
+        if let Some(glob_uses) = self.file_uses_by_local.get(&(mod_file, "*")) {
+            for u in glob_uses.iter().filter(|u| filter.includes(u, "", private)) {
                 self.resolve_mod_path_into(
                     mod_file,
                     &u.target_path,
@@ -2452,17 +2700,18 @@ impl<'a> RustTypeIndex<'a> {
         include_types: bool,
         symbols: &HashMap<String, Symbol>,
     ) -> Vec<(String, Confidence)> {
-        let filter = if include_types {
-            RustSymFilter::TypesAndConsts
-        } else {
-            RustSymFilter::ValuesOnly
-        };
         let mut out: Vec<String> = Vec::new();
         let caller_scope = self
             .symbol_mod_scopes
             .get(caller_id)
             .map(String::as_str)
             .unwrap_or("");
+        let filter = if include_types {
+            RustSymFilter::TypesAndConsts
+        } else {
+            RustSymFilter::ValuesOnly
+        }
+        .for_caller(caller_file, caller_scope, caller_is_test);
         let sym_in_scope = |id: &str| -> bool {
             let sym_scope = self
                 .symbol_mod_scopes
@@ -2474,11 +2723,7 @@ impl<'a> RustTypeIndex<'a> {
 
         if let Some(ids) = self.file_non_method_syms.get(&(caller_file, target_name)) {
             for id in ids {
-                if sym_in_scope(id)
-                    && symbols
-                        .get(id)
-                        .is_some_and(|s| filter.matches(s.kind) && (!s.is_test || caller_is_test))
-                {
+                if sym_in_scope(id) && symbols.get(id).is_some_and(|s| filter.matches(s)) {
                     push_unique(&mut out, id.clone());
                 }
             }
@@ -2507,9 +2752,7 @@ impl<'a> RustTypeIndex<'a> {
                         {
                             for id in ids {
                                 if sym_in_scope(id)
-                                    && symbols.get(id).is_some_and(|s| {
-                                        filter.matches(s.kind) && (!s.is_test || caller_is_test)
-                                    })
+                                    && symbols.get(id).is_some_and(|s| filter.matches(s))
                                 {
                                     push_unique(&mut out, id.clone());
                                 }
@@ -2547,10 +2790,9 @@ impl<'a> RustTypeIndex<'a> {
                                                     .map(String::as_str)
                                                     .unwrap_or("");
                                                 if sc == parent_scope
-                                                    && symbols.get(id).is_some_and(|s| {
-                                                        filter.matches(s.kind)
-                                                            && (!s.is_test || caller_is_test)
-                                                    })
+                                                    && symbols
+                                                        .get(id)
+                                                        .is_some_and(|s| filter.matches(s))
                                                 {
                                                     push_unique(&mut out, id.clone());
                                                 }
@@ -2582,7 +2824,7 @@ impl<'a> RustTypeIndex<'a> {
                     let mut visited = HashSet::new();
                     self.resolve_mod_path_into(
                         caller_file,
-                        mod_path,
+                        &inline_import_path(&u.mod_scope, mod_path),
                         &target_sym_full,
                         filter,
                         symbols,
@@ -2602,9 +2844,7 @@ impl<'a> RustTypeIndex<'a> {
                     {
                         for id in ids {
                             if sym_in_scope(id)
-                                && symbols.get(id).is_some_and(|s| {
-                                    filter.matches(s.kind) && (!s.is_test || caller_is_test)
-                                })
+                                && symbols.get(id).is_some_and(|s| filter.matches(s))
                             {
                                 push_unique(&mut out, id.clone());
                             }
@@ -2623,7 +2863,7 @@ impl<'a> RustTypeIndex<'a> {
                 let mut visited = HashSet::new();
                 self.resolve_mod_path_into(
                     caller_file,
-                    &u.target_path,
+                    &inline_import_path(&u.mod_scope, &u.target_path),
                     target_name,
                     filter,
                     symbols,
@@ -2637,6 +2877,110 @@ impl<'a> RustTypeIndex<'a> {
         out.into_iter()
             .map(|id| (id, Confidence::Resolved))
             .collect()
+    }
+
+    pub(super) fn external_type(&self, owner: &Symbol, ty: &str) -> bool {
+        let scope = self
+            .symbol_mod_scopes
+            .get(&owner.id)
+            .map_or("", String::as_str);
+        self.external_type_in_scope(&owner.file, scope, owner.is_test, ty)
+    }
+
+    // Run after lexical and module lookup, before inferring an owner by
+    // short name. Imported and fully qualified types follow the same rule.
+    fn external_type_in_scope(&self, file: &str, scope: &str, test: bool, ty: &str) -> bool {
+        if ty == "String" || crate::lang::rust::is_rust_primitive(ty) {
+            return true;
+        }
+        let root = ty.split("::").next().unwrap_or(ty);
+        let external_path = |path: &str| {
+            let base = path.split("::").next().unwrap_or(path);
+            is_external_rust_crate_path(path)
+                || (base.starts_with(char::is_lowercase)
+                    && !matches!(base, "self" | "super" | "crate")
+                    && !self.crate_roots.contains_key(base)
+                    && !self.mod_path_names.contains(base))
+        };
+        let mut named = false;
+        if let Some(uses) = self.file_uses_by_local.get(&(file, root)) {
+            for u in uses {
+                if u.mod_scope == scope && (test || !u.is_test) {
+                    named = true;
+                    if external_path(&u.target_path) {
+                        return true;
+                    }
+                }
+            }
+        }
+        !named
+            && ((ty.contains("::") && external_path(ty))
+                || self.inherits_import(file, scope, test, root, external_path))
+    }
+
+    /// A named import owns this binding even when its definition is in
+    /// an unindexed dependency. A same-spelling workspace item cannot
+    /// stand in for that dependency.
+    pub(super) fn imported(&self, file: &str, caller: &str, name: &str, test: bool) -> bool {
+        let scope = self
+            .symbol_mod_scopes
+            .get(caller)
+            .map_or("", String::as_str);
+        self.file_uses_by_local
+            .get(&(file, name))
+            .is_some_and(|uses| {
+                uses.iter()
+                    .any(|u| u.mod_scope == scope && (test || !u.is_test))
+            })
+            || self.inherits_import(file, scope, test, name, |_| true)
+    }
+
+    // Resolution can fail because an import points outside the index.
+    // A glob of that module still inherits its visible named bindings,
+    // not an unrelated workspace item with the same spelling.
+    fn inherits_import(
+        &self,
+        file: &str,
+        scope: &str,
+        test: bool,
+        name: &str,
+        matches: impl Fn(&str) -> bool,
+    ) -> bool {
+        let Some(globs) = self.file_uses_by_local.get(&(file, "*")) else {
+            return false;
+        };
+        let bound = |module: &str, target: &str, private: bool| {
+            self.file_uses_by_local
+                .get(&(module, name))
+                .is_some_and(|uses| {
+                    uses.iter().any(|item| {
+                        item.mod_scope == target
+                            && (private || item.is_pub)
+                            && (test || !item.is_test)
+                            && matches(&item.target_path)
+                    })
+                })
+        };
+        globs.iter().any(|glob| {
+            if glob.mod_scope != scope || (!test && glob.is_test) {
+                return false;
+            }
+            if glob.target_path == "super" && !scope.is_empty() {
+                let parent = scope.rsplit_once("::").map_or("", |(p, _)| p);
+                return bound(file, parent, true);
+            }
+            self.resolve_module_files(file, &glob.target_path)
+                .iter()
+                .any(|module| bound(module, "", self.inside_module(file, module)))
+        })
+    }
+
+    fn inside_module(&self, file: &str, module: &str) -> bool {
+        file == module
+            || self
+                .module_ancestors
+                .get(file)
+                .is_some_and(|parents| parents.contains(module))
     }
 
     /// Resolve a module- or crate-qualified Rust call (e.g. `codex_app_server_daemon::run`,
@@ -2653,11 +2997,6 @@ impl<'a> RustTypeIndex<'a> {
         include_types: bool,
         symbols: &HashMap<String, Symbol>,
     ) -> Vec<(String, Confidence)> {
-        let filter = if include_types {
-            RustSymFilter::TypesAndConsts
-        } else {
-            RustSymFilter::ValuesOnly
-        };
         let raw_segs: Vec<&str> = qual.split("::").filter(|s| !s.is_empty()).collect();
         if raw_segs.is_empty() {
             return Vec::new();
@@ -2667,6 +3006,12 @@ impl<'a> RustTypeIndex<'a> {
             .get(caller_id)
             .map(String::as_str)
             .unwrap_or("");
+        let filter = if include_types {
+            RustSymFilter::TypesAndConsts
+        } else {
+            RustSymFilter::ValuesOnly
+        }
+        .for_caller(caller_file, caller_scope, caller_is_test);
 
         let mut alias_paths: Vec<Vec<&str>> = Vec::new();
         if let Some(uses) = self.file_uses_by_local.get(&(caller_file, raw_segs[0])) {
@@ -2707,10 +3052,7 @@ impl<'a> RustTypeIndex<'a> {
                             .get(id.as_str())
                             .map(String::as_str)
                             .unwrap_or("");
-                        if sc == target_scope
-                            && symbols.get(id).is_some_and(|s| {
-                                filter.matches(s.kind) && (!s.is_test || caller_is_test)
-                            })
+                        if sc == target_scope && symbols.get(id).is_some_and(|s| filter.matches(s))
                         {
                             push_unique(&mut out, id.clone());
                         }
@@ -2739,6 +3081,7 @@ impl<'a> RustTypeIndex<'a> {
         }
         // Collect matches across ALL matching alias expansions in the caller's scope
         // (e.g. mutually exclusive `#[cfg(unix)]` / `#[cfg(not(unix))]` module aliases).
+        let imported = !alias_paths.is_empty();
         for segs in alias_paths {
             let expanded = segs.join("::");
             let mut visited = HashSet::new();
@@ -2753,8 +3096,8 @@ impl<'a> RustTypeIndex<'a> {
                 &mut out,
             );
         }
-        // Fall back to the raw qualifier path only if no alias expansion resolved.
-        if out.is_empty() && !fallback_segs.is_empty() {
+        // The raw qualifier is a module name only if it was not an alias.
+        if !imported && out.is_empty() && !fallback_segs.is_empty() {
             let fallback_path = fallback_segs.join("::");
             let mut visited = HashSet::new();
             self.resolve_mod_path_into(
@@ -2841,7 +3184,11 @@ impl<'a> RustTypeIndex<'a> {
                             caller_file,
                             mod_path,
                             target_sym,
-                            RustSymFilter::TypesOnly,
+                            RustSymFilter::TypesOnly.for_caller(
+                                caller_file,
+                                caller_scope,
+                                caller_is_test,
+                            ),
                             symbols,
                             0,
                             &mut visited,
@@ -2875,7 +3222,11 @@ impl<'a> RustTypeIndex<'a> {
                         caller_file,
                         &u.target_path,
                         &tsym.name,
-                        RustSymFilter::TypesOnly,
+                        RustSymFilter::TypesOnly.for_caller(
+                            caller_file,
+                            caller_scope,
+                            caller_is_test,
+                        ),
                         symbols,
                         0,
                         &mut visited,
@@ -2912,7 +3263,11 @@ impl<'a> RustTypeIndex<'a> {
                             caller_file,
                             mod_path,
                             target_sym,
-                            RustSymFilter::TypesOnly,
+                            RustSymFilter::TypesOnly.for_caller(
+                                caller_file,
+                                caller_scope,
+                                caller_is_test,
+                            ),
                             symbols,
                             0,
                             &mut visited,
@@ -2933,9 +3288,11 @@ impl<'a> RustTypeIndex<'a> {
             }
         }
 
+        // A trait in scope supplies a possible method, not evidence that
+        // the unknown receiver implements it.
         candidate_traits
             .into_iter()
-            .map(|id| (id, Confidence::Resolved))
+            .map(|id| (id, Confidence::Heuristic))
             .collect()
     }
 
@@ -2955,11 +3312,6 @@ impl<'a> RustTypeIndex<'a> {
             let Some(owner) = symbols.get(&curr_id) else {
                 continue;
             };
-            let imps = self
-                .file_imports
-                .get(owner.file.as_str())
-                .copied()
-                .unwrap_or(&[]);
             if let Some(raw_fty) = self.raw_struct_fields.get(&curr_id).and_then(|f| {
                 f.get(field_name).or_else(|| {
                     if owner.kind == SymbolKind::Struct {
@@ -2972,19 +3324,7 @@ impl<'a> RustTypeIndex<'a> {
                 })
             }) && !raw_fty.is_empty()
             {
-                let scope = self
-                    .symbol_mod_scopes
-                    .get(&curr_id)
-                    .map(String::as_str)
-                    .unwrap_or("");
-                return self.resolve_type_states_in_scope(
-                    &owner.file,
-                    &owner.package_or_module,
-                    imps,
-                    raw_fty,
-                    scope,
-                    symbols,
-                );
+                return self.resolve_type_states_in_scope(owner, raw_fty, symbols);
             }
             if let Some(targets) = self.deref_target_ids.get(&curr_id) {
                 for tid in targets {
@@ -3002,7 +3342,23 @@ impl<'a> RustTypeIndex<'a> {
         method_name: &str,
         caller_is_test: bool,
     ) -> Vec<String> {
-        self.lookup_methods_on_type_inner(type_id, method_name, caller_is_test, true)
+        let mut visited = FxHashSet::default();
+        let mut queue = std::collections::VecDeque::from([(type_id, 0usize)]);
+        while let Some((curr_id, depth)) = queue.pop_front() {
+            if depth > 4 || !visited.insert(curr_id) {
+                continue;
+            }
+            let methods = self.lookup_values_on_type(curr_id, method_name, caller_is_test, true);
+            if !methods.is_empty() {
+                return methods;
+            }
+            if let Some(targets) = self.deref_target_ids.get(curr_id) {
+                for tid in targets {
+                    queue.push_back((tid, depth + 1));
+                }
+            }
+        }
+        Vec::new()
     }
 
     /// Look up struct field symbols on a concrete type (following Deref targets).
@@ -3054,7 +3410,7 @@ impl<'a> RustTypeIndex<'a> {
         caller_pkg: &str,
         field_name: &str,
         caller_is_test: bool,
-    ) -> &[String] {
+    ) -> (&[String], bool) {
         let crate_key = self
             .file_to_crate_root
             .get(caller_file)
@@ -3064,13 +3420,14 @@ impl<'a> RustTypeIndex<'a> {
             .fields_by_crate_name
             .get(&(crate_key.to_string(), field_name.to_string()))
         else {
-            return &[];
+            return (&[], false);
         };
-        if caller_is_test {
+        let candidates = if caller_is_test {
             &fields.all
         } else {
             &fields.production
-        }
+        };
+        (candidates, fields.external)
     }
 
     /// Look up enum variant symbols on an enum type ID.
@@ -3252,59 +3609,42 @@ impl<'a> RustTypeIndex<'a> {
         out
     }
 
-    /// Direct associated-function lookup on a concrete type (no Deref traversal).
-    pub fn lookup_direct_methods_on_type(
+    /// A path like Type::VALUE selects a function or an associated
+    /// constant. Only method calls use Deref or require a method.
+    pub fn lookup_direct_values_on_type(
         &self,
         type_id: &str,
-        method_name: &str,
+        name: &str,
         caller_is_test: bool,
     ) -> Vec<String> {
-        self.lookup_methods_on_type_inner(type_id, method_name, caller_is_test, false)
+        self.lookup_values_on_type(type_id, name, caller_is_test, false)
     }
 
-    fn lookup_methods_on_type_inner(
+    fn lookup_values_on_type(
         &self,
         type_id: &str,
-        method_name: &str,
+        name: &str,
         caller_is_test: bool,
-        follow_deref: bool,
+        methods_only: bool,
     ) -> Vec<String> {
-        let mut visited: HashSet<String> = HashSet::new();
-        let mut queue: std::collections::VecDeque<(String, usize)> =
-            std::collections::VecDeque::from([(type_id.to_string(), 0usize)]);
-        while let Some((curr_id, depth)) = queue.pop_front() {
-            if depth > 4 || !visited.insert(curr_id.clone()) {
+        for index in [
+            Some(&self.inherent_values_by_type),
+            caller_is_test.then_some(&self.test_values_by_type),
+            Some(&self.trait_values_by_type),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let Some(items) = index.get(type_id).and_then(|items| items.get(name)) else {
                 continue;
-            }
-            if let Some(ids) = self
-                .inherent_methods_by_type
-                .get(&curr_id)
-                .and_then(|m| m.get(method_name))
-                && !ids.is_empty()
-            {
-                return ids.clone();
-            }
-            if caller_is_test
-                && let Some(ids) = self
-                    .test_methods_by_type
-                    .get(&curr_id)
-                    .and_then(|m| m.get(method_name))
-                && !ids.is_empty()
-            {
-                return ids.clone();
-            }
-            if let Some(ids) = self
-                .trait_methods_by_type
-                .get(&curr_id)
-                .and_then(|m| m.get(method_name))
-                && !ids.is_empty()
-            {
-                return ids.clone();
-            }
-            if follow_deref && let Some(targets) = self.deref_target_ids.get(&curr_id) {
-                for tid in targets {
-                    queue.push_back((tid.clone(), depth + 1));
-                }
+            };
+            let ids: Vec<_> = items
+                .iter()
+                .filter(|s| !methods_only || s.kind == SymbolKind::Method)
+                .map(|s| s.id.clone())
+                .collect();
+            if !ids.is_empty() {
+                return ids;
             }
         }
         Vec::new()
@@ -3344,24 +3684,7 @@ impl<'a> RustTypeIndex<'a> {
             else {
                 continue;
             };
-            let imps = self
-                .file_imports
-                .get(fn_sym.file.as_str())
-                .copied()
-                .unwrap_or(&[]);
-            let fn_scope = self
-                .symbol_mod_scopes
-                .get(&fn_id)
-                .map(String::as_str)
-                .unwrap_or("");
-            let states = self.resolve_type_states_in_scope(
-                &fn_sym.file,
-                &fn_sym.package_or_module,
-                imps,
-                ret_ty,
-                fn_scope,
-                symbols,
-            );
+            let states = self.resolve_type_states_in_scope(fn_sym, ret_ty, symbols);
             for st in states {
                 if merged_states.len() < 8 && !merged_states.contains(&st) {
                     merged_states.push(st);
@@ -3384,6 +3707,14 @@ impl<'a> RustTypeIndex<'a> {
                 caller_is_test,
                 symbols,
             );
+            if tids.is_empty()
+                && matches!(name, "new" | "default" | "with_capacity" | "from")
+                && symbols
+                    .get(caller_id)
+                    .is_some_and(|s| self.external_type(s, q))
+            {
+                return vec![RustChainState::External(0)];
+            }
             if !tids.is_empty()
                 && (name == "new"
                     || name == "default"
@@ -3395,8 +3726,8 @@ impl<'a> RustTypeIndex<'a> {
             {
                 let mut out = Vec::new();
                 for tid in tids {
-                    let methods = self.lookup_direct_methods_on_type(&tid, name, caller_is_test);
-                    if methods.is_empty() {
+                    let values = self.lookup_direct_values_on_type(&tid, name, caller_is_test);
+                    if values.is_empty() {
                         let st = RustChainState::Type(tid, 0);
                         if out.len() < 8 && !out.contains(&st) {
                             out.push(st);
@@ -3437,13 +3768,8 @@ impl<'a> RustTypeIndex<'a> {
             }
             if qualifier.is_none()
                 && !caller_scope.is_empty()
-                && let Some(tid) = self.resolve_imported_type_in_scope(
-                    &ext.file,
-                    name,
-                    caller_scope,
-                    false,
-                    symbols,
-                )
+                && let Some(tid) =
+                    self.resolve_imported_type_in_scope(&ext.file, name, caller_scope, symbols)
             {
                 return vec![RustChainState::Type(tid, 0)];
             }
@@ -3452,16 +3778,8 @@ impl<'a> RustTypeIndex<'a> {
                     Some(q) => format!("{q}::{name}"),
                     None => name.to_string(),
                 };
-                let states = self.resolve_type_states_in_scope(
-                    &ext.file,
-                    &ext.package_or_module,
-                    &ext.imports,
-                    &type_name,
-                    caller_scope,
-                    symbols,
-                );
-                if !states.is_empty() {
-                    return states;
+                if let Some(caller) = symbols.get(caller_id) {
+                    return self.resolve_type_states_in_scope(caller, &type_name, symbols);
                 }
             }
         }
@@ -3501,14 +3819,14 @@ impl<'a> RustTypeIndex<'a> {
                 symbols,
             );
             if !tids.is_empty() {
-                let mut methods = Vec::new();
+                let mut values = Vec::new();
                 for tid in tids {
-                    for mid in self.lookup_direct_methods_on_type(&tid, name, caller_is_test) {
-                        push_unique(&mut methods, mid);
+                    for id in self.lookup_direct_values_on_type(&tid, name, caller_is_test) {
+                        push_unique(&mut values, id);
                     }
                 }
-                if !methods.is_empty() {
-                    return methods;
+                if !values.is_empty() {
+                    return values;
                 }
             }
             if q.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
@@ -3621,27 +3939,12 @@ impl<'a> RustTypeIndex<'a> {
         else {
             return Vec::new();
         };
-        let imps = self
-            .file_imports
-            .get(fn_sym.file.as_str())
-            .copied()
-            .unwrap_or(&[]);
-        let fn_scope = self
-            .symbol_mod_scopes
-            .get(fn_id)
-            .map(String::as_str)
-            .unwrap_or("");
-        self.resolve_type_states_in_scope(
-            &fn_sym.file,
-            &fn_sym.package_or_module,
-            imps,
-            param_ty,
-            fn_scope,
-            symbols,
-        )
+        self.resolve_type_states_in_scope(fn_sym, param_ty, symbols)
     }
 
-    pub fn resolve_receiver_chains(
+    /// None means the receiver is unknown. Some with no local targets
+    /// means the receiver is known, but only extension traits can apply.
+    pub(super) fn resolve_receiver_chains(
         &self,
         ext: &FileExtract,
         caller_id: &str,
@@ -3649,25 +3952,11 @@ impl<'a> RustTypeIndex<'a> {
         by_file_name: &HashMap<(&str, &str), String>,
         by_pkg_name: &HashMap<(Language, &str, &str), Vec<String>>,
         symbols: &HashMap<String, Symbol>,
-    ) -> Vec<(String, usize)> {
+    ) -> Option<Vec<String>> {
         let mut iter = chain.iter();
-        let Some(first) = iter.next() else {
-            return Vec::new();
-        };
-        let caller_scope = self
-            .symbol_mod_scopes
-            .get(caller_id)
-            .map(String::as_str)
-            .unwrap_or("");
-        let mut states: Vec<RustChainState> = match first {
-            ReceiverStep::Type(ty) => self.resolve_type_states_in_scope(
-                &ext.file,
-                &ext.package_or_module,
-                &ext.imports,
-                ty,
-                caller_scope,
-                symbols,
-            ),
+        let caller = symbols.get(caller_id)?;
+        let mut states = match iter.next()? {
+            ReceiverStep::Type(ty) => self.resolve_type_states_in_scope(caller, ty, symbols),
             ReceiverStep::Call {
                 qualifier,
                 name,
@@ -3713,10 +4002,10 @@ impl<'a> RustTypeIndex<'a> {
                 }
                 merged
             }
-            _ => return Vec::new(),
+            _ => return None,
         };
         if states.is_empty() {
-            return Vec::new();
+            return None;
         }
 
         let push_state = |next: &mut Vec<RustChainState>, st: RustChainState| {
@@ -3736,65 +4025,42 @@ impl<'a> RustTypeIndex<'a> {
                             }
                         }
                     }
-                    ReceiverStep::Elem => match st {
-                        RustChainState::Type(tid, d) if *d > 0 => {
-                            push_state(&mut next_states, RustChainState::Type(tid.clone(), d - 1));
+                    ReceiverStep::Elem => {
+                        if let Some(element) = st.element() {
+                            push_state(&mut next_states, element);
                         }
-                        RustChainState::Tuple {
-                            owner_file,
-                            owner_pkg,
-                            elems,
-                            depth,
-                        } if *depth > 0 => {
-                            push_state(
-                                &mut next_states,
-                                RustChainState::Tuple {
-                                    owner_file: owner_file.clone(),
-                                    owner_pkg: owner_pkg.clone(),
-                                    elems: elems.clone(),
-                                    depth: depth - 1,
-                                },
-                            );
-                        }
-                        _ => {}
-                    },
+                    }
                     ReceiverStep::TupleElem(idx) => match st {
                         RustChainState::Tuple {
-                            owner_file,
-                            owner_pkg,
+                            owner,
                             elems,
                             depth: 0,
                         } => {
                             if let Some(elem_ty) = elems.get(*idx)
-                                && !elem_ty.is_empty()
+                                && let Some(owner) = symbols.get(owner)
                             {
-                                let imps = self
-                                    .file_imports
-                                    .get(owner_file.as_str())
-                                    .copied()
-                                    .unwrap_or(&[]);
-                                for nst in self.resolve_type_states_in_scope(
-                                    owner_file, owner_pkg, imps, elem_ty, "", symbols,
-                                ) {
+                                for nst in
+                                    self.resolve_type_states_in_scope(owner, elem_ty, symbols)
+                                {
                                     push_state(&mut next_states, nst);
                                 }
                             }
                         }
                         // Preserve `for (k, v) in map` where HashMap<K, V> normalized to `[]V`.
-                        RustChainState::Type(tid, d) if *idx == 1 => {
-                            push_state(&mut next_states, RustChainState::Type(tid.clone(), *d));
+                        RustChainState::Type(..) | RustChainState::External(_) if *idx == 1 => {
+                            push_state(&mut next_states, st.clone());
                         }
                         _ => {}
                     },
                     ReceiverStep::MethodCall { name, result_index } => {
                         let depth = match st {
-                            RustChainState::Type(_, d) => *d,
+                            RustChainState::Type(_, d) | RustChainState::External(d) => *d,
                             RustChainState::Tuple { depth, .. } => *depth,
                         };
                         // First, if the receiver is a concrete local type with a matching local method,
                         // always respect that local method's declared return type.
                         if let RustChainState::Type(tid, 0) = st {
-                            let methods = self.lookup_methods_on_type(tid, name, false);
+                            let methods = self.lookup_methods_on_type(tid, name, caller.is_test);
                             if let Some(mid) = methods.first() {
                                 if let Some(msym) = symbols.get(mid)
                                     && let Some(ret_ty) = self
@@ -3803,24 +4069,9 @@ impl<'a> RustTypeIndex<'a> {
                                         .and_then(|v| v.get(*result_index))
                                         .filter(|s| !s.is_empty())
                                 {
-                                    let imps = self
-                                        .file_imports
-                                        .get(msym.file.as_str())
-                                        .copied()
-                                        .unwrap_or(&[]);
-                                    let mscope = self
-                                        .symbol_mod_scopes
-                                        .get(mid)
-                                        .map(String::as_str)
-                                        .unwrap_or("");
-                                    for nst in self.resolve_type_states_in_scope(
-                                        &msym.file,
-                                        &msym.package_or_module,
-                                        imps,
-                                        ret_ty,
-                                        mscope,
-                                        symbols,
-                                    ) {
+                                    for nst in
+                                        self.resolve_type_states_in_scope(msym, ret_ty, symbols)
+                                    {
                                         push_state(&mut next_states, nst);
                                     }
                                 }
@@ -3868,27 +4119,14 @@ impl<'a> RustTypeIndex<'a> {
                                     | "or_insert_with"
                                     | "push_mut"
                             ) {
-                                let popped = match st {
-                                    RustChainState::Type(tid, d) => {
-                                        RustChainState::Type(tid.clone(), d - 1)
-                                    }
-                                    RustChainState::Tuple {
-                                        owner_file,
-                                        owner_pkg,
-                                        elems,
-                                        depth: d,
-                                    } => RustChainState::Tuple {
-                                        owner_file: owner_file.clone(),
-                                        owner_pkg: owner_pkg.clone(),
-                                        elems: elems.clone(),
-                                        depth: d - 1,
-                                    },
-                                };
-                                push_state(&mut next_states, popped);
+                                if let Some(element) = st.element() {
+                                    push_state(&mut next_states, element);
+                                }
                                 continue;
                             }
                         }
-                        if is_transparent_wrapper_method(name) || (depth == 0 && name == "get_mut")
+                        if is_transparent_wrapper_method(name)
+                            || (matches!(st, RustChainState::Type(_, 0)) && name == "get_mut")
                         {
                             push_state(&mut next_states, st.clone());
                         }
@@ -3900,7 +4138,7 @@ impl<'a> RustTypeIndex<'a> {
                         param_index,
                     } => {
                         if let RustChainState::Type(tid, 0) = st {
-                            let methods = self.lookup_methods_on_type(tid, name, false);
+                            let methods = self.lookup_methods_on_type(tid, name, caller.is_test);
                             for mid in &methods {
                                 let res = self.resolve_callback_param_states_on_func(
                                     mid,
@@ -3925,21 +4163,20 @@ impl<'a> RustTypeIndex<'a> {
                 }
             }
             if next_states.is_empty() {
-                return Vec::new();
+                return None;
             }
             states = next_states;
         }
 
-        let mut out = Vec::new();
-        for st in states {
-            if let RustChainState::Type(tid, d) = st {
-                let item = (tid, d);
-                if !out.contains(&item) {
-                    out.push(item);
-                }
-            }
-        }
-        out
+        Some(
+            states
+                .into_iter()
+                .filter_map(|st| match st {
+                    RustChainState::Type(tid, 0) => Some(tid),
+                    _ => None,
+                })
+                .collect(),
+        )
     }
 }
 
@@ -4043,6 +4280,7 @@ fn is_external_rust_crate_path(path: &str) -> bool {
             | "core"
             | "alloc"
             | "serde"
+            | "rustc_hash"
             | "tokio"
             | "futures"
             | "futures_core"
@@ -4240,11 +4478,19 @@ pub(crate) fn materialize_rust_trait_and_macro_edges(
             if imp.is_test || imp.method_ids.is_empty() {
                 continue;
             }
+            // All items in this impl share its lexical module. Resolving
+            // from the file root can lose Drop on one platform or attach
+            // the implementation to a same-name type in another module.
+            let scope = rust_index
+                .symbol_mod_scopes
+                .get(&imp.method_ids[0])
+                .map_or("", String::as_str);
             let type_id = rust_index.resolve_type(
                 &ext.file,
                 &ext.package_or_module,
                 &ext.imports,
                 &imp.type_name,
+                scope,
                 symbols,
             );
             let local_trait_id = rust_index.resolve_trait(
@@ -4322,6 +4568,7 @@ pub(crate) fn materialize_rust_trait_and_macro_edges(
                             &ext.package_or_module,
                             &ext.imports,
                             arg_ty,
+                            scope,
                             symbols,
                         ) {
                             for mid in &imp.method_ids {
@@ -4347,6 +4594,7 @@ pub(crate) fn materialize_rust_trait_and_macro_edges(
                 &ext.package_or_module,
                 &ext.imports,
                 type_name,
+                "",
                 symbols,
             ) else {
                 continue;

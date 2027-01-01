@@ -1,4 +1,4 @@
-use crate::cache::GraphSnapshot;
+use crate::cache::{CompactEdge, GraphSnapshot};
 use crate::graph::CodeGraph;
 use crate::lang::markdown::github_slug;
 use crate::model::{Confidence, EdgeKind, Language, Span, Symbol, SymbolKind, Visibility};
@@ -6,6 +6,7 @@ use anyhow::{Result, bail};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -82,7 +83,7 @@ fn build_file_target(candidate_file_syms: &[&Symbol]) -> Symbol {
         },
         visibility: Visibility::Public,
         is_test: candidate_file_syms.iter().all(|s| s.is_test),
-        is_entrypoint: candidate_file_syms.iter().any(|s| s.is_entrypoint),
+        is_entrypoint: candidate_file_syms.iter().any(|s| s.is_entry_root()),
         is_dynamic_candidate: false,
         is_generated: false,
         package_or_module: first.package_or_module.clone(),
@@ -267,7 +268,7 @@ fn build_empty_file_target(anchor: FileAnchor<'_>) -> Symbol {
     }
 }
 
-pub(super) fn exact_symbol_match(query: &str, is_md: bool) -> impl Fn(&Symbol) -> bool + '_ {
+fn exact_symbol_match(query: &str, is_md: bool) -> impl Fn(&Symbol) -> bool + '_ {
     let heading = query.strip_prefix('#').unwrap_or(query);
     let slug = (is_md && query != "<doc>").then(|| github_slug(heading));
     move |sym| {
@@ -277,6 +278,52 @@ pub(super) fn exact_symbol_match(query: &str, is_md: bool) -> impl Fn(&Symbol) -
             || slug
                 .as_deref()
                 .is_some_and(|s| !s.is_empty() && sym.name == s)
+    }
+}
+
+/// All query paths must agree on identity. A short name may refer to
+/// multiple methods, or even multiple definitions with the same owner.
+pub(super) fn select_symbol<'a, I: Copy>(
+    file: &str,
+    query: &str,
+    candidates: impl Iterator<Item = (I, &'a Symbol)> + Clone,
+) -> Result<(I, &'a Symbol)> {
+    let is_md = candidates
+        .clone()
+        .next()
+        .is_some_and(|(_, s)| s.lang == Language::Markdown);
+    let (name, line) = query
+        .rsplit_once('@')
+        .filter(|_| !is_md)
+        .and_then(|(name, n)| Some((name, Some(n.parse::<usize>().ok()?))))
+        .unwrap_or((query, None));
+    let matches_name = exact_symbol_match(name, is_md);
+    let mut found: Vec<_> = candidates
+        .clone()
+        .filter(|(_, s)| matches_name(s) && line.is_none_or(|l| s.span.start_line == l))
+        .collect();
+    match found.as_slice() {
+        [unique] => Ok(*unique),
+        [] => {
+            let symbols: Vec<_> = candidates.map(|(_, s)| s).collect();
+            bail!("{}", format_symbol_not_found(query, file, &symbols))
+        }
+        _ => {
+            found.sort_by_key(|(_, s)| (s.span.start_line, &s.qualified_name));
+            let locations = found
+                .iter()
+                .map(|(_, s)| {
+                    format!(
+                        "{}@{} ({:?}, {}:{})",
+                        s.qualified_name, s.span.start_line, s.kind, s.file, s.span.start_line
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "ambiguous symbol '{query}' in '{file}': {locations}; use a qualified name or name@line"
+            )
+        }
     }
 }
 
@@ -294,8 +341,6 @@ pub fn analyze_blast_radius(
     } else {
         symbol_query.trim()
     };
-    let stripped_hash = effective_query.strip_prefix('#').unwrap_or(effective_query);
-    let matches_name = exact_symbol_match(effective_query, is_md_query);
 
     let file_refs = graph.file_doc_refs.iter().map(|r| {
         (
@@ -335,31 +380,12 @@ pub fn analyze_blast_radius(
             (target, seeds)
         }
     } else {
-        let mut matches: Vec<&Symbol> = candidate_file_syms
-            .iter()
-            .copied()
-            .filter(|s| matches_name(s))
-            .collect();
-
-        if matches.is_empty() && !is_md_query {
-            // Fallback for code symbols: allow suffix match like Type.Method vs Method
-            matches = candidate_file_syms
-                .iter()
-                .copied()
-                .filter(|s| {
-                    s.qualified_name.ends_with(effective_query) || s.name.contains(stripped_hash)
-                })
-                .collect();
-        }
-
-        if matches.is_empty() {
-            bail!(
-                "{}",
-                format_symbol_not_found(effective_query, &norm_file, &candidate_file_syms)
-            );
-        }
-        matches.sort_by_key(|s| s.span.start_line);
-        let target = matches[0].clone();
+        let (_, target) = select_symbol(
+            &norm_file,
+            effective_query,
+            candidate_file_syms.iter().map(|&s| ((), s)),
+        )?;
+        let target = target.clone();
         let seed_ids = vec![target.id.clone()];
         (target, seed_ids)
     };
@@ -556,7 +582,13 @@ pub(super) fn format_symbol_not_found(
         return format!("symbol '{}' not found in '{}'", effective_query, norm_file);
     }
     let mut ordered: Vec<&Symbol> = candidate_file_syms.to_vec();
-    ordered.sort_by_key(|s| (s.span.start_line, s.qualified_name.as_str()));
+    ordered.sort_by_key(|s| {
+        (
+            !s.qualified_name.contains(effective_query),
+            s.span.start_line,
+            s.qualified_name.as_str(),
+        )
+    });
     let mut unique_names: Vec<&str> = Vec::new();
     for sym in ordered {
         let label = if sym.qualified_name.is_empty() {
@@ -619,326 +651,436 @@ pub(super) fn analyze_grouped_snapshot(
     symbol_query: &str,
     opts: &BlastOptions,
 ) -> Result<BlastRadiusReport> {
-    let norm_file = file_path.trim_start_matches("./").replace('\\', "/");
-    let is_md_query = norm_file.to_ascii_lowercase().ends_with(".md")
-        || norm_file.to_ascii_lowercase().ends_with(".markdown");
-    let effective_query = if is_md_query && symbol_query.trim().is_empty() {
-        "<doc>"
-    } else {
-        symbol_query.trim()
-    };
-    let stripped_hash = effective_query.strip_prefix('#').unwrap_or(effective_query);
-    let matches_name = exact_symbol_match(effective_query, is_md_query);
+    Traversal::new(snap, field_groups, opts).query(file_path, symbol_query, None, |i| {
+        Some(snap.edges[i].confidence)
+    })
+}
 
-    let file_refs = snap.file_doc_refs.iter().filter_map(|r| {
-        let path = snap.files.get(r.target_file_idx as usize)?;
-        Some((
-            r.from,
-            FileAnchor {
-                path,
-                lang: r.target_lang,
-                is_test: r.target_is_test,
-                confidence: r.confidence,
-            },
-        ))
-    });
-    let (candidate_file_syms, file_anchor) = file_candidates(
-        &norm_file,
-        snap.symbols.iter().enumerate().map(|(i, s)| (i as u32, s)),
-        |(_, s)| &s.file,
-        file_refs.clone().map(|(_, anchor)| anchor),
-    )?;
-    let is_code_file_query =
-        !is_md_query && (effective_query.is_empty() || effective_query == "<file>");
+#[derive(Default)]
+pub(super) struct Trace {
+    /// (consumer, selected symbol, edge index), including multiple
+    /// relationships from one consumer. Unlike BFS these are not visits.
+    pub direct: Vec<(u32, u32, usize)>,
+    /// Owners added via a file anchor rather than a symbol edge.
+    pub file_owners: FxHashSet<u32>,
+    /// (consumer, predecessor, confidence of this step) in discovery order.
+    pub parents: Vec<(u32, Option<u32>, Confidence)>,
+}
 
-    let (target, target_idx_opt, mut seed_indices): (Symbol, Option<u32>, Vec<u32>) =
-        if is_code_file_query {
-            if candidate_file_syms.is_empty() {
-                let Some(anchor) = file_anchor else {
-                    bail!("no symbols found in '{}'", norm_file);
-                };
-                (build_empty_file_target(anchor), None, Vec::new())
+/// A batch shares the same adjacency and dispatch buckets.
+pub(super) struct Traversal<'a> {
+    snap: &'a GraphSnapshot,
+    field_groups: &'a [Vec<u32>],
+    opts: &'a BlastOptions,
+    incoming: Vec<Vec<usize>>,
+    outgoing: OnceLock<Vec<Vec<usize>>>,
+    groups_by_field: FxHashMap<u32, Vec<u32>>,
+}
+
+fn adjacency(
+    snap: &GraphSnapshot,
+    slots: usize,
+    key: impl Fn(&CompactEdge) -> u32,
+) -> Vec<Vec<usize>> {
+    let mut edges = vec![Vec::new(); slots];
+    for (index, edge) in snap.edges.iter().enumerate() {
+        if let Some(bucket) = edges.get_mut(key(edge) as usize) {
+            bucket.push(index);
+        }
+    }
+    edges
+}
+
+impl<'a> Traversal<'a> {
+    pub(super) fn new(
+        snap: &'a GraphSnapshot,
+        field_groups: &'a [Vec<u32>],
+        opts: &'a BlastOptions,
+    ) -> Self {
+        let n_syms = snap.symbols.len();
+        let need_callers = matches!(opts.direction, Direction::Callers | Direction::Both);
+        let mut groups_by_field = FxHashMap::<u32, Vec<u32>>::default();
+        let incoming = if need_callers {
+            for (i, fields) in field_groups.iter().enumerate() {
+                for &field in fields {
+                    groups_by_field
+                        .entry(field)
+                        .or_default()
+                        .push((n_syms + i) as u32);
+                }
+            }
+            adjacency(snap, n_syms + field_groups.len(), |e| e.to)
+        } else {
+            Vec::new()
+        };
+
+        Self {
+            snap,
+            field_groups,
+            opts,
+            incoming,
+            outgoing: OnceLock::new(),
+            groups_by_field,
+        }
+    }
+
+    // Caller-only batches need the reverse direction only for peer
+    // discovery. Share that index with the ordinary callee traversal.
+    pub(super) fn outgoing(&self, owner: u32) -> &[usize] {
+        &self
+            .outgoing
+            .get_or_init(|| adjacency(self.snap, self.snap.symbols.len(), |e| e.from))
+            [owner as usize]
+    }
+
+    pub(super) fn incoming(&self, target: u32) -> &[usize] {
+        &self.incoming[target as usize]
+    }
+
+    pub(super) fn query(
+        &self,
+        file_path: &str,
+        symbol_query: &str,
+        mut trace: Option<&mut Trace>,
+        mut first_step: impl FnMut(usize) -> Option<Confidence>,
+    ) -> Result<BlastRadiusReport> {
+        let Self {
+            snap,
+            field_groups,
+            opts,
+            incoming,
+            groups_by_field,
+            ..
+        } = self;
+        let n_syms = snap.symbols.len();
+        let need_callers = opts.direction != Direction::Callees;
+        let need_callees = opts.direction != Direction::Callers;
+        let norm_file = file_path.trim_start_matches("./").replace('\\', "/");
+        let is_md_query = norm_file.to_ascii_lowercase().ends_with(".md")
+            || norm_file.to_ascii_lowercase().ends_with(".markdown");
+        let effective_query = if is_md_query && symbol_query.trim().is_empty() {
+            "<doc>"
+        } else {
+            symbol_query.trim()
+        };
+
+        let file_refs = snap.file_doc_refs.iter().filter_map(|r| {
+            let path = snap.files.get(r.target_file_idx as usize)?;
+            Some((
+                r.from,
+                FileAnchor {
+                    path,
+                    lang: r.target_lang,
+                    is_test: r.target_is_test,
+                    confidence: r.confidence,
+                },
+            ))
+        });
+        let (candidate_file_syms, file_anchor) = file_candidates(
+            &norm_file,
+            snap.symbols.iter().enumerate().map(|(i, s)| (i as u32, s)),
+            |(_, s)| &s.file,
+            file_refs.clone().map(|(_, anchor)| anchor),
+        )?;
+        let is_code_file_query =
+            !is_md_query && (effective_query.is_empty() || effective_query == "<file>");
+
+        let (target, target_idx_opt, mut seed_indices): (Symbol, Option<u32>, Vec<u32>) =
+            if is_code_file_query {
+                if candidate_file_syms.is_empty() {
+                    let Some(anchor) = file_anchor else {
+                        bail!("no symbols found in '{}'", norm_file);
+                    };
+                    (build_empty_file_target(anchor), None, Vec::new())
+                } else {
+                    let mut ordered = candidate_file_syms.clone();
+                    ordered.sort_by_key(|(_, s)| (s.span.start_line, s.id.as_str()));
+                    let sym_refs: Vec<&Symbol> = ordered.iter().map(|(_, s)| *s).collect();
+                    let target = build_file_target(&sym_refs);
+                    let seeds: Vec<u32> = ordered
+                        .iter()
+                        .filter(|(_, s)| is_file_seed_symbol(s, opts.include_tests))
+                        .map(|(idx, _)| *idx)
+                        .collect();
+                    (target, None, seeds)
+                }
             } else {
-                let mut ordered = candidate_file_syms.clone();
-                ordered.sort_by_key(|(_, s)| (s.span.start_line, s.id.as_str()));
-                let sym_refs: Vec<&Symbol> = ordered.iter().map(|(_, s)| *s).collect();
-                let target = build_file_target(&sym_refs);
-                let seeds: Vec<u32> = ordered
-                    .iter()
-                    .filter(|(_, s)| is_file_seed_symbol(s, opts.include_tests))
-                    .map(|(idx, _)| *idx)
-                    .collect();
-                (target, None, seeds)
-            }
-        } else {
-            let mut matches: Vec<(u32, &Symbol)> = candidate_file_syms
-                .iter()
-                .copied()
-                .filter(|(_, s)| matches_name(s))
-                .collect();
+                let (target_idx, target_ref) = select_symbol(
+                    &norm_file,
+                    effective_query,
+                    candidate_file_syms.iter().copied(),
+                )?;
+                (target_ref.clone(), Some(target_idx), vec![target_idx])
+            };
 
-            if matches.is_empty() && !is_md_query {
-                matches = candidate_file_syms
-                    .iter()
-                    .copied()
-                    .filter(|(_, s)| {
-                        s.qualified_name.ends_with(effective_query)
-                            || s.name.contains(stripped_hash)
-                    })
-                    .collect();
-            }
+        const DIR_CALLER: u8 = 0;
+        const DIR_CALLEE: u8 = 1;
+        let mut visited: FxHashSet<(u32, u8)> = FxHashSet::default();
 
-            if matches.is_empty() {
-                let sym_refs: Vec<&Symbol> = candidate_file_syms.iter().map(|(_, s)| *s).collect();
-                bail!(
-                    "{}",
-                    format_symbol_not_found(effective_query, &norm_file, &sym_refs)
-                );
-            }
-            matches.sort_by_key(|(_, s)| s.span.start_line);
-            let (target_idx, target_ref) = matches[0];
-            (target_ref.clone(), Some(target_idx), vec![target_idx])
-        };
-
-    let n_syms = snap.symbols.len();
-    let need_callers = matches!(opts.direction, Direction::Callers | Direction::Both);
-    let need_callees = matches!(opts.direction, Direction::Callees | Direction::Both);
-    let mut groups_by_field = FxHashMap::<u32, Vec<u32>>::default();
-    let mut incoming: Vec<Vec<usize>> = if need_callers {
-        for (i, fields) in field_groups.iter().enumerate() {
-            for &field in fields {
-                groups_by_field
-                    .entry(field)
-                    .or_default()
-                    .push((n_syms + i) as u32);
-            }
-        }
-        vec![Vec::new(); n_syms + field_groups.len()]
-    } else {
-        Vec::new()
-    };
-    let mut outgoing: Vec<Vec<usize>> = if need_callees {
-        vec![Vec::new(); n_syms]
-    } else {
-        Vec::new()
-    };
-    for (eidx, ce) in snap.edges.iter().enumerate() {
-        if need_callers && (ce.to as usize) < incoming.len() {
-            incoming[ce.to as usize].push(eidx);
-        }
-        if need_callees && (ce.from as usize) < n_syms {
-            outgoing[ce.from as usize].push(eidx);
-        }
-    }
-
-    const DIR_CALLER: u8 = 0;
-    const DIR_CALLEE: u8 = 1;
-    let mut visited: FxHashSet<(u32, u8)> = FxHashSet::default();
-
-    if target.lang == Language::Markdown {
-        match target.kind {
-            SymbolKind::Document => {
-                for (i, s) in snap.symbols.iter().enumerate() {
-                    if s.file == target.file && s.kind == SymbolKind::Section {
-                        seed_indices.push(i as u32);
-                    }
-                }
-            }
-            SymbolKind::Section => {
-                for (i, s) in snap.symbols.iter().enumerate() {
-                    if s.file == target.file
-                        && s.kind == SymbolKind::Section
-                        && Some(i as u32) != target_idx_opt
-                        && s.span.start_line >= target.span.start_line
-                        && s.span.end_line <= target.span.end_line
-                    {
-                        seed_indices.push(i as u32);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    for &sid in &seed_indices {
-        visited.insert((sid, DIR_CALLER));
-        visited.insert((sid, DIR_CALLEE));
-    }
-    if is_code_file_query {
-        for &(idx, _) in &candidate_file_syms {
-            visited.insert((idx, DIR_CALLER));
-            visited.insert((idx, DIR_CALLEE));
-        }
-    }
-
-    let mut queue: VecDeque<(u32, usize, u8)> = VecDeque::new();
-    if need_callers {
-        for &sid in &seed_indices {
-            queue.push_back((sid, 0, DIR_CALLER));
-        }
-    }
-    if need_callees {
-        for &sid in &seed_indices {
-            queue.push_back((sid, 0, DIR_CALLEE));
-        }
-    }
-
-    let mut impacts = Vec::new();
-    let mut file_refs = FileRefs::new(file_refs, &target, opts);
-
-    loop {
-        let next_is_deeper = queue.front().is_none_or(|(_, dist, _)| *dist > 0);
-        if !file_refs.callers.is_empty() && next_is_deeper {
-            // Prefer direct symbol evidence, then add file owners at hop 1.
-            // This also handles targets with no seed symbols.
-            for (id, anchor) in file_refs.callers.drain(..) {
-                if let Some(src_sym) = snap.symbols.get(id as usize)
-                    && let Some(impact) = anchor.caller(src_sym, opts)
-                    && visited.insert((id, DIR_CALLER))
-                {
-                    impacts.push(impact);
-                    queue.push_back((id, 1, DIR_CALLER));
-                }
-            }
-        }
-        let Some((curr_idx, dist, dir)) = queue.pop_front() else {
-            break;
-        };
-        if opts.depth > 0 && dist >= opts.depth {
-            continue;
-        }
-        let curr_sym = &snap.symbols[curr_idx as usize];
-        let mut expanded_ids: Vec<u32> = vec![curr_idx];
-        if curr_sym.lang == Language::Markdown {
-            if dir == DIR_CALLER && dist > 0 && curr_sym.kind == SymbolKind::Section {
-                for (i, s) in snap.symbols.iter().enumerate() {
-                    if s.file == curr_sym.file
-                        && s.kind == SymbolKind::Document
-                        && (i as u32) != curr_idx
-                    {
-                        expanded_ids.push(i as u32);
-                    }
-                }
-            } else if dir == DIR_CALLEE && curr_sym.kind == SymbolKind::Document {
-                for (i, s) in snap.symbols.iter().enumerate() {
-                    if s.file == curr_sym.file
-                        && s.kind == SymbolKind::Section
-                        && (i as u32) != curr_idx
-                    {
-                        expanded_ids.push(i as u32);
-                    }
-                }
-            }
-        }
-
-        let dir_str = if dir == DIR_CALLER {
-            "caller"
-        } else {
-            "callee"
-        };
-        for &eid in &expanded_ids {
-            if dir == DIR_CALLEE {
-                file_refs.visit_callees(eid, curr_sym.lang, dist + 1, &mut impacts);
-            }
-            let mut merged = Vec::new();
-            let edge_indices = if dir == DIR_CALLER {
-                let direct = &incoming[eid as usize];
-                if let Some(groups) = groups_by_field.get(&eid) {
-                    for &group in groups {
-                        if visited.insert((group, dir)) {
-                            merged.extend_from_slice(&incoming[group as usize]);
+        if target.lang == Language::Markdown {
+            match target.kind {
+                SymbolKind::Document => {
+                    for (i, s) in snap.symbols.iter().enumerate() {
+                        if s.file == target.file && s.kind == SymbolKind::Section {
+                            seed_indices.push(i as u32);
                         }
                     }
                 }
-                if merged.is_empty() {
-                    direct
-                } else {
-                    // A typed read and a fallback can reach the same field.
-                    // Keep the first edge in source order in either direction.
-                    merged.extend_from_slice(direct);
-                    merged.sort_unstable();
-                    &merged
+                SymbolKind::Section => {
+                    for (i, s) in snap.symbols.iter().enumerate() {
+                        if s.file == target.file
+                            && s.kind == SymbolKind::Section
+                            && Some(i as u32) != target_idx_opt
+                            && s.span.start_line >= target.span.start_line
+                            && s.span.end_line <= target.span.end_line
+                        {
+                            seed_indices.push(i as u32);
+                        }
+                    }
                 }
-            } else {
-                &outgoing[eid as usize]
+                _ => {}
+            }
+        }
+
+        for &sid in &seed_indices {
+            visited.insert((sid, DIR_CALLER));
+            visited.insert((sid, DIR_CALLEE));
+        }
+        if is_code_file_query {
+            for &(idx, _) in &candidate_file_syms {
+                visited.insert((idx, DIR_CALLER));
+                visited.insert((idx, DIR_CALLEE));
+            }
+        }
+
+        let mut queue: VecDeque<(u32, usize, u8)> = VecDeque::new();
+        if need_callers {
+            for &sid in &seed_indices {
+                queue.push_back((sid, 0, DIR_CALLER));
+            }
+        }
+        if need_callees {
+            for &sid in &seed_indices {
+                queue.push_back((sid, 0, DIR_CALLEE));
+            }
+        }
+
+        let mut impacts: Vec<ImpactItem> = Vec::new();
+        // A fallback bucket and a typed read can reach the same owner.
+        // Evidence queries summarize its strongest first hop. Plain graph
+        // queries continue to expose the first edge in source order.
+        let mut first_hops = FxHashMap::<_, (usize, usize)>::default();
+        let mut file_refs = FileRefs::new(file_refs, &target, opts);
+
+        loop {
+            let next_is_deeper = queue.front().is_none_or(|(_, dist, _)| *dist > 0);
+            if !file_refs.callers.is_empty() && next_is_deeper {
+                // Prefer direct symbol evidence, then add file owners at hop 1.
+                // This also handles targets with no seed symbols.
+                for (id, anchor) in file_refs.callers.drain(..) {
+                    if let Some(src_sym) = snap.symbols.get(id as usize)
+                        && let Some(impact) = anchor.caller(src_sym, opts)
+                        && visited.insert((id, DIR_CALLER))
+                    {
+                        if let Some(trace) = trace.as_deref_mut() {
+                            trace.file_owners.insert(id);
+                            trace.parents.push((id, None, impact.confidence));
+                        }
+                        impacts.push(impact);
+                        queue.push_back((id, 1, DIR_CALLER));
+                    }
+                }
+            }
+            let Some((curr_idx, dist, dir)) = queue.pop_front() else {
+                break;
             };
-            for &eidx in edge_indices {
-                let edge = &snap.edges[eidx];
-                if !opts.cross_lang && edge.cross_lang {
-                    continue;
-                }
-                if !opts.include_env && edge.kind == EdgeKind::EnvRef {
-                    continue;
-                }
-                if edge.kind == EdgeKind::AssertionLink {
-                    continue;
-                }
-                let targets = if dir == DIR_CALLER {
-                    std::slice::from_ref(&edge.from)
-                } else if let Some(group) = (edge.to as usize).checked_sub(n_syms) {
-                    if !visited.insert((edge.to, dir)) {
-                        continue;
+            if opts.depth > 0 && dist >= opts.depth {
+                continue;
+            }
+            let curr_sym = &snap.symbols[curr_idx as usize];
+            let mut expanded_ids: Vec<u32> = vec![curr_idx];
+            if curr_sym.lang == Language::Markdown {
+                if dir == DIR_CALLER && dist > 0 && curr_sym.kind == SymbolKind::Section {
+                    for (i, s) in snap.symbols.iter().enumerate() {
+                        if s.file == curr_sym.file
+                            && s.kind == SymbolKind::Document
+                            && (i as u32) != curr_idx
+                        {
+                            expanded_ids.push(i as u32);
+                        }
                     }
-                    let Some(fields) = field_groups.get(group) else {
-                        continue;
-                    };
-                    fields.as_slice()
+                } else if dir == DIR_CALLEE && curr_sym.kind == SymbolKind::Document {
+                    for (i, s) in snap.symbols.iter().enumerate() {
+                        if s.file == curr_sym.file
+                            && s.kind == SymbolKind::Section
+                            && (i as u32) != curr_idx
+                        {
+                            expanded_ids.push(i as u32);
+                        }
+                    }
+                }
+            }
+
+            let dir_str = if dir == DIR_CALLER {
+                "caller"
+            } else {
+                "callee"
+            };
+            for &eid in &expanded_ids {
+                if dir == DIR_CALLEE {
+                    file_refs.visit_callees(eid, curr_sym.lang, dist + 1, &mut impacts);
+                }
+                let mut merged = Vec::new();
+                let edge_indices = if dir == DIR_CALLER {
+                    let direct = &incoming[eid as usize];
+                    if let Some(groups) = groups_by_field.get(&eid) {
+                        for &group in groups {
+                            // Traverse a group once, but preserve direct evidence
+                            // for every selected field in a whole-file query.
+                            if visited.insert((group, dir))
+                                || (is_code_file_query && dist == 0 && trace.is_some())
+                            {
+                                merged.extend_from_slice(&incoming[group as usize]);
+                            }
+                        }
+                    }
+                    if merged.is_empty() {
+                        direct
+                    } else {
+                        // A typed read and a fallback can reach the same field.
+                        // Keep the first edge in source order in either direction.
+                        merged.extend_from_slice(direct);
+                        merged.sort_unstable();
+                        &merged
+                    }
                 } else {
-                    std::slice::from_ref(&edge.to)
+                    self.outgoing(eid)
                 };
-                for &next_idx in targets {
-                    let Some(next_sym) = snap.symbols.get(next_idx as usize) else {
+                for &eidx in edge_indices {
+                    let edge = &snap.edges[eidx];
+                    if !opts.cross_lang && edge.cross_lang {
                         continue;
+                    }
+                    if !opts.include_env && edge.kind == EdgeKind::EnvRef {
+                        continue;
+                    }
+                    if edge.kind == EdgeKind::AssertionLink {
+                        continue;
+                    }
+                    let targets = if dir == DIR_CALLER {
+                        std::slice::from_ref(&edge.from)
+                    } else if let Some(group) = (edge.to as usize).checked_sub(n_syms) {
+                        if !visited.insert((edge.to, dir)) {
+                            continue;
+                        }
+                        let Some(fields) = field_groups.get(group) else {
+                            continue;
+                        };
+                        fields.as_slice()
+                    } else {
+                        std::slice::from_ref(&edge.to)
                     };
-                    if !opts.include_docs && next_sym.lang == Language::Markdown {
-                        continue;
-                    }
-                    if !opts.include_tests && next_sym.is_test {
-                        continue;
-                    }
-                    if visited.insert((next_idx, dir)) {
-                        let via_bridge = edge
-                            .via_bridge
-                            .and_then(|bi| snap.bridges.get(bi as usize).cloned());
-                        impacts.push(ImpactItem {
-                            hop: dist + 1,
-                            direction: dir_str.to_string(),
-                            symbol: next_sym.qualified_name.clone(),
-                            file: next_sym.file.clone(),
-                            lang: next_sym.lang,
-                            span: next_sym.span,
-                            edge_kind: edge.kind,
-                            confidence: edge.confidence,
-                            cross_lang: edge.cross_lang || next_sym.lang != target.lang,
-                            via_bridge,
-                            is_test: next_sym.is_test,
-                        });
-                        queue.push_back((next_idx, dist + 1, dir));
+                    for &next_idx in targets {
+                        let Some(next_sym) = snap.symbols.get(next_idx as usize) else {
+                            continue;
+                        };
+                        if !opts.include_docs && next_sym.lang == Language::Markdown {
+                            continue;
+                        }
+                        if !opts.include_tests && next_sym.is_test {
+                            continue;
+                        }
+                        let confidence = if dist == 0 {
+                            let Some(level) = first_step(eidx) else {
+                                continue;
+                            };
+                            level
+                        } else {
+                            edge.confidence
+                        };
+                        if dir == DIR_CALLER
+                            && dist == 0
+                            && let Some(trace) = trace.as_deref_mut()
+                            && !(is_code_file_query && next_sym.file == target.file)
+                            && !(target.lang == Language::Markdown
+                                && seed_indices.contains(&next_idx))
+                        {
+                            trace.direct.push((next_idx, eid, eidx));
+                        }
+                        if visited.insert((next_idx, dir)) {
+                            if dist == 0
+                                && let Some(trace) = trace.as_ref()
+                            {
+                                first_hops
+                                    .insert((next_idx, dir), (impacts.len(), trace.parents.len()));
+                            }
+                            if dir == DIR_CALLER
+                                && let Some(trace) = trace.as_deref_mut()
+                            {
+                                trace.parents.push((
+                                    next_idx,
+                                    (dist > 0).then_some(curr_idx),
+                                    confidence,
+                                ));
+                            }
+                            let via_bridge = edge
+                                .via_bridge
+                                .and_then(|bi| snap.bridges.get(bi as usize).cloned());
+                            impacts.push(ImpactItem {
+                                hop: dist + 1,
+                                direction: dir_str.to_string(),
+                                symbol: next_sym.qualified_name.clone(),
+                                file: next_sym.file.clone(),
+                                lang: next_sym.lang,
+                                span: next_sym.span,
+                                edge_kind: edge.kind,
+                                confidence,
+                                cross_lang: edge.cross_lang || next_sym.lang != target.lang,
+                                via_bridge,
+                                is_test: next_sym.is_test,
+                            });
+                            queue.push_back((next_idx, dist + 1, dir));
+                        } else if dist == 0
+                            && let Some(trace) = trace.as_deref_mut()
+                            && let Some(&(row, step)) = first_hops.get(&(next_idx, dir))
+                            && confidence > impacts[row].confidence
+                        {
+                            let item = &mut impacts[row];
+                            item.confidence = confidence;
+                            item.edge_kind = edge.kind;
+                            item.cross_lang = edge.cross_lang || next_sym.lang != target.lang;
+                            item.via_bridge = edge
+                                .via_bridge
+                                .and_then(|bi| snap.bridges.get(bi as usize).cloned());
+                            if dir == DIR_CALLER {
+                                trace.parents[step].2 = confidence;
+                            }
+                        }
                     }
                 }
             }
         }
+
+        impacts.sort_by(|a, b| {
+            a.hop
+                .cmp(&b.hop)
+                .then_with(|| a.direction.cmp(&b.direction))
+                .then_with(|| a.file.cmp(&b.file))
+                .then_with(|| a.span.start_line.cmp(&b.span.start_line))
+        });
+
+        let mut by_language = BTreeMap::new();
+        for item in &impacts {
+            *by_language
+                .entry(item.lang.as_str().to_string())
+                .or_insert(0) += 1;
+        }
+
+        Ok(BlastRadiusReport {
+            target,
+            total_impacted: impacts.len(),
+            by_language,
+            impacts,
+        })
     }
-
-    impacts.sort_by(|a, b| {
-        a.hop
-            .cmp(&b.hop)
-            .then_with(|| a.direction.cmp(&b.direction))
-            .then_with(|| a.file.cmp(&b.file))
-            .then_with(|| a.span.start_line.cmp(&b.span.start_line))
-    });
-
-    let mut by_language = BTreeMap::new();
-    for item in &impacts {
-        *by_language
-            .entry(item.lang.as_str().to_string())
-            .or_insert(0) += 1;
-    }
-
-    Ok(BlastRadiusReport {
-        target,
-        total_impacted: impacts.len(),
-        by_language,
-        impacts,
-    })
 }

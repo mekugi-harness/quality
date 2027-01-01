@@ -1,5 +1,6 @@
 //! The hook consumes the same public reports as standalone CLI users.
 use super::Range;
+use kagami::graph::dead::DeadReport;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -32,7 +33,7 @@ fn location(file: &str, lines: Option<Range>) -> String {
     }
 }
 
-pub(super) fn code(bin: &Path, root: &Path) -> Option<Vec<Finding>> {
+pub(super) fn code(bin: &Path, root: &Path, shared: Option<DeadReport>) -> Option<Vec<Finding>> {
     let report = |args: &[&str]| -> Option<Value> {
         let data = output(
             Command::new(bin)
@@ -43,7 +44,11 @@ pub(super) fn code(bin: &Path, root: &Path) -> Option<Vec<Finding>> {
         serde_json::from_str(&data).ok()
     };
     let mut results = Vec::new();
-    for item in report(&["dead"])?["symbols"].as_array()? {
+    let dead = match shared {
+        Some(report) => serde_json::to_value(report).ok()?,
+        None => report(&["dead"])?,
+    };
+    for item in dead["symbols"].as_array()? {
         let name = item["symbol"].as_str()?;
         let file = item["file"].as_str()?;
         let lang = item["lang"].as_str()?;

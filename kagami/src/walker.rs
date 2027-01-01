@@ -5,7 +5,8 @@ use globset::GlobSet;
 use ignore::WalkBuilder;
 use std::path::{Path, PathBuf};
 
-const META_DIRS: &[&str] = &[
+/// Directory components excluded from traversal, including virtual trees.
+pub const META_DIRS: &[&str] = &[
     ".git",
     ".svn",
     ".hg",
@@ -117,7 +118,7 @@ fn discover_files_internal(
             }
             if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false)
                 && let Some(name) = entry.file_name().to_str()
-                && META_DIRS.contains(&name)
+                && (META_DIRS.contains(&name) || crate::config::checkout_boundary(entry.path()))
             {
                 return false;
             }

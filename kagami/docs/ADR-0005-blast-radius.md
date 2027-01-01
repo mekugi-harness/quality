@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. The [CLI contract](CONTRACT-cli.md) describes shipped behavior.
+Implemented. See the [CLI contract](CONTRACT-cli.md) for options and limits.
 
 ## Context
 
@@ -28,7 +28,7 @@ A substring match is a suggestion, never the selected definition.
 Index the effective checkout once. A file, symbol or Markdown heading
 focuses the question, not the index. Support multiple file/symbol targets
 in one query. Keep each target's result or diagnostic, even when several
-share a consumer. Do not mix checkouts. Proposed batch form:
+share a consumer. Do not mix checkouts. Batch form:
 
 ```text
 kagami blast-radius --target src/plugin.rs install \
@@ -58,11 +58,11 @@ Sibling   install_plugins       registered by start_server
 ```
 
 Keep direction, depth and full traversal available. Summarize elided
-groups with counts and the exact expansion command. A proposed
-`--focus` filters displayed paths without excluding consumers from
-discovery. Count consumers outside that focus. Preserve the published
-index restriction of explicit `--path` calls, label their scope and
-never use that restriction implicitly in the agent workflow.
+groups with counts and the exact expansion command. `--focus` filters
+displayed paths without excluding consumers from discovery. Count
+consumers outside that focus. Preserve the published index restriction
+of explicit `--path` calls, label their scope and never use that
+restriction implicitly in the agent workflow.
 
 ## Consequences and checks
 

@@ -33,13 +33,14 @@ fn children(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
 fn field<'a>(n: Node<'a>, name: &str) -> Option<Node<'a>> {
     n.child_by_field_name(name)
 }
-fn swift_module(file: &str) -> String {
-    let parts: Vec<_> = file.split('/').collect();
-    parts
-        .windows(3)
-        .find(|p| matches!(p[0], "Sources" | "Tests"))
-        .map_or("", |p| p[1])
-        .to_owned()
+/// Keep the package prefix: two SwiftPM packages may have a target
+/// with the same module name.
+pub(crate) fn swift_target(file: &str) -> Option<&str> {
+    let mut parts = file.split('/');
+    parts.find(|p| matches!(*p, "Sources" | "Tests"))?;
+    let module = parts.next()?;
+    parts.next()?;
+    Some(&file[..file.substr_range(module)?.end])
 }
 
 pub(super) fn extract(
@@ -66,7 +67,10 @@ pub(super) fn extract(
         .unwrap_or(rel_path);
     let test = super::is_test_path(rel_path);
     let package = if lang == Language::Swift {
-        swift_module(rel_path)
+        swift_target(rel_path)
+            .and_then(|path| path.rsplit('/').next())
+            .unwrap_or_default()
+            .to_owned()
     } else {
         String::new()
     };
@@ -723,7 +727,7 @@ fn has_app_conformance(n: Node<'_>, src: &str) -> bool {
             name == "App" || name.ends_with(".App")
         })
 }
-fn swift_callee(mut n: Node<'_>) -> Node<'_> {
+pub(super) fn swift_callee(mut n: Node<'_>) -> Node<'_> {
     while field(n, "op").is_some()
         && let Some(rhs) = field(n, "rhs")
     {

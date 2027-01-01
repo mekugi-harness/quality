@@ -1,6 +1,6 @@
 use kagami::config::{KagamiConfig, MarkdownConfig, build_path_filter, parse_allowlist};
 use kagami::graph::dead::{DeadKinds, DeadOptions, DeadScope, analyze_dead};
-use kagami::graph::{CodeGraph, SourceBuildOptions};
+use kagami::graph::{CodeGraph, SourceBuildOptions, SourceIndex};
 use kagami::ir::similar::{SimilarOptions, find_similar_all, find_similar_all_cancellable};
 use kagami::lang::{CancelledError, ParseControl, ParseTimeoutError, extract_file_with_options};
 use kagami::model::Language;
@@ -81,6 +81,18 @@ fn script_test_paths_agree_with_symbols_and_ir() {
 }
 
 #[test]
+fn rich_queries_require_an_index_of_sites_not_just_edges() {
+    let files = [("lib.rs", "fn x() {}\nfn f() { x();\n x(); }")];
+    let graph = CodeGraph::build_from_sources(&files, &Default::default()).unwrap();
+    assert_eq!(graph.edges.len(), 1);
+    let err = kagami::graph::QueryGraph::Full(graph)
+        .into_snapshot()
+        .err()
+        .expect("edge-only graph cannot restore the second caller site");
+    assert!(err.to_string().contains("site index"), "{err}");
+}
+
+#[test]
 fn module_scan_and_graph_agree_when_a_fixture_also_has_a_production_parent() {
     let sources = [
         (
@@ -136,6 +148,165 @@ fn module_scan_and_graph_agree_when_a_fixture_also_has_a_production_parent() {
 }
 
 #[test]
+fn embedded_reuse_respects_the_prospective_destination() {
+    let files = [
+        (
+            "client.ts",
+            "import * as strings from 'helpers';\nexport function label(s: string) {\n    return strings.Fields(s).join(\" \");\n}\n",
+        ),
+        ("go.mod", "module example.org/ui\n"),
+        (
+            "other/format.go",
+            "package other\nimport \"strings\"\nfunc unrelated(s string) string {\n    return strings.Join(strings.Fields(s), \"-\")\n}\n",
+        ),
+        (
+            "view/format.go",
+            "package view\nimport \"strings\"\nfunc compact(s string) string {\n    return strings.Join(strings.Fields(s), \" \")\n}\n",
+        ),
+        (
+            "view/format_test.go",
+            "package view\nfunc TestText(){\n    compact(\"x\")\n    compact(\"y\")\n}\n",
+        ),
+    ];
+    let graph = SourceIndex::from_sources(&files, &Default::default()).unwrap();
+    let source = |path: &str| {
+        files
+            .iter()
+            .find(|(p, _)| *p == path)
+            .map(|(_, s)| s.to_string())
+    };
+    let destination = SimilarOptions {
+        focus_paths: Some(HashSet::from(["view/card.go".into()])),
+        ..Default::default()
+    };
+    let uses = ["strings.Fields".into()];
+    let result = graph.reuse(&destination, &uses, source).unwrap();
+    assert_eq!(result.total, 1, "{result:#?}");
+    let candidate = &result.groups[0].candidate;
+    assert_eq!(candidate.location.symbol, "compact");
+    assert_eq!(candidate.access, "same package");
+    assert_eq!(candidate.test.as_ref().unwrap().symbol, "TestText");
+    assert_eq!(result.inaccessible, 1);
+    let stale = graph
+        .reuse(&destination, &uses, |path| {
+            if path == "view/format.go" {
+                return Some("package view\n".into());
+            }
+            source(path)
+        })
+        .unwrap();
+    assert_eq!(stale.total, 0);
+    assert_eq!(
+        stale.skipped.into_iter().collect::<Vec<_>>(),
+        ["view/format.go"]
+    );
+}
+
+#[test]
+fn reuse_keeps_the_indexed_dependencies_when_the_source_provider_changes() {
+    let files = [
+        ("core/src/lib.rs", "pub struct Request;"),
+        ("app/src/lib.rs", "pub fn cyclic() { format_text(1); }"),
+        (
+            "shared/src/lib.rs",
+            "pub fn available() { format_text(2); }",
+        ),
+        ("go.mod", "module example.org/core\n"),
+        ("view/input.go", "package view\nconst Max = 5"),
+        (
+            "draw/events.go",
+            "package draw\nimport \"example.org/core/view\"\nconst Dim = view.Max",
+        ),
+        (
+            "draw/text.go",
+            "package draw\nfunc Cyclic() { format_text(3) }",
+        ),
+        (
+            "common/text.go",
+            "package common\nfunc Available() { format_text(4) }",
+        ),
+    ];
+    let opts = SourceBuildOptions {
+        cargo_manifests: [
+            ("core/Cargo.toml", "[package]\nname='core'"),
+            (
+                "app/Cargo.toml",
+                "[package]\nname='app'\n[dependencies]\ncore={path='../core'}",
+            ),
+            ("shared/Cargo.toml", "[package]\nname='shared'"),
+        ]
+        .map(|(p, s)| (p.into(), s.into()))
+        .into(),
+        ..Default::default()
+    };
+    let index = SourceIndex::from_sources(&files, &opts).unwrap();
+    for (path, expected) in [
+        ("core/src/lib.rs", "available"),
+        ("view/input.go", "Available"),
+    ] {
+        let dest = SimilarOptions {
+            focus_paths: Some([path.to_owned()].into()),
+            ..Default::default()
+        };
+        let report = index
+            .reuse(&dest, &["format_text".into()], |file| match file {
+                "go.mod" => Some("module example.org/new\n".into()),
+                "app/Cargo.toml" => Some("[package]\nname='app'".into()),
+                _ => files
+                    .iter()
+                    .find(|(p, _)| *p == file)
+                    .map(|(_, s)| s.to_string()),
+            })
+            .unwrap();
+        assert_eq!(report.total, 1, "{report:?}");
+        assert_eq!(
+            report.groups[0].candidate.location.symbol, expected,
+            "{report:?}"
+        );
+        assert_eq!(report.inaccessible, 1, "{report:?}");
+    }
+}
+
+#[test]
+fn reuse_does_not_assume_a_missing_manifest_grants_access() {
+    let files = [
+        ("src/lib.rs", "pub fn local() { format_text(0); }"),
+        ("lib/src/lib.rs", "pub fn uncertain() { format_text(1); }"),
+        (
+            "view/text.go",
+            "package view\nfunc local() { format_text(0) }",
+        ),
+        (
+            "other/text.go",
+            "package other\nfunc Uncertain() { format_text(1) }",
+        ),
+    ];
+    let known = HashSet::from(["go.mod".to_owned(), "lib/Cargo.toml".to_owned()]);
+    let opts = SourceBuildOptions {
+        known_paths: Some(&known),
+        ..Default::default()
+    };
+    let index = SourceIndex::from_sources(&files, &opts).unwrap();
+    for (file, missing) in [("src/lib.rs", "lib/Cargo.toml"), ("view/text.go", "go.mod")] {
+        let dest = SimilarOptions {
+            focus_paths: Some([file.to_owned()].into()),
+            ..Default::default()
+        };
+        let report = index
+            .reuse(&dest, &["format_text".into()], |file| {
+                files
+                    .iter()
+                    .find(|(p, _)| *p == file)
+                    .map(|(_, s)| s.to_string())
+            })
+            .unwrap();
+        assert!(report.incomplete.contains(missing), "{report:?}");
+        assert_eq!(report.total, 1, "{report:?}");
+        assert_eq!(report.groups[0].candidate.location.symbol, "local");
+    }
+}
+
+#[test]
 fn repeated_calls_keep_first_line_and_distinct_receivers_and_callers() {
     let source = r#"struct A;
 struct B;
@@ -174,6 +345,34 @@ fn second() {
             ("second", "A::run", 14),
         ]
     );
+
+    // The ordinary graph keeps the first edge. The query snapshot also
+    // retains repeated sites and can serve both targets in one batch.
+    use kagami::cache::QuerySnapshot;
+    use kagami::graph::blast::{BlastOptions, Direction};
+    use kagami::graph::impact::ImpactIndex;
+    let snap =
+        QuerySnapshot::from_indexed_sources(graph.extracts, [], &Default::default()).unwrap();
+    let options = BlastOptions {
+        depth: 1,
+        direction: Direction::Callers,
+        cross_lang: true,
+        include_env: false,
+        include_tests: true,
+        include_docs: true,
+    };
+    let mut index = ImpactIndex::new(&snap, &options, |path| {
+        (path == "main.rs").then(|| source.to_owned())
+    });
+    let a = index.analyze("main.rs", "A::run").unwrap();
+    let b = index.analyze("main.rs", "B::run").unwrap();
+    assert_eq!(a.consumers.len(), 2, "{a:?}");
+    assert_eq!(a.consumers[0].owner.symbol, "first");
+    assert_eq!(a.consumers[0].lines, [7, 8]);
+    assert_eq!(a.consumers[1].owner.symbol, "second");
+    assert_eq!(a.consumers[1].lines, [14]);
+    assert_eq!(b.consumers.len(), 1, "{b:?}");
+    assert_eq!(b.consumers[0].lines, [10]);
 }
 
 #[test]

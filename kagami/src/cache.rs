@@ -1,22 +1,24 @@
 use crate::graph::InterfaceImpl;
+use crate::lang::evidence::Facts;
 use crate::model::{
     Confidence, DocUnit, Edge, EdgeKind, FileDocRef, FileExtract, Language, Span, Symbol,
     UnresolvedDocLink,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const PARSER_VERSION: u32 = 42;
+pub const PARSER_VERSION: u32 = 141;
 
 const CACHE_MAGIC: &[u8; 8] = b"KAGAMI02";
 const MANIFEST_MAGIC: &[u8; 8] = b"KAGAMIM2";
 const GRAPH_MAGIC: &[u8; 8] = b"KAGAMIG3";
 const BLOB_MAGIC: &[u8; 8] = b"KAGAMIB1";
+const SOURCE_INDEX_MAGIC: &[u8; 8] = b"KAGAMIX1";
 const IR_MANIFEST_MAGIC: &[u8; 8] = b"KAGAMIN1";
 const IR_SIG_MAGIC: &[u8; 8] = b"KAGAMIS1";
 const HEADER_LEN: usize = 12; // 8-byte magic + 4-byte LE version
@@ -335,12 +337,65 @@ pub struct GraphSnapshot {
     pub go_build_tagged_files: Vec<String>,
 }
 
+/// Inputs missing from a source query, and the first unhandled syntax
+/// error in each file that still contributed partial results.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct SourceGaps {
+    pub skipped: Vec<String>,
+    pub recovered: BTreeMap<String, usize>,
+}
+
+/// Query-only evidence. Public graph edges still deduplicate a caller/target
+/// pair at the first use; subsequent use sites must not alter reachability.
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct SiteIndex {
+    // Source syntax read lazily must still belong to the indexed graph.
+    pub hashes: BTreeMap<String, String>,
+    // Only source-evidence queries need imports with no surviving edge.
+    pub script_modules: Option<HashMap<String, HashMap<String, String>>>,
+    pub repeats: Vec<(u32, u32, Confidence)>,
+    // One caller can use different contracts on a single declaration.
+    pub extra_bridges: BTreeMap<u32, Vec<(u32, Confidence, String)>>,
+    pub bindings: BTreeMap<u64, Vec<crate::lang::site::Binding>>,
+    pub unresolved: Vec<UnresolvedMember>,
+    pub gaps: SourceGaps,
+    pub orphan_candidates: Vec<String>,
+    pub guard_files: Vec<String>,
+}
+
+impl SiteIndex {
+    // Preserve the full edge/line pair with a JSON-compatible map key.
+    pub fn binding_key(edge: u32, line: u32) -> u64 {
+        (u64::from(edge) << 32) | u64::from(line)
+    }
+
+    pub fn bindings(&self, edge: u32, line: u32) -> &[crate::lang::site::Binding] {
+        self.bindings
+            .get(&Self::binding_key(edge, line))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct UnresolvedMember {
+    pub kind: EdgeKind,
+    pub package: String,
+    pub name: String,
+    pub file: String,
+    pub line: u32,
+    pub lang: Language,
+    pub test: bool,
+}
+
 /// Compact query representation. Only this private edge stream can refer
 /// to target lists: the first list has index `graph.symbols.len()`.
 #[derive(Serialize, Deserialize)]
 pub struct QuerySnapshot {
     pub(crate) graph: GraphSnapshot,
     pub(crate) field_groups: Vec<Vec<u32>>,
+    #[serde(default)]
+    pub(crate) sites: SiteIndex,
 }
 
 impl QuerySnapshot {
@@ -348,6 +403,7 @@ impl QuerySnapshot {
         mut graph: GraphSnapshot,
         targets: Vec<Vec<String>>,
         reads: Vec<(usize, usize)>,
+        mut sites: SiteIndex,
     ) -> Self {
         let field_groups = targets
             .into_iter()
@@ -365,9 +421,16 @@ impl QuerySnapshot {
         for (edge, group) in reads {
             graph.edges[edge].to = (graph.symbols.len() + group) as u32;
         }
+        // Sites have line granularity. Keep a typed call over an earlier
+        // guess on the same line, without strengthening other lines.
+        sites
+            .repeats
+            .sort_unstable_by_key(|&(e, line, c)| (e, line, std::cmp::Reverse(c)));
+        sites.repeats.dedup_by_key(|(e, line, _)| (*e, *line));
         Self {
             graph,
             field_groups,
+            sites,
         }
     }
 
@@ -854,6 +917,46 @@ impl CacheStore {
         Some(base.join(&key[..2]).join(format!("{}.bin", &key[..32])))
     }
 
+    fn source_index_path(&self, key: &[u8; 32]) -> Option<PathBuf> {
+        let name = blake3::Hash::from_bytes(*key).to_hex();
+        // Keep indexes under the same version, size and expiry policy as
+        // other content-addressed blobs, not the checkout's live manifest.
+        Some(
+            self.shared_blobs_dir
+                .as_ref()?
+                .join("indexes")
+                .join(format!("{name}.bin")),
+        )
+    }
+
+    /// Reuse a complete single-input index. Its owner supplies the schema
+    /// and a digest covering all source, path and configuration inputs.
+    pub fn load_source_index<T: serde::de::DeserializeOwned>(
+        &self,
+        key: &[u8; 32],
+    ) -> Option<(T, Vec<u8>)> {
+        let bytes = fs::read(self.source_index_path(key)?).ok()?;
+        Some((Self::decode_source_index(key, &bytes)?, bytes))
+    }
+
+    /// Read a retained snapshot even after the shared cache evicts it.
+    pub fn decode_source_index<T: serde::de::DeserializeOwned>(
+        key: &[u8; 32],
+        bytes: &[u8],
+    ) -> Option<T> {
+        let (saved, index): ([u8; 32], T) = Self::decode_framed(bytes, SOURCE_INDEX_MAGIC)?;
+        (&saved == key).then_some(index)
+    }
+
+    /// Return the same versioned bytes to callers that need durable storage.
+    pub fn save_source_index<T: Serialize>(&self, key: &[u8; 32], index: &T) -> Option<Vec<u8>> {
+        let bytes = Self::encode_framed(&(key, index), SOURCE_INDEX_MAGIC)?;
+        if let Some(path) = self.source_index_path(key) {
+            self.write_shared(&path, &bytes);
+        }
+        Some(bytes)
+    }
+
     /// Load a content-addressed `FileExtract` shared across git worktrees under the same
     /// `git-common-dir`. Returns `None` on miss or when not inside a git repo.
     pub fn load_shared_blob(
@@ -862,6 +965,17 @@ impl CacheStore {
         lang: Language,
         blake3_hash: &str,
     ) -> Option<FileExtract> {
+        self.load_shared_evidence(rel_path, lang, blake3_hash)
+            .map(|(extract, _)| extract)
+    }
+
+    /// A graph-only query may have populated just the extract.
+    pub fn load_shared_evidence(
+        &self,
+        rel_path: &str,
+        lang: Language,
+        blake3_hash: &str,
+    ) -> Option<(FileExtract, Option<Facts>)> {
         let path = self.shared_blob_path(rel_path, lang, blake3_hash)?;
         let bytes = fs::read(&path).ok()?;
         if let Ok(meta) = fs::symlink_metadata(&path)
@@ -875,25 +989,34 @@ impl CacheStore {
         {
             let _ = file.set_modified(SystemTime::now());
         }
-        let extract: FileExtract = Self::decode_framed(&bytes, BLOB_MAGIC)?;
+        let (extract, facts): (FileExtract, Option<Facts>) =
+            Self::decode_framed(&bytes, BLOB_MAGIC)?;
         (extract.file == rel_path && extract.lang == lang && extract.blake3 == blake3_hash)
-            .then_some(extract)
+            .then_some((extract, facts))
     }
 
     /// Persist a content-addressed `FileExtract` into the cross-worktree shared blob pool.
     /// No-op if already present or not inside a git repo.
     pub fn save_shared_blob(&self, extract: &FileExtract) {
+        self.save_shared_evidence(extract, None);
+    }
+
+    /// Upgrade a graph-only blob without changing the public FileExtract.
+    pub fn save_shared_evidence(&self, extract: &FileExtract, facts: Option<&Facts>) {
         let Some(path) = self.shared_blob_path(&extract.file, extract.lang, &extract.blake3) else {
             return;
         };
-        if path.exists() {
+        if facts.is_none() && path.exists() {
             return;
         }
-        let Some(parent) = path.parent() else {
-            return;
-        };
-        if let Some(bytes) = Self::encode_framed(extract, BLOB_MAGIC) {
-            Self::write_atomic_in(parent, &path, &bytes);
+        if let Some(bytes) = Self::encode_framed(&(extract, facts), BLOB_MAGIC) {
+            self.write_shared(&path, &bytes);
+        }
+    }
+
+    fn write_shared(&self, path: &Path, bytes: &[u8]) {
+        if let Some(parent) = path.parent() {
+            Self::write_atomic_in(parent, path, bytes);
             if let (Some(repo_dir), Some(common_dir)) =
                 (self.shared_repo_dir.as_deref(), self.common_dir.as_deref())
             {
@@ -926,35 +1049,36 @@ impl CacheStore {
     }
 
     pub fn load(&self) -> CacheData {
-        if !self.persist_checkout_cache {
-            return CacheData {
-                version: PARSER_VERSION,
-                md_fp: [0u8; 32],
-                files: HashMap::new(),
-            };
+        self.load_with_recovery().0
+    }
+
+    pub(crate) fn load_with_recovery(&self) -> (CacheData, BTreeMap<String, usize>) {
+        if self.persist_checkout_cache
+            && let Ok(bytes) = fs::read(&self.path)
+            && let Some((data, recovery)) =
+                Self::decode_framed::<(CacheData, BTreeMap<String, usize>)>(&bytes, CACHE_MAGIC)
+            && data.version == PARSER_VERSION
+        {
+            return (data, recovery);
         }
-        let Ok(bytes) = fs::read(&self.path) else {
-            return CacheData {
+        (
+            CacheData {
                 version: PARSER_VERSION,
-                md_fp: [0u8; 32],
-                files: HashMap::new(),
-            };
-        };
-        match Self::decode_framed::<CacheData>(&bytes, CACHE_MAGIC) {
-            Some(data) if data.version == PARSER_VERSION => data,
-            _ => CacheData {
-                version: PARSER_VERSION,
-                md_fp: [0u8; 32],
-                files: HashMap::new(),
+                ..Default::default()
             },
-        }
+            BTreeMap::new(),
+        )
     }
 
     pub fn save(&self, data: &CacheData) {
+        self.save_with_recovery(data, &BTreeMap::new());
+    }
+
+    pub(crate) fn save_with_recovery(&self, data: &CacheData, recovery: &BTreeMap<String, usize>) {
         if !self.persist_checkout_cache {
             return;
         }
-        if let Some(bytes) = Self::encode_framed(data, CACHE_MAGIC) {
+        if let Some(bytes) = Self::encode_framed(&(data, recovery), CACHE_MAGIC) {
             self.write_atomic(&self.path, &bytes);
             self.cleanup_legacy_json();
         }
@@ -1009,18 +1133,18 @@ impl CacheStore {
     }
 
     pub fn save_graph(&self, snapshot: &GraphSnapshot) {
-        self.save_graph_parts(snapshot, &[]);
+        self.save_graph_parts(snapshot, &[], &SiteIndex::default());
     }
 
     pub(crate) fn save_query_snapshot(&self, snapshot: &QuerySnapshot) {
-        self.save_graph_parts(&snapshot.graph, &snapshot.field_groups);
+        self.save_graph_parts(&snapshot.graph, &snapshot.field_groups, &snapshot.sites);
     }
 
-    fn save_graph_parts(&self, graph: &GraphSnapshot, groups: &[Vec<u32>]) {
+    fn save_graph_parts(&self, graph: &GraphSnapshot, groups: &[Vec<u32>], sites: &SiteIndex) {
         if !self.persist_checkout_cache {
             return;
         }
-        if let Some(bytes) = Self::encode_framed(&(graph, groups), GRAPH_MAGIC) {
+        if let Some(bytes) = Self::encode_framed(&(graph, groups, sites), GRAPH_MAGIC) {
             self.write_atomic(&self.graph_path, &bytes);
             self.cleanup_legacy_json();
         }
@@ -1063,19 +1187,27 @@ impl CacheStore {
     }
 
     pub fn load_ir_sig(&self) -> Option<IrSigCache> {
+        self.load_ir_query().map(|(sig, _)| sig)
+    }
+
+    pub(crate) fn load_ir_query(&self) -> Option<(IrSigCache, SourceGaps)> {
         if !self.persist_checkout_cache {
             return None;
         }
         let bytes = fs::read(&self.ir_sig_path).ok()?;
-        let sig: IrSigCache = Self::decode_framed(&bytes, IR_SIG_MAGIC)?;
-        (sig.version == PARSER_VERSION).then_some(sig)
+        let (sig, gaps): (IrSigCache, SourceGaps) = Self::decode_framed(&bytes, IR_SIG_MAGIC)?;
+        (sig.version == PARSER_VERSION).then_some((sig, gaps))
     }
 
     pub fn save_ir_sig(&self, sig: &IrSigCache) {
+        self.save_ir_query(sig, &SourceGaps::default());
+    }
+
+    pub(crate) fn save_ir_query(&self, sig: &IrSigCache, gaps: &SourceGaps) {
         if !self.persist_checkout_cache {
             return;
         }
-        if let Some(bytes) = Self::encode_framed(sig, IR_SIG_MAGIC) {
+        if let Some(bytes) = Self::encode_framed(&(sig, gaps), IR_SIG_MAGIC) {
             self.write_atomic(&self.ir_sig_path, &bytes);
         }
     }
