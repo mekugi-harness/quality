@@ -1,7 +1,8 @@
 # kantei
 
-A standalone code reviewer for Git diffs and pull requests. It aims to
-catch defects without adding speculative checks to the code under review.
+Check a plan against the user's request before implementation. Once
+there's code, review a Git diff or pull request for demonstrable defects
+without adding speculative checks.
 
 ## Why This Exists
 
@@ -10,7 +11,9 @@ for real defects. Fixing every suggestion can leave a project with
 redundant checks, wrapper helpers and fallbacks. Kantei limits this by
 asking reviewers to prove and challenge findings:
 
-- **Isolated review:** Reviews `base..head` in fresh, read-only QuickJS
+- **Intent review:** Compares drafts with the active conversation and
+  checks the model's quotes against the original messages and documents.
+- **Isolated diff review:** Reviews `base..head` in fresh, read-only QuickJS
   contexts, independent of the coding agent's conversation history.
 - **Cross-language context:** Embeds [Kagami](../kagami/README.md) in memory on pinned
   Git revisions for caller tracing, reachability and similarity checks.
@@ -37,7 +40,8 @@ From a local checkout, run `just install kantei` at the workspace root.
 
 ## Quickstart
 
-Preview the review scope with just Kantei and Git. The plan shows which
+To check a proposed plan, use [intent review](#check-the-plan-before-implementation).
+To preview coverage of a Git diff, use `kantei plan`. It shows which
 production files fit in each shard, which patches would be truncated,
 and which files fall outside blocking review. It runs offline without
 credentials, project checks, or browser startup.
@@ -107,6 +111,38 @@ export drops active tickets even if no existing behavior changed:
 kantei run --base HEAD^ --head HEAD --pr-context handoff.md --format markdown
 ```
 
+### Check the plan before implementation
+
+Run `kantei intent` in the planning session when the draft is ready,
+before adopting a decision or assigning work. For example, if the user
+asked for every team member to export tickets, a manager-only rule in
+the spec would change who can export.
+
+```sh
+kantei intent plan.md
+kantei intent adr.md spec.md --format json
+printf '%s\n' 'Only managers can export.' | kantei intent -
+```
+
+Pass related drafts together. Use `-` once for an unsaved draft on
+stdin. Kantei uses the session ID from the environment to reload the
+conversation in Codex, Claude Code or Antigravity CLI. A later user
+correction changes only the points it addresses. Assistant proposals
+are context, not permission.
+
+**Check what you share.** This sends the session's user and assistant
+text, including earlier topics, and the full drafts to the selected
+provider. Repository settings in `.kantei.toml` do not apply. If you
+set `--fallback-backend`, a rate limit can send the same material to a
+second provider. Kantei needs Bun, credentials and a readable local
+rollout, not a repository. The reviewer has no tools. Kantei saves no
+separate transcript, but the report can quote private messages.
+
+A difference returns `1` with the quotes, impact and suggested correction.
+Check the evidence and resolve drift in the draft. An aligned review
+returns `0`; an incomplete one returns `3`, not approval. See the
+[session inputs and JSON report](docs/CONTRACT-cli-and-output.md#intent-review-before-implementation).
+
 ### Check the design without a full review
 
 Use `kantei challenge` before polishing a large change. It asks whether
@@ -169,8 +205,8 @@ inference (`circuit_breaker`).
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Clean review or successful challenge, plan, evidence or doctor |
-| `1` | `blocking`, `redesign_required`, `circuit_breaker` or failed doctor |
+| `0` | Aligned intent, clean review or successful command |
+| `1` | `drift`, `blocking`, `redesign_required`, `circuit_breaker` or failed doctor |
 | `2` | Configuration or preflight error |
 | `3` | Incomplete review, failed assessment or runtime error |
 
@@ -178,7 +214,7 @@ inference (`circuit_breaker`).
 even when the diff is too large for review and the command exits with
 code `2`. A warning alone leaves the exit code at `0`.
 
-To diagnose an incomplete review without repeating inference, open the
+To diagnose an incomplete `run` or `challenge` without repeating it, open the
 JSONL file named on stderr. Match the failed stage's `request` schema to
 its `response` text. Even a malformed answer is saved before parsing.
 
@@ -205,7 +241,7 @@ coverage incomplete.
 Place an optional `.kantei.toml` at the repository root to set inference
 defaults, tune diff sharding or configure embedded Kagami analysis.
 
-By default, reviewers see up to 16 KiB of engineering rules from
+By default, diff reviewers see up to 16 KiB of engineering rules from
 `AGENTS.md` and `CLAUDE.md` at the pinned head, from the repository
 root down to directories containing changed files. These rules provide
 evidence, not permission to run commands or change the review format.
@@ -293,7 +329,7 @@ timeout_secs = 420
 - **Stage cache:** Completed reviewer results can be reused for identical
   inputs under `$XDG_CACHE_HOME/kantei/stages` (default
   `~/.cache/kantei/stages`). Use `--no-cache` to bypass it.
-  `challenge` does not use these checkpoints.
+  `intent` and `challenge` do not use these checkpoints.
 - **Review budget:** `--timeout-secs` starts after sharding and Kagami
   analysis. Blocking critics get the first inference slots. Falsifiers
   use the remaining review time. If model context runs low after a lookup,

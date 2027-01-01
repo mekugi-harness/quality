@@ -19,7 +19,8 @@ mod types;
 use crate::backend::Backend;
 use crate::pipeline::challenge::{ChallengeReport, render_findings};
 use crate::pipeline::evidence::Evidence;
-use crate::pipeline::inference::ReviewArgs;
+use crate::pipeline::inference::{InferenceArgs, ReviewArgs};
+use crate::pipeline::intent::{IntentReport, IntentVerdict};
 use crate::pipeline::plan::{DiffOptions, ReviewPlan, TargetOptions};
 use crate::pipeline::{PreflightError, RunOptions};
 use crate::types::{ApproachMode, ReviewReport, Verdict};
@@ -31,7 +32,7 @@ use std::process::ExitCode;
 #[command(
     name = "kantei",
     version,
-    about = "Proof-gated, anti-bloat code review harness"
+    about = "Review plans against user intent and Git changes for defects"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -40,6 +41,22 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Compare drafts to the active session's requests before implementation
+    ///
+    /// Run in the planning session. Kantei reloads the conversation by ID
+    /// from Codex, Claude Code or Antigravity CLI. The provider receives
+    /// the session's user and assistant text and the complete drafts.
+    /// The reviewer has no tools. No Git repository or diff is needed.
+    Intent {
+        /// Draft plans, ADRs or specs. Use '-' once for stdin
+        #[arg(value_name = "DOCUMENT", required = true)]
+        documents: Vec<String>,
+        #[command(flatten)]
+        inference: InferenceArgs,
+        /// Output format for the intent review
+        #[arg(long, value_enum, default_value = "markdown")]
+        format: OutputFormat,
+    },
     /// Review a git diff range (base..head) read-only and emit a structured verdict
     Run(Box<RunArgs>),
     /// Assess the design only, without running a correctness review
@@ -141,6 +158,26 @@ enum OutputFormat {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Commands::Intent {
+            documents,
+            inference,
+            format,
+        } => match IntentReport::run(documents, inference).await {
+            Ok(report) => {
+                match format {
+                    OutputFormat::Json => {
+                        println!("{}", serde_json::to_string_pretty(&report).unwrap())
+                    }
+                    OutputFormat::Markdown => print!("{}", report.markdown()),
+                }
+                match report.verdict {
+                    IntentVerdict::Aligned => ExitCode::SUCCESS,
+                    IntentVerdict::Drift => ExitCode::from(1),
+                    IntentVerdict::Incomplete => ExitCode::from(3),
+                }
+            }
+            Err(e) => report_error(e),
+        },
         Commands::Doctor {
             format,
             repo,
@@ -520,7 +557,9 @@ mod tests {
     fn test_profile_short_and_long_flags() {
         let cli = Cli::try_parse_from(["kantei", "run", "-p", "gemini-web"]).unwrap();
         match cli.command {
-            Commands::Run(args) => assert_eq!(args.review.profile.as_deref(), Some("gemini-web")),
+            Commands::Run(args) => {
+                assert_eq!(args.review.inference.profile.as_deref(), Some("gemini-web"))
+            }
             _ => panic!("expected run command"),
         }
         let doc = Cli::try_parse_from(["kantei", "doctor", "--profile", "gemini-web"]).unwrap();
@@ -674,13 +713,13 @@ mod tests {
         let cli_openai = Cli::try_parse_from(["kantei", "run"]).unwrap();
         match cli_openai.command {
             Commands::Run(args) => {
-                assert_eq!(args.review.backend, None);
-                let backend = args.review.backend.unwrap_or(Backend::Openai);
+                assert_eq!(args.review.inference.backend, None);
+                let backend = args.review.inference.backend.unwrap_or(Backend::Openai);
                 let (model, effort, tier) = backend::resolve_run_settings_with_default(
                     backend,
-                    args.review.model,
-                    args.review.thinking_effort,
-                    args.review.service_tier,
+                    args.review.inference.model,
+                    args.review.inference.thinking_effort,
+                    args.review.inference.service_tier,
                     || backend.default_model().to_string(),
                 )
                 .unwrap();
@@ -705,13 +744,13 @@ mod tests {
         let cli_claude = Cli::try_parse_from(["kantei", "run", "--backend", "claude"]).unwrap();
         match cli_claude.command {
             Commands::Run(args) => {
-                assert_eq!(args.review.backend, Some(Backend::Claude));
-                let backend = args.review.backend.unwrap_or(Backend::Openai);
+                assert_eq!(args.review.inference.backend, Some(Backend::Claude));
+                let backend = args.review.inference.backend.unwrap_or(Backend::Openai);
                 let (model, effort, tier) = backend::resolve_run_settings_with_default(
                     backend,
-                    args.review.model,
-                    args.review.thinking_effort,
-                    args.review.service_tier,
+                    args.review.inference.model,
+                    args.review.inference.thinking_effort,
+                    args.review.inference.service_tier,
                     || backend.default_model().to_string(),
                 )
                 .unwrap();
@@ -752,12 +791,12 @@ mod tests {
         .unwrap();
         match cli_claude_override.command {
             Commands::Run(args) => {
-                let backend = args.review.backend.unwrap_or(Backend::Openai);
+                let backend = args.review.inference.backend.unwrap_or(Backend::Openai);
                 let (model, effort, tier) = resolve_run_settings(
                     backend,
-                    args.review.model,
-                    args.review.thinking_effort,
-                    args.review.service_tier,
+                    args.review.inference.model,
+                    args.review.inference.thinking_effort,
+                    args.review.inference.service_tier,
                 )
                 .unwrap();
                 assert_eq!(model, "sonnet");

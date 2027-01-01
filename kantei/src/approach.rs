@@ -10,7 +10,7 @@ use crate::kagami::{
 };
 use crate::pipeline::response_json;
 use crate::prompts;
-use crate::runner::{self, RepoReadContext, StageConfig, ToolProfile};
+use crate::runner::{self, RepoReadContext, StageConfig, StageScope, ToolProfile};
 use crate::types::{
     ApproachCurrentCost, ApproachEstimatedReduction, ApproachFinding, ApproachGateDecision,
     ApproachMeta, ApproachMode, ApproachProposedAlternative, ApproachSteelmanDefense,
@@ -917,7 +917,7 @@ impl ApproachPlan {
             let stage_a_cfg = stage_config(budget.stage_a_max_steps, remaining);
             match runner::run_stage(
                 &stage_a_cfg,
-                Arc::clone(read_ctx),
+                StageScope::Snapshot(read_ctx, ToolProfile::ApproachStageA),
                 prompts::StagePrompt {
                     role_instructions: format!(
                         "{}{}",
@@ -928,7 +928,6 @@ impl ApproachPlan {
                     stage_input: String::new(),
                     response_schema: stage_a_schema(),
                 },
-                ToolProfile::ApproachStageA,
                 format!("kantei-approach-a-{}", read_ctx.head_sha),
             )
             .await
@@ -981,8 +980,13 @@ impl ApproachPlan {
             let key = format!("kantei-approach-b-{}-{idx}", read_ctx.head_sha);
             handles.spawn(async move {
                 let _permit = permit;
-                let out =
-                    runner::run_stage(&cfg_b, rctx, prompt, ToolProfile::FullReadOnly, key).await;
+                let out = runner::run_stage(
+                    &cfg_b,
+                    StageScope::Snapshot(&rctx, ToolProfile::FullReadOnly),
+                    prompt,
+                    key,
+                )
+                .await;
                 (idx, cand, out)
             });
         }

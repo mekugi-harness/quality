@@ -1,4 +1,4 @@
-//! Provider and profile settings shared by the two online commands.
+//! Provider and profile settings shared by online commands.
 use super::{PreflightError, build_routing_info};
 use crate::auth::{self, ResolvedAuth, ServiceTier};
 use crate::backend::{Backend, resolve_run_settings};
@@ -15,7 +15,13 @@ pub struct ReviewArgs {
     pub pr_context: Option<PathBuf>,
     #[command(flatten)]
     pub transcript: crate::transcript::TranscriptOptions,
-    /// Inference backend (overrides .kantei.toml [inference]; built-in default: openai)
+    #[command(flatten)]
+    pub inference: InferenceArgs,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct InferenceArgs {
+    /// Inference backend (overrides repository defaults for diffs; built-in default: openai)
     #[arg(long, value_enum)]
     pub backend: Option<Backend>,
     /// Fallback backend if the primary hits a 429 before producing results
@@ -24,16 +30,16 @@ pub struct ReviewArgs {
     /// Harness profile name (reads ${CODEX_HOME:-~/.codex}/<profile>.config.toml on openai or ${CLAUDE_CONFIG_DIR:-~/.claude}/<profile>.settings.json on claude)
     #[arg(short = 'p', long)]
     pub profile: Option<String>,
-    /// Primary model (overrides [inference].model; defaults to harness config or built-in fallback: gpt-6.3-astra or opus)
+    /// Primary model (defaults to harness config or built-in fallback: gpt-6.3-astra or opus)
     #[arg(long)]
     pub model: Option<String>,
-    /// Reasoning effort (overrides [inference].thinking_effort; built-in fallback: medium on openai, high on claude)
+    /// Reasoning effort (built-in fallback: medium on openai, high on claude)
     #[arg(long)]
     pub thinking_effort: Option<String>,
-    /// Provider tier (overrides [inference].service_tier; built-in fallback: default)
+    /// Provider tier (built-in fallback: default)
     #[arg(long, value_enum)]
     pub service_tier: Option<ServiceTier>,
-    /// Post-preflight review budget in seconds (minimum 30; overrides [budgets].timeout_secs; default: 420)
+    /// Post-preflight review budget in seconds (minimum 30; default: 420)
     #[arg(long)]
     pub timeout_secs: Option<u64>,
     /// Override the LLM API base URL (OpenAI/Codex base URL on openai, or ANTHROPIC_BASE_URL on claude)
@@ -52,7 +58,7 @@ pub(super) struct Provider {
     claude_bin: Option<String>,
 }
 
-impl ReviewArgs {
+impl InferenceArgs {
     pub(super) fn timeout(&self, budgets: &config::BudgetsConfig) -> u64 {
         self.timeout_secs
             .or(budgets.timeout_secs)

@@ -5,12 +5,75 @@
 ## 1. CLI Surface
 
 ```text
+kantei intent [options] DOCUMENT...
 kantei run [options]
 kantei challenge [options]
 kantei plan [options]
 kantei evidence [options]
 kantei doctor [options]
 ```
+
+### Intent review before implementation
+
+Run `kantei intent` after drafting a plan, ADR or spec and before acting
+on it. This command compares texts, not revisions.
+
+Pass one or more nonblank UTF-8 drafts. Paths start at the working
+directory. Use `-` once for stdin. Kantei reloads the active session
+by ID, even if the working directory changed:
+
+- **Codex:** `CODEX_THREAD_ID` (otherwise `CODEX_SESSION_ID`).
+  Reads the matching rollout JSONL in
+  `${CODEX_HOME:-~/.codex}/sessions`.
+- **Claude Code:** `CLAUDE_SESSION_ID` or `CLAUDE_CODE_SESSION_ID`.
+  If both are set, they must match. Reads `<project>/<id>.jsonl` in
+  `${CLAUDE_CONFIG_DIR:-~/.claude}/projects`.
+- **Antigravity CLI:** `AGY_SESSION_ID`. Reads `transcript_full.jsonl`
+  in `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs`.
+
+No ID, multiple active harnesses, a missing or ambiguous rollout,
+invalid JSON or no user text stops the command before inference. Kantei
+does not guess from the most recent session.
+
+The provider receives the active conversation text in order and the
+full drafts. User messages are the authority. Codex needs user events
+or explicitly marked user content, not just a provider role. Claude
+Code follows the current branch through compaction and rewinds.
+
+User text includes Claude slash-command arguments and recorded answers
+to Codex `request_user_input` and Claude Code `AskUserQuestion`. Kantei
+skips Codex answers marked secret and Claude choices marked unanswered
+or resolved by timeout. Questions, quoted selections and assistant
+replies help resolve references. Other tool results, non-text
+attachments, reasoning and compaction summaries are not inputs.
+
+Kantei does not follow links in messages, read Git, load repository
+instructions or `.kantei.toml`, expose tools, save a review transcript
+or reuse stage checkpoints. Use the provider flags under [Core options](#core-options)
+and `--timeout-secs` to override defaults. Only an explicit
+`--fallback-backend` permits a switch on a rate limit.
+
+The default is Markdown. With `--format json`, the report includes:
+
+- `schema_version`, `verdict`, `harness`, counts in `user_messages` and
+  `assistant_messages`, draft paths in `documents`, plus `backend`, `model`,
+  `thinking_effort`, `service_tier`, `stage_diagnostics` and `usage`.
+- `findings`: each has a `kind` (`invented_guardrail`, `scope_drift`,
+  `contradiction` or `omission`), concrete `impact`, proposed `correction`
+  and citations in `messages` and `documents`. At least one user citation
+  is required. Only an omission may lack document citations.
+- A message citation's `source` is the JSONL line; its `role` is `user` or
+  `assistant`. A document citation's `source` is the draft's position on
+  the command line. Kantei checks the exact `quote` and computes `line`
+  from its first occurrence within that message or document. All numbers
+  start at 1. This verifies the text, not the model's interpretation.
+  Protect reports containing private quotes.
+
+Exit `0` means `aligned`, `1` means `drift`, and `2` indicates bad inputs or
+configuration. Exit `3` means `incomplete` (for example, a provider failure,
+malformed answer or unsupported quotation). Valid findings may still
+appear in an incomplete report. No verdict changes files or grants
+permission to proceed.
 
 ### Offline review plan
 
@@ -197,7 +260,7 @@ Check `diagnostic.status` and the process exit code together.
   error disables these checkpoints.
 - `--backend <openai|claude>` selects the provider (default OpenAI).
 - `--fallback-backend <openai|claude>` permits one alternate provider
-  on a `429` during Stage A in `challenge`. In `run`, every shard must
+  on a `429` in `intent` or Stage A of `challenge`. In `run`, every shard must
   hit a rate limit, with no other blocking stage error or retained
   candidate. A switch uses the time left on the original clock.
 - `-p` or `--profile <name>` selects a harness profile. OpenAI reads
@@ -304,7 +367,7 @@ inference. Repository config cannot set the API URL or Claude executable.
   worktrees or launches containers or browsers. Embedded Kagami analysis
   runs in memory without writing a `.kagami` index.
 - `run` can write and prune stage checkpoints in the user cache unless
-  `--no-cache` is set. `plan`, `evidence` and `challenge` do not use them.
+  `--no-cache` is set. Other commands do not use them.
 - By default, `run` and `challenge` create a new JSONL file in
   `$XDG_STATE_HOME/kantei/rollouts` (fallback:
   `~/.local/state/kantei/rollouts`) and print its path on stderr.
@@ -342,8 +405,8 @@ inference. Repository config cannot set the API URL or Claude executable.
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Clean review or successful challenge, plan, evidence or doctor. |
-| `1` | `blocking`, `redesign_required`, `circuit_breaker` or failed doctor. |
+| `0` | Aligned intent, clean review or successful command. |
+| `1` | `drift`, `blocking`, `redesign_required`, `circuit_breaker` or failed doctor. |
 | `2` | Blocked plan, usage error, configuration error, or invalid Git ref. |
 | `3` | Incomplete review, assessment, evidence or runtime failure. |
 

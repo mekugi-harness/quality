@@ -2,6 +2,7 @@ use serde_json::{Value, json};
 
 // Static reviewer instructions are compiled into the executable, never
 // resolved relative to the checkout under review.
+pub const INTENT_INSTRUCTIONS: &str = include_str!("../prompts/intent.md");
 pub const SHARED_SYSTEM_INSTRUCTIONS: &str = include_str!("../prompts/shared.md");
 pub const BLOCKING_CRITIC_INSTRUCTIONS: &str = include_str!("../prompts/blocking.md");
 pub const CROSS_BOUNDARY_CRITIC_INSTRUCTIONS: &str = include_str!("../prompts/cross-boundary.md");
@@ -21,6 +22,47 @@ pub struct StagePrompt {
     pub stage_input: String,
     pub role_instructions: String,
     pub response_schema: Value,
+}
+
+pub const INTENT_KINDS: &[&str] = &[
+    "invented_guardrail",
+    "scope_drift",
+    "contradiction",
+    "omission",
+];
+
+pub fn intent_schema() -> Value {
+    let citations = json!({
+        "type": "array",
+        "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["source", "quote"],
+            "properties": {
+                "source": {"type": "integer", "minimum": 1},
+                "quote": {"type": "string"}
+            }
+        }
+    });
+    json!({
+        "type": "object", "additionalProperties": false,
+        "required": ["findings"],
+        "properties": {
+            "findings": {
+                "type": "array",
+                "items": {
+                    "type": "object", "additionalProperties": false,
+                    "required": ["kind", "messages", "documents", "impact", "correction"],
+                    "properties": {
+                        "kind": {"type": "string", "enum": INTENT_KINDS},
+                        "messages": citations,
+                        "documents": citations,
+                        "impact": {"type": "string"},
+                        "correction": {"type": "string"}
+                    }
+                }
+            }
+        }
+    })
 }
 
 pub const CHANNELS: &[&str] = &[

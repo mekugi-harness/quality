@@ -75,17 +75,22 @@ impl UsageLedger {
     }
 }
 
-#[derive(Debug)]
-pub struct RepoReadContext {
+#[derive(Debug, Default)]
+pub struct StageSession {
     pub usage: UsageLedger,
     pub transcript: Transcript,
+    runtime: tokio::sync::OnceCell<TempRuntimeFile>,
+}
+
+#[derive(Debug)]
+pub struct RepoReadContext {
+    pub session: StageSession,
     pub repo: PathBuf,
     pub base_sha: String,
     pub head_sha: String,
     pub kagami: KagamiIndex,
     pub diffs: git::PinnedDiff,
     pub review_prefix: String,
-    runtime: tokio::sync::OnceCell<TempRuntimeFile>,
     tool_slots: Arc<tokio::sync::Semaphore>,
 }
 
@@ -106,9 +111,10 @@ impl RepoReadContext {
             kagami,
             diffs,
             review_prefix,
-            transcript,
-            usage: UsageLedger::default(),
-            runtime: tokio::sync::OnceCell::new(),
+            session: StageSession {
+                transcript,
+                ..Default::default()
+            },
             // All stages share the same allowance, including Promise.all batches.
             tool_slots: Arc::new(tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(1, |n| n.get().min(4)),
@@ -369,17 +375,35 @@ pub async fn acquire_stage_slot(
     Ok((remaining >= minimum).then_some((permit, remaining.as_millis() as u64)))
 }
 
+/// Only a snapshot stage can advertise or dispatch repository tools.
+#[derive(Clone, Copy)]
+pub enum StageScope<'a> {
+    Snapshot(&'a Arc<RepoReadContext>, ToolProfile),
+    Intent(&'a StageSession),
+}
+
 pub async fn run_stage(
     cfg: &StageConfig,
-    ctx: Arc<RepoReadContext>,
+    scope: StageScope<'_>,
     mut prompt: prompts::StagePrompt,
-    profile: ToolProfile,
     cache_key: String,
 ) -> Result<StageOutput> {
+    let (session, instructions, tools) = match scope {
+        StageScope::Snapshot(ctx, profile) => {
+            // Repository rules have user authority, not reviewer authority.
+            prompt.user_input.insert_str(0, &ctx.review_prefix);
+            (
+                &ctx.session,
+                prompts::SHARED_SYSTEM_INSTRUCTIONS,
+                tool_defs_for_profile(profile),
+            )
+        }
+        StageScope::Intent(session) => (session, prompts::INTENT_INSTRUCTIONS, Vec::new()),
+    };
     let temp_dir = resolve_abs_temp_dir()?;
     // Concurrent sidecars read the same immutable bundle. The review owns
     // its cleanup even if an individual stage is cancelled.
-    let runtime_file = ctx
+    let runtime_file = session
         .runtime
         .get_or_try_init(|| async {
             let dir = temp_dir.clone();
@@ -408,20 +432,22 @@ pub async fn run_stage(
     let stderr = child.stderr.take().context("take child stderr")?;
     let mut guard = SidecarGuard::new(child);
 
-    // Keep the shared prefix stable. Repository rules always have user
-    // authority, never the authority of the reviewer role.
-    prompt.user_input.insert_str(0, &ctx.review_prefix);
     let start = StartPayload {
         config: build_runtime_provider_config(cfg),
-        instructions: prompts::SHARED_SYSTEM_INSTRUCTIONS,
+        instructions,
         prompt,
-        tools: tool_defs_for_profile(profile),
+        exec_description: if tools.is_empty() {
+            ""
+        } else {
+            prompts::EXEC_DESCRIPTION
+        },
+        tools,
         cache_key,
         max_steps: cfg.max_steps,
-        exec_description: prompts::EXEC_DESCRIPTION,
         final_prompt: prompts::FINAL_PROMPT,
     };
-    ctx.transcript
+    session
+        .transcript
         .request(cfg, &start.cache_key, &start.prompt.response_schema)
         .await;
     let start_line = serde_json::to_string(&start)? + "\n";
@@ -439,7 +465,7 @@ pub async fn run_stage(
         }
     });
     let mut reader = BufReader::new(stdout).lines();
-    let call = ctx.usage.start(&cfg.stage);
+    let call = session.usage.start(&cfg.stage);
     let mut final_text: Option<String> = None;
     let mut budget_exhausted = false;
     let mut turn_state: Option<String> = None;
@@ -478,8 +504,11 @@ pub async fn run_stage(
             };
             match event {
                 RuntimeEvent::Tool { id, name, args } => {
-                    ctx.usage.0.lock().unwrap()[call].1.code_mode_calls += 1;
-                    let ctx = Arc::clone(&ctx);
+                    let StageScope::Snapshot(ctx, profile) = scope else {
+                        bail!("unexpected tool request during intent review");
+                    };
+                    session.usage.0.lock().unwrap()[call].1.code_mode_calls += 1;
+                    let ctx = Arc::clone(ctx);
                     let task = tools.spawn(async move {
                         (id, dispatch_tool(&ctx, profile, &name, &args).await)
                     });
@@ -496,7 +525,8 @@ pub async fn run_stage(
                     }
                 }
                 RuntimeEvent::ContextRecovery { reason, remaining } => {
-                    ctx.transcript
+                    session
+                        .transcript
                         .recovery(cfg, &start.cache_key, &reason, remaining)
                         .await;
                 }
@@ -525,7 +555,7 @@ pub async fn run_stage(
                         .and_then(|d| d.get("cachedTokens").or_else(|| d.get("cached_tokens")))
                         .and_then(Value::as_u64);
                     {
-                        let mut calls = ctx.usage.0.lock().unwrap();
+                        let mut calls = session.usage.0.lock().unwrap();
                         let usage = &mut calls[call].1;
                         // Claude's final SDK totals replace provisional per-message usage.
                         if cumulative {
@@ -544,7 +574,8 @@ pub async fn run_stage(
                         usage.output_tokens += out;
                         usage.total_tokens += tot;
                     }
-                    ctx.transcript
+                    session
+                        .transcript
                         .turn(cfg, &start.cache_key, inp, cached, out, cumulative)
                         .await;
                 }
@@ -555,7 +586,7 @@ pub async fn run_stage(
                     turn_state: ts,
                 } => {
                     {
-                        let mut calls = ctx.usage.0.lock().unwrap();
+                        let mut calls = session.usage.0.lock().unwrap();
                         calls[call].1.code_mode_calls = tool_calls;
                         calls[call].1.interrupted_calls = 0;
                     }
@@ -564,7 +595,8 @@ pub async fn run_stage(
                     if let Some(tx) = prefix_ready.take() {
                         let _ = tx.send(turn_state.clone());
                     }
-                    ctx.transcript
+                    session
+                        .transcript
                         .response(cfg, &start.cache_key, "provider", &text, exhausted)
                         .await;
                     final_text = Some(text);
