@@ -1099,7 +1099,7 @@ impl CodeGraph {
             .collect();
         let prof = std::env::var_os("KAGAMI_PROFILE").is_some();
         let t0 = std::time::Instant::now();
-        crate::graph::rust_index::propagate_rust_cfg_test_modules(&mut extracts, &crate_roots);
+        let rust_modules = rust_index::propagate_rust_cfg_test_modules(&mut extracts, &crate_roots);
         let total_syms: usize = extracts.iter().map(|e| e.symbols.len()).sum();
         let mut symbols: HashMap<String, Symbol> = HashMap::with_capacity(total_syms);
         let mut known_files: HashSet<&str> = HashSet::with_capacity(extracts.len());
@@ -1185,6 +1185,16 @@ impl CodeGraph {
                 .or_insert_with(|| go_package_path(dir, &module_roots));
         }
 
+        if let Some(sites) = sites.as_deref_mut() {
+            dead::index_files(
+                sites,
+                &extracts,
+                &known_files,
+                &tsconfig_index,
+                rust_modules,
+                &go_modules,
+            );
+        }
         let mut native_qnames = PhpSwiftIndex::default();
         for ext in &extracts {
             for sym in &ext.symbols {

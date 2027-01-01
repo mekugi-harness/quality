@@ -357,7 +357,7 @@ fn discover_path_loaded_files(
 pub fn propagate_rust_cfg_test_modules(
     extracts: &mut [FileExtract],
     crate_roots: &HashMap<String, CargoCrateInfo>,
-) {
+) -> FxHashSet<String> {
     let target_roots: FxHashSet<String> = crate_roots
         .values()
         .flat_map(|info| info.target_roots.iter().cloned())
@@ -372,7 +372,7 @@ pub fn propagate_rust_cfg_test_modules(
         .map(|e| e.file.clone())
         .collect();
     if known_rust_files.is_empty() {
-        return;
+        return FxHashSet::default();
     }
     let known_refs: FxHashSet<&str> = known_rust_files.iter().map(String::as_str).collect();
     let path_loaded_files = discover_path_loaded_files(
@@ -487,6 +487,9 @@ pub fn propagate_rust_cfg_test_modules(
     }
 
     mark_rust_library_public_methods(extracts, &lib_roots, &prod_children, &target_roots);
+    has_incoming_mod.extend(target_roots);
+    has_incoming_mod.extend(lib_roots.into_iter().map(str::to_owned));
+    has_incoming_mod
 }
 
 /// Mark `pub` methods on `pub` structs, enums, and traits reachable from an active Cargo

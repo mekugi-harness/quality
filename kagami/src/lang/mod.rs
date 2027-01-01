@@ -1,5 +1,6 @@
 pub mod bash;
 pub mod go;
+pub mod guards;
 pub mod justfile;
 pub mod markdown;
 mod php_swift;

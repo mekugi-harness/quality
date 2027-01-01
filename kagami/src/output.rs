@@ -196,7 +196,10 @@ pub fn render_dead_explanation(report: &DeadExplanation, fmt: Format) -> Result<
         }
         ExplanationStatus::Dead { reason, confidence } => {
             let detail = if *reason == "unreferenced" {
-                "No eligible incoming references."
+                match report.scope {
+                    crate::graph::dead::DeadScope::Prod => "No eligible production references.",
+                    crate::graph::dead::DeadScope::All => "No eligible incoming references.",
+                }
             } else if *confidence == crate::model::Confidence::Heuristic
                 && !target.is_dynamic_candidate
             {

@@ -9,9 +9,14 @@ use rustc_hash::FxHashMap;
 use serde::Serialize;
 use std::collections::{HashSet, VecDeque};
 
+mod audit;
 mod explain;
+mod files;
+
+pub use audit::{Audit, Branch, Cycle, Detail, Explained, Exposure, InternalEdge};
 pub(super) use explain::explain_snapshot;
 pub use explain::{DeadExplanation, Evidence, ExplanationStatus, ProofStep};
+pub(super) use files::index_files;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -570,6 +575,7 @@ pub fn analyze_dead_snapshot(snap: &GraphSnapshot, opts: &DeadOptions) -> DeadRe
     analyze_grouped_snapshot(snap, &[], opts)
 }
 
+#[derive(Clone, Copy)]
 enum Cause {
     Root(&'static str),
     Edge(usize),
@@ -911,6 +917,16 @@ pub(super) fn analyze_grouped_snapshot(
     field_groups: &[Vec<u32>],
     opts: &DeadOptions,
 ) -> DeadReport {
+    let reach = mark_snapshot(snap, field_groups, opts, None);
+    snapshot_report(snap, field_groups, opts, &reach)
+}
+
+fn snapshot_report(
+    snap: &GraphSnapshot,
+    field_groups: &[Vec<u32>],
+    opts: &DeadOptions,
+    reach: &Reachability<'_>,
+) -> DeadReport {
     let n = snap.symbols.len();
     let has_allowlist = !opts.allowlist.is_empty();
     let Reachability {
@@ -919,7 +935,7 @@ pub(super) fn analyze_grouped_snapshot(
         outgoing,
         caller_counts,
         doc_idx_by_file,
-    } = mark_snapshot(snap, field_groups, opts, None);
+    } = reach;
     let mut dead_list = Vec::new();
     let mut unreferenced = 0usize;
     let mut unreachable_clusters = 0usize;
@@ -1002,7 +1018,7 @@ pub(super) fn analyze_grouped_snapshot(
         }
 
         let live_from_tests = if opts.scope == DeadScope::Prod {
-            reachable_snapshot(snap, &outgoing, field_groups, None)
+            reachable_snapshot(snap, outgoing, field_groups, None)
         } else {
             Vec::new()
         };

@@ -1,4 +1,5 @@
 mod blast;
+mod dead;
 mod hook;
 
 use anyhow::Result;
@@ -12,7 +13,7 @@ use kagami::graph::dead::{DeadKinds, DeadOptions, DeadScope};
 use kagami::graph::{CodeGraph, QueryGraph};
 use kagami::ir::similar::{SimilarOptions, find_similar_from_sig_cache};
 use kagami::model::{Confidence, Language};
-use kagami::output::{Format, render_dead, render_dead_explanation, render_similar};
+use kagami::output::{Format, render_similar};
 use kagami::walker::{discover_files, discover_files_with_filter, discover_files_with_focus};
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -715,22 +716,24 @@ fn main() -> Result<()> {
                 min_confidence: min_confidence.into(),
                 kinds: effective_kinds,
             };
-            let query = build_query(&files, false)?;
+            let query = build_query(&files, false)?.into_snapshot()?;
             let t_build = t0.elapsed();
 
             if let Some(args) = explain {
                 let file = target.file_path.as_deref().unwrap_or(&args[0]);
-                let report = match query.explain_dead(file, &args[1], &dead_opts) {
+                let report = match query.explain_audit(file, &args[1], &dead_opts) {
                     Ok(report) => report,
                     Err(err) => {
                         eprintln!("Error: {err}");
                         std::process::exit(2);
                     }
                 };
-                print!("{}", render_dead_explanation(&report, fmt)?);
+                print!("{}", dead::explanation(&report, fmt)?);
                 return Ok(());
             }
-            let report = query.dead(&dead_opts);
+            let report = query.audit(&dead_opts, |file| {
+                std::fs::read_to_string(root.join(file)).ok()
+            });
             if prof {
                 let t_dead = t0.elapsed() - t_build;
                 eprintln!(
@@ -745,7 +748,10 @@ fn main() -> Result<()> {
                 eprintln!("[profile] analyze_dead (RTA): {:.3}s", t_dead.as_secs_f64());
                 eprintln!("[profile] total wall: {:.3}s", t0.elapsed().as_secs_f64());
             }
-            print!("{}", render_dead(&report, fmt, limit)?);
+            print!(
+                "{}",
+                dead::render(&report, fmt, limit, &expand_command(&normalized_args))?
+            );
         }
         Commands::Similar {
             lang,

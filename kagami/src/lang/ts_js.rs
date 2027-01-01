@@ -29,6 +29,8 @@ pub(crate) struct TsRefContext {
     pub(crate) local_classes: HashSet<String>,
     pub(crate) registered_processors: HashSet<String>,
     pub(crate) svelte_bind_this: HashMap<String, String>,
+    // Collected during the scoped reference walk, local to this script.
+    pub(super) common_js_imports: std::cell::RefCell<Vec<String>>,
 }
 
 #[derive(Debug, Default)]
@@ -707,6 +709,7 @@ pub(super) fn extract_with_context_inner(
         local_callables,
         local_classes,
         svelte_bind_this,
+        common_js_imports: Default::default(),
     };
 
     // Collect module-scope (top-level) calls/expressions under a <module> entrypoint symbol
@@ -927,6 +930,11 @@ pub(super) fn extract_with_context_inner(
         }
     }
     collect_ts_dynamic_imports(tree.root_node(), src, &mut imports);
+    for spec in ctx.common_js_imports.into_inner() {
+        if !imports.contains(&spec) {
+            imports.push(spec);
+        }
+    }
 
     let mut md_imports = crate::lang::extract_ts_md_imports(&imports, src, line_offset, None);
     if !md_imports.is_empty() && lang != Language::Svelte {
@@ -1318,6 +1326,10 @@ fn extract_dynamic_import_specifier(call_node: Node<'_>, src: &str) -> Option<St
     if func.kind() != "import" {
         return None;
     }
+    static_module_argument(call_node, src)
+}
+
+fn static_module_argument(call_node: Node<'_>, src: &str) -> Option<String> {
     let args = call_node.child_by_field_name("arguments")?;
     let first_arg = first_named_non_comment_child(args)?;
     if !matches!(first_arg.kind(), "string" | "template_string") {
@@ -3210,7 +3222,18 @@ fn walk_ts_expr_refs(
                     }
                     "identifier" => {
                         let ident = node_text(func, src);
-                        if !is_shadowed(scopes, ident) {
+                        let shadowed = is_shadowed(scopes, ident);
+                        if ident == "require"
+                            && !shadowed
+                            && !ctx.local_callables.contains(ident)
+                            && !ctx.imported_bindings.contains_key(ident)
+                            && !ctx.namespace_imports.contains_key(ident)
+                        {
+                            // File ownership only, not a read of an ESM default.
+                            if let Some(spec) = static_module_argument(n, src) {
+                                ctx.common_js_imports.borrow_mut().push(spec);
+                            }
+                        } else if !shadowed {
                             let (target_name, qualifier) = ctx
                                 .imported_bindings
                                 .get(ident)

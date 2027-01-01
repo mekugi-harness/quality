@@ -74,6 +74,16 @@ pub(in crate::graph) fn explain_snapshot(
     query: &str,
     opts: &DeadOptions,
 ) -> Result<DeadExplanation> {
+    Ok(explain_with_reach(snap, field_groups, file, query, opts)?.0)
+}
+
+pub(super) fn explain_with_reach<'a>(
+    snap: &'a GraphSnapshot,
+    field_groups: &[Vec<u32>],
+    file: &str,
+    query: &str,
+    opts: &DeadOptions,
+) -> Result<(DeadExplanation, usize, super::Reachability<'a>)> {
     let file = file.trim_start_matches("./").replace('\\', "/");
     let candidates = snapshot_file_symbols(snap, &file)?;
     let (idx, target) = select_symbol(&file, query.trim(), candidates.iter().copied())?;
@@ -99,11 +109,15 @@ pub(in crate::graph) fn explain_snapshot(
             Err(reason) => ExplanationStatus::Excluded { reason },
         }
     };
-    Ok(DeadExplanation {
-        target: target.clone(),
-        scope: opts.scope,
-        status,
-    })
+    Ok((
+        DeadExplanation {
+            target: target.clone(),
+            scope: opts.scope,
+            status,
+        },
+        idx,
+        reachability,
+    ))
 }
 
 fn proof(snap: &GraphSnapshot, target: usize, mut trace: Vec<(usize, Cause)>) -> Vec<ProofStep> {

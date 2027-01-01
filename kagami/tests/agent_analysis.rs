@@ -6,6 +6,8 @@ use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
 
+#[path = "agent_analysis/dead.rs"]
+mod dead;
 #[path = "agent_analysis/impact.rs"]
 mod impact;
 
