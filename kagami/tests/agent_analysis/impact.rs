@@ -2331,3 +2331,81 @@ function unrelated(api: any) { api.render(); }
         }
     }
 }
+
+#[test]
+fn just_recipe_callers_are_not_shell_executables_or_arguments() {
+    let dir = project(&[(
+        "justfile",
+        r#"alias b := build # shorthand
+
+build:
+    echo done
+
+wrap arg:
+    echo {{arg}}
+
+chain build: (wrap build)
+    bun {{quote(build)}}
+
+real url="https://example.org/": build # wrap
+    just build
+
+probe:
+    build --help
+
+nested build:
+    bun {{if build == '}}' {quote(build)} else {quote("a b")}}}
+
+via-alias:
+    just b
+"#,
+    )]);
+    let root = dir.path();
+    let callers = |name| {
+        let report = json(
+            root,
+            &[
+                "blast-radius",
+                "justfile",
+                name,
+                "--direction",
+                "callers",
+                "--depth",
+                "1",
+            ],
+        );
+        let mut sites = report["consumers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["owner"]["symbol"].as_str().unwrap().to_owned(),
+                    r["lines"][0].as_u64().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        sites.sort();
+        sites
+    };
+    assert_eq!(
+        callers("build"),
+        [("b".into(), 1), ("real".into(), 12), ("real".into(), 13)]
+    );
+    assert_eq!(callers("wrap"), [("chain".into(), 9)]);
+    assert_eq!(callers("b"), [("via-alias".into(), 22)]);
+    let lookup = json(
+        root,
+        &[
+            "similar", "--reuse", "--path", "justfile", "--uses", "build",
+        ],
+    );
+    let mut matches: Vec<_> = lookup["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["candidate"]["symbol"].as_str().unwrap())
+        .collect();
+    matches.sort();
+    assert_eq!(matches, ["probe", "real"]);
+}

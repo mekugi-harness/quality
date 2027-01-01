@@ -95,19 +95,13 @@ pub fn extract_with_control(
             i = next_i;
             continue;
         }
-        // Variable assignment (:=) or setting (set ...)
-        if trimmed.starts_with("set ") || trimmed.contains(":=") {
-            pending_private = false;
-            pending_default = false;
-            i += 1;
-            continue;
-        }
         // Alias: alias b := build
         if let Some(rest) = trimmed.strip_prefix("alias ") {
             if let Some((lhs, rhs)) = rest.split_once(":=") {
                 let alias = lhs.trim().to_string();
-                let target = rhs.trim().to_string();
+                let target = rhs.split('#').next().unwrap_or("").trim().to_string();
                 let id = make_symbol_id(rel_path, &alias, line_num);
+                bridges.push(recipe_target(&id, &alias, line_num));
                 symbols.push(Symbol {
                     id: id.clone(),
                     name: alias.clone(),
@@ -141,11 +135,13 @@ pub fn extract_with_control(
             continue;
         }
 
-        // Recipe header: name [params...]: [deps...]
-        if !line.starts_with(' ')
-            && !line.starts_with('\t')
-            && let Some((lhs, rhs)) = trimmed.split_once(':')
+        // Ignore colons inside default values, settings and assignments.
+        if !line.starts_with([' ', '\t'])
+            && !trimmed.starts_with("set ")
+            && let Some((colon, b':')) = unquoted(trimmed).find(|(_, b)| matches!(b, b':' | b'#'))
+            && !trimmed[colon..].starts_with(":=")
         {
+            let (lhs, rhs) = (&trimmed[..colon], &trimmed[colon + 1..]);
             let mut tokens = lhs.split_whitespace();
             if let Some(raw_name) = tokens.next() {
                 let name = raw_name.trim_start_matches('@').to_string();
@@ -194,33 +190,19 @@ pub fn extract_with_control(
                         is_generated: false,
                         package_or_module: "justfile".to_string(),
                     });
-                    bridges.push(BridgeHint {
-                        from_symbol_id: id.clone(),
-                        bridge_kind: BridgeKind::ExecTarget,
-                        key: format!("just:{}", name),
-                        role: BridgeRole::Producer,
-                        line: start_line,
-                        confidence: Confidence::Resolved,
-                    });
+                    bridges.push(recipe_target(&id, &name, start_line));
                     // Parse dependencies on RHS of ':'
-                    for dep in rhs.split_whitespace() {
-                        let dep_clean = dep.trim_matches(|c| c == '(' || c == ')');
-                        if is_valid_recipe_name(dep_clean) && !dep_clean.starts_with('$') {
-                            refs.push(RawRef {
-                                from_symbol_id: id.clone(),
-                                target_name: dep_clean.to_string(),
-                                qualifier: None,
-                                kind: EdgeKind::RecipeDep,
-                                line: start_line,
-                                receiver_chain: None,
-                            });
-                        }
+                    for dep in dependencies(rhs) {
+                        refs.push(RawRef {
+                            from_symbol_id: id.clone(),
+                            target_name: dep.to_string(),
+                            qualifier: None,
+                            kind: EdgeKind::RecipeDep,
+                            line: start_line,
+                            receiver_chain: None,
+                        });
                     }
-                    // Delegate recipe body to bash extractor (replacing {{ ... }} templates)
-                    let body_src = body_lines
-                        .join("\n")
-                        .replace("{{", "$JUST_")
-                        .replace("}}", "");
+                    let body_src = shell_body(&body_lines);
                     if !body_src.trim().is_empty() {
                         if control.is_cancelled() {
                             return Err(CancelledError.into());
@@ -322,6 +304,17 @@ pub fn extract_with_control(
     })
 }
 
+fn recipe_target(id: &str, name: &str, line: usize) -> BridgeHint {
+    BridgeHint {
+        from_symbol_id: id.to_owned(),
+        bridge_kind: BridgeKind::ExecTarget,
+        key: format!("just:{name}"),
+        role: BridgeRole::Producer,
+        line,
+        confidence: Confidence::Resolved,
+    }
+}
+
 fn is_valid_recipe_name(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
@@ -351,6 +344,160 @@ fn is_just_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
+// Resume the same nested quotes and interpolation grammar for exports,
+// dependencies and the shell projection of a recipe body.
+fn skip_frames(bytes: &[u8], mut k: usize, frames: &mut Vec<JustFrame>) -> usize {
+    while k < bytes.len() {
+        match frames.last_mut() {
+            Some(JustFrame::Quote { kind, is_format }) => {
+                let kind = *kind;
+                let is_format = *is_format;
+                if is_format && bytes[k..].starts_with(b"{{{{") {
+                    k += 4;
+                } else if is_format && bytes[k..].starts_with(b"{{") {
+                    frames.push(JustFrame::Interp { brace_depth: 0 });
+                    k += 2;
+                } else {
+                    let close: &[u8] = match kind {
+                        JustQuote::Double => b"\"",
+                        JustQuote::TripleDouble => b"\"\"\"",
+                        JustQuote::Single => b"'",
+                        JustQuote::TripleSingle => b"'''",
+                        JustQuote::Backtick => b"`",
+                        JustQuote::TripleBacktick => b"```",
+                    };
+                    if matches!(kind, JustQuote::Double | JustQuote::TripleDouble)
+                        && bytes[k] == b'\\'
+                    {
+                        k = (k + 2).min(bytes.len());
+                    } else if bytes[k..].starts_with(close) {
+                        frames.pop();
+                        k += close.len();
+                    } else {
+                        k += 1;
+                    }
+                }
+            }
+            Some(JustFrame::Interp {
+                brace_depth: interp_braces,
+            }) => {
+                if *interp_braces == 0 && bytes[k..].starts_with(b"}}") {
+                    frames.pop();
+                    k += 2;
+                } else if bytes[k] == b'#' {
+                    return bytes.len();
+                } else if bytes[k] == b'{' {
+                    *interp_braces += 1;
+                    k += 1;
+                } else if bytes[k] == b'}' {
+                    *interp_braces = interp_braces.saturating_sub(1);
+                    k += 1;
+                } else if let Some((qkind, is_fmt, advance)) = match_just_quote_open(bytes, k) {
+                    frames.push(JustFrame::Quote {
+                        kind: qkind,
+                        is_format: is_fmt,
+                    });
+                    k += advance;
+                } else {
+                    k += 1;
+                }
+            }
+            None => break,
+        }
+    }
+    k
+}
+
+fn unquoted(text: &str) -> impl Iterator<Item = (usize, u8)> + '_ {
+    let bytes = text.as_bytes();
+    let mut k = 0;
+    std::iter::from_fn(move || {
+        while k < bytes.len() {
+            if let Some((kind, is_format, n)) = match_just_quote_open(bytes, k) {
+                k = skip_frames(
+                    bytes,
+                    k + n,
+                    &mut vec![JustFrame::Quote { kind, is_format }],
+                );
+            } else {
+                let pair = (k, bytes[k]);
+                k += 1;
+                return Some(pair);
+            }
+        }
+        None
+    })
+}
+
+// Only the first name in "(wrap build)" is a dependency. Arguments can
+// contain nested calls and quoted parentheses. Do not resolve module paths
+// or argument names against an unrelated local recipe.
+fn dependencies(rhs: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (k, b) in unquoted(rhs).chain([(rhs.len(), b' ')]) {
+        if depth == 0 && (b.is_ascii_whitespace() || b == b'#') {
+            let token = &rhs[start..k];
+            let name = if let Some(args) = token.strip_prefix('(') {
+                args.trim_start()
+                    .split([' ', '\t', ')'])
+                    .next()
+                    .unwrap_or("")
+            } else {
+                token
+            };
+            if is_valid_recipe_name(name) {
+                names.push(name);
+            }
+            if b == b'#' {
+                break;
+            }
+            start = k + 1;
+        } else if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth = depth.saturating_sub(1);
+        }
+    }
+    names
+}
+
+// The result of a Just expression is data as far as the shell parser is
+// concerned. In particular, quote(build) must not become a subshell call.
+fn shell_body(lines: &[&str]) -> String {
+    let mut body = String::new();
+    for (i, &line) in lines.iter().enumerate() {
+        if i > 0 {
+            body.push('\n');
+        }
+        let mut rest = line;
+        while let Some((before, expr)) = rest.split_once("{{") {
+            body.push_str(before);
+            if let Some(after) = expr.strip_prefix("{{") {
+                body.push_str("{{");
+                rest = after;
+                continue;
+            }
+            let end = skip_frames(
+                expr.as_bytes(),
+                0,
+                &mut vec![JustFrame::Interp { brace_depth: 0 }],
+            );
+            let name = expr[..end].trim_end_matches("}}").trim();
+            body.push_str("$JUST_");
+            body.push_str(if is_valid_recipe_name(name) {
+                name
+            } else {
+                "EXPRESSION"
+            });
+            rest = &expr[end..];
+        }
+        body.push_str(rest);
+    }
+    body
+}
+
 fn scan_assignment_end(lines: &[&str], start_idx: usize, rhs_first_line: &str) -> usize {
     let mut frames: Vec<JustFrame> = Vec::new();
     let mut paren_depth: usize = 0;
@@ -368,129 +515,44 @@ fn scan_assignment_end(lines: &[&str], start_idx: usize, rhs_first_line: &str) -
         let mut ends_with_backslash = false;
 
         while k < bytes.len() {
-            match frames.last_mut() {
-                Some(JustFrame::Quote { kind, is_format }) => {
-                    let kind = *kind;
-                    let is_format = *is_format;
-                    if is_format && bytes[k..].starts_with(b"{{{{") {
-                        k += 4;
-                    } else if is_format && bytes[k..].starts_with(b"{{") {
-                        frames.push(JustFrame::Interp { brace_depth: 0 });
-                        k += 2;
-                    } else {
-                        match kind {
-                            JustQuote::Double => {
-                                if bytes[k] == b'\\' {
-                                    k = (k + 2).min(bytes.len());
-                                } else if bytes[k] == b'"' {
-                                    frames.pop();
-                                    k += 1;
-                                } else {
-                                    k += 1;
-                                }
-                            }
-                            JustQuote::TripleDouble => {
-                                if bytes[k] == b'\\' {
-                                    k = (k + 2).min(bytes.len());
-                                } else if bytes[k..].starts_with(b"\"\"\"") {
-                                    frames.pop();
-                                    k += 3;
-                                } else {
-                                    k += 1;
-                                }
-                            }
-                            JustQuote::Single => {
-                                if bytes[k] == b'\'' {
-                                    frames.pop();
-                                }
-                                k += 1;
-                            }
-                            JustQuote::TripleSingle => {
-                                if bytes[k..].starts_with(b"'''") {
-                                    frames.pop();
-                                    k += 3;
-                                } else {
-                                    k += 1;
-                                }
-                            }
-                            JustQuote::Backtick => {
-                                if bytes[k] == b'`' {
-                                    frames.pop();
-                                }
-                                k += 1;
-                            }
-                            JustQuote::TripleBacktick => {
-                                if bytes[k..].starts_with(b"```") {
-                                    frames.pop();
-                                    k += 3;
-                                } else {
-                                    k += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(JustFrame::Interp {
-                    brace_depth: interp_braces,
-                }) => {
-                    if *interp_braces == 0 && bytes[k..].starts_with(b"}}") {
-                        frames.pop();
-                        k += 2;
-                    } else if bytes[k] == b'#' {
-                        break;
-                    } else if bytes[k] == b'{' {
-                        *interp_braces += 1;
-                        k += 1;
-                    } else if bytes[k] == b'}' {
-                        *interp_braces = interp_braces.saturating_sub(1);
-                        k += 1;
-                    } else if let Some((qkind, is_fmt, advance)) = match_just_quote_open(bytes, k) {
-                        frames.push(JustFrame::Quote {
-                            kind: qkind,
-                            is_format: is_fmt,
-                        });
-                        k += advance;
-                    } else {
-                        k += 1;
-                    }
-                }
-                None => {
-                    if bytes[k] == b'#' {
-                        ends_with_backslash = false;
-                        break;
-                    } else if let Some((qkind, is_fmt, advance)) = match_just_quote_open(bytes, k) {
-                        frames.push(JustFrame::Quote {
-                            kind: qkind,
-                            is_format: is_fmt,
-                        });
-                        ends_with_backslash = false;
-                        k += advance;
-                    } else if bytes[k] == b'(' {
-                        paren_depth += 1;
-                        ends_with_backslash = false;
-                        k += 1;
-                    } else if bytes[k] == b')' {
-                        paren_depth = paren_depth.saturating_sub(1);
-                        ends_with_backslash = false;
-                        k += 1;
-                    } else if bytes[k] == b'{' {
-                        brace_depth += 1;
-                        ends_with_backslash = false;
-                        k += 1;
-                    } else if bytes[k] == b'}' {
-                        brace_depth = brace_depth.saturating_sub(1);
-                        ends_with_backslash = false;
-                        k += 1;
-                    } else if bytes[k] == b'\\' {
-                        ends_with_backslash = true;
-                        k += 1;
-                    } else if bytes[k].is_ascii_whitespace() {
-                        k += 1;
-                    } else {
-                        ends_with_backslash = false;
-                        k += 1;
-                    }
-                }
+            if !frames.is_empty() {
+                k = skip_frames(bytes, k, &mut frames);
+                continue;
+            }
+            if bytes[k] == b'#' {
+                ends_with_backslash = false;
+                break;
+            } else if let Some((qkind, is_fmt, advance)) = match_just_quote_open(bytes, k) {
+                frames.push(JustFrame::Quote {
+                    kind: qkind,
+                    is_format: is_fmt,
+                });
+                ends_with_backslash = false;
+                k += advance;
+            } else if bytes[k] == b'(' {
+                paren_depth += 1;
+                ends_with_backslash = false;
+                k += 1;
+            } else if bytes[k] == b')' {
+                paren_depth = paren_depth.saturating_sub(1);
+                ends_with_backslash = false;
+                k += 1;
+            } else if bytes[k] == b'{' {
+                brace_depth += 1;
+                ends_with_backslash = false;
+                k += 1;
+            } else if bytes[k] == b'}' {
+                brace_depth = brace_depth.saturating_sub(1);
+                ends_with_backslash = false;
+                k += 1;
+            } else if bytes[k] == b'\\' {
+                ends_with_backslash = true;
+                k += 1;
+            } else if bytes[k].is_ascii_whitespace() {
+                k += 1;
+            } else {
+                ends_with_backslash = false;
+                k += 1;
             }
         }
 

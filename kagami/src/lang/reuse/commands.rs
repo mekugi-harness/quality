@@ -35,6 +35,9 @@ pub(super) fn helpers<'a>(ext: &'a FileExtract, src: &str, uses: &[String]) -> V
             let source = src.get(start..end)?.trim_end();
             let header = source.lines().next()?.trim_start();
             let signature = if ext.lang == Language::Just {
+                if header.starts_with("alias ") {
+                    return None;
+                }
                 header
             } else {
                 header

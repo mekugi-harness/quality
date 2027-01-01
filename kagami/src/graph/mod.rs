@@ -3818,6 +3818,17 @@ fn resolve_ref(
     mod_spec_cache: &mut FxHashMap<String, Option<String>>,
     qbuf: &mut String,
 ) -> Vec<(String, Confidence)> {
+    if ext.lang == Language::Just {
+        // Recipe dependencies name recipes. Bare shell commands do not:
+        // an explicit `just build` has its own ExecTarget bridge.
+        if r.kind == EdgeKind::RecipeDep
+            && let Some(id) = by_file_name.get(&(ext.file.as_str(), r.target_name.as_str()))
+            && symbols[id].kind == SymbolKind::Recipe
+        {
+            return vec![(id.clone(), Confidence::Resolved)];
+        }
+        return vec![];
+    }
     // 0. Direct symbol ID match (e.g. Svelte component -> <module> script block)
     if r.qualifier.is_none() && symbols.contains_key(&r.target_name) {
         return vec![(r.target_name.clone(), Confidence::Resolved)];
