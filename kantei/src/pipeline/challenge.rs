@@ -29,7 +29,7 @@ pub struct ChallengeReport {
 
 impl ChallengeReport {
     pub async fn run(opts: TargetOptions, review: ReviewArgs) -> Result<Self> {
-        let (target, mut config) = opts.resolve()?;
+        let (target, mut config) = opts.resolve(None)?;
         let mut provider = review.resolve(std::mem::take(&mut config.inference), None)?;
         let files =
             git::Snapshots::new(&opts.repo).changed_files(&target.base_sha, &target.head_sha)?;

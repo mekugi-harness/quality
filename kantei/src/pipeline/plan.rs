@@ -19,8 +19,8 @@ pub struct TargetOptions {
     pub repo: PathBuf,
     /// Base git ref (defaults to HEAD for snapshots or the repository default branch)
     #[arg(long)]
-    pub(super) base: Option<String>,
-    /// Head git ref for comparison
+    base: Option<String>,
+    /// Head git ref (must descend from or equal the base except for incremental reviews)
     #[arg(long, default_value = "HEAD")]
     head: String,
     /// Snapshot staged changes against the base
@@ -47,8 +47,8 @@ pub struct DiffOptions {
 }
 
 impl DiffOptions {
-    pub(super) fn resolve(&self) -> Result<(TargetInfo, KanteiConfig)> {
-        let (target, mut config) = self.target.resolve()?;
+    pub(super) fn resolve(&self, prior_head: Option<&str>) -> Result<(TargetInfo, KanteiConfig)> {
+        let (target, mut config) = self.target.resolve(prior_head)?;
         config.diff.max_truncated_prod_files = self
             .max_truncated_files
             .or(config.diff.max_truncated_prod_files);
@@ -70,7 +70,7 @@ fn read_patch_bytes(path: &Path) -> Result<Vec<u8>> {
 }
 
 impl TargetOptions {
-    pub(super) fn resolve(&self) -> Result<(TargetInfo, KanteiConfig)> {
+    pub(super) fn resolve(&self, prior_head: Option<&str>) -> Result<(TargetInfo, KanteiConfig)> {
         let resolve_ref = |kind: &str, name: &str| -> Result<String> {
             let message = || format!("resolve {kind} ref {name}");
             git::rev_parse(&self.repo, name)
@@ -140,8 +140,8 @@ impl TargetOptions {
                 }
             }
         } else {
-            let base_ref = match &self.base {
-                Some(base) => base.clone(),
+            let base_ref = match prior_head.or(self.base.as_deref()) {
+                Some(base) => base.to_owned(),
                 None if self.staged || self.working_tree => "HEAD".to_string(),
                 None => git::default_base_ref(&self.repo)?,
             };
@@ -159,6 +159,14 @@ impl TargetOptions {
             } else {
                 (self.head.clone(), resolve_ref("head", &self.head)?)
             };
+            // Incremental reviews compare exact snapshots, including
+            // sibling worktree commits. They cannot use a decision log.
+            if prior_head.is_none() && !git::is_ancestor(&self.repo, &base_sha, &head_sha)? {
+                return Err(PreflightError(format!(
+                    "base {base_ref} ({base_sha}) is not an ancestor of head {head_ref} ({head_sha}); \
+                     merge or rebase onto the base, or pass the merge base as --base"
+                )).into());
+            }
             (base_ref, base_sha, head_ref, head_sha)
         };
         let config = config::load_kantei_config(&self.repo, &head_sha)?;
@@ -197,7 +205,7 @@ pub struct ReviewPlan {
 
 impl ReviewPlan {
     pub fn build(opts: DiffOptions) -> Result<Self> {
-        let (target, config) = opts.resolve()?;
+        let (target, config) = opts.resolve(None)?;
         let repo = &opts.target.repo;
         let files = git::Snapshots::new(repo).changed_files(&target.base_sha, &target.head_sha)?;
         let diffs = git::diff_by_file(repo, &target.base_sha, &target.head_sha)?;

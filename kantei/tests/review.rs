@@ -2752,6 +2752,44 @@ fn sparse_falsifier_responses_keep_their_verdicts() {
 }
 
 #[test]
+fn divergent_head_never_enters_review_or_advances_the_growth_baseline() {
+    let repo = fixture(20);
+    let dir = repo.path();
+    let add_change = |lines: usize| {
+        write_files(dir, &[("feature.rs", &"// feature\n".repeat(lines))]);
+        run_git(dir, &["add", "feature.rs"]);
+        run_git(dir, &["commit", "-m", "feature"]);
+    };
+    add_change(30);
+    let first = review(&repo, &["--decision-log", "log"], 0);
+    let base = first["target"]["base_sha"].as_str().unwrap();
+    let head = first["target"]["head_sha"].as_str().unwrap();
+    let args = ["--base", base, "--decision-log", "log"];
+    let saved = fs::read(dir.join("log")).unwrap();
+    take_requests(dir);
+
+    run_git(dir, &["checkout", "--detach", "HEAD~2"]);
+    add_change(29);
+    let out = invoke(&repo, &args);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains(base) && error.contains(&run_git(dir, &["rev-parse", "HEAD"])));
+    assert!(out.stdout.is_empty());
+    assert!(take_requests(dir).is_empty());
+    assert_eq!(fs::read(dir.join("log")).unwrap(), saved);
+
+    // The next valid round compares against +30, not a reverse diff.
+    run_git(dir, &["checkout", "--detach", head]);
+    add_change(29);
+    let report = review(&repo, &args, 0);
+    assert_eq!(
+        report["diff_metrics"]["round_change"]["prod_net_loc_delta"],
+        -1
+    );
+    assert_eq!(report["verdict"], "clean");
+}
+
+#[test]
 fn growth_uses_adjacent_rounds_and_counts_same_file_rewrites_separately() {
     let repo = candidate_fixture();
     let dir = repo.path();
@@ -2791,17 +2829,28 @@ fn growth_uses_adjacent_rounds_and_counts_same_file_rewrites_separately() {
 }
 
 #[test]
-fn growth_after_a_clean_round_does_not_pause_fixes() {
-    let repo = fixture(20);
+fn growth_after_a_clean_round_pauses_with_or_without_new_blockers() {
+    let repo = candidate_fixture();
+    reply_with_candidates(&repo, r#"{"candidates":[]}"#);
     let first = review(&repo, &["--decision-log", "log"], 0);
+    let log = fs::read(repo.path().join("log")).unwrap();
     let base = first["target"]["base_sha"].as_str().unwrap();
     write_files(repo.path(), &[("two.rs", &"// added\n".repeat(90))]);
     run_git(repo.path(), &["commit", "-am", "expand"]);
-    let report = review(&repo, &["--base", base, "--decision-log", "log"], 0);
+    let report = review(&repo, &["--base", base, "--decision-log", "log"], 1);
     let change = &report["diff_metrics"]["round_change"];
     assert_eq!(change["prod_net_loc_delta"], 70);
     assert_eq!(change["prior_blockers"], 0);
-    assert_eq!(change["redesign_required"], false);
+    assert_eq!(change["redesign_required"], true);
+    assert_eq!(report["blocking_findings"], json!([]));
+    assert_eq!(report["verdict"], "redesign_required");
+
+    fs::write(repo.path().join("log"), log).unwrap();
+    set_candidate(&repo, [1, 1]);
+    let args = ["--base", base, "--decision-log", "log", "--no-cache"];
+    let blocking = decide(&repo, trace_proof(), &args, 1);
+    assert_eq!(blocking["blocking_findings"][0]["summary"], "wrong result");
+    assert_eq!(blocking["verdict"], "redesign_required");
 }
 
 #[test]

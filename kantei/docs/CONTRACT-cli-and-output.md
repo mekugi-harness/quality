@@ -134,7 +134,11 @@ Check `diagnostic.status` and the process exit code together.
   directory.
 - `--base <ref>` defaults to the repository's default branch, or `HEAD`
   for `--staged`, `--working-tree` and `--patch`.
-- `--head <ref>` defaults to `HEAD`.
+- `--head <ref>` defaults to `HEAD`. For commit, staged and working-tree
+  ranges, the resolved base must equal or be an ancestor of the head.
+  Otherwise preflight fails with exit code 2 before inference or any
+  decision-log updates. Use an explicit merge base for diverged branches.
+  Patch and incremental reviews compare their exact snapshots instead.
 - `--patch <path|->` applies a unified patch from a file or stdin to a
   temporary Git index. It conflicts with `--staged` and `--working-tree`.
   If `--base` is omitted and the patch will not apply to `HEAD`, Kantei
@@ -618,12 +622,12 @@ deterministic rows. Failed or missing responses leave them intact.
   rewrites in consecutive fix rounds separately. Unavailable replacement
   counts are null. Without comparable prior metrics, the net is null
   and the guard conservatively compares gross additions instead.
-- **Pause:** When the preceding round added at least 20 production lines
-  and reported blocking findings, net production growth above 15% of those
-  additions triggers a growth assessment. Approach Challenger (unless
-  disabled) and the Unified Advisory Critic assess simpler alternatives. A
-  completed review returns `redesign_required` even if new blockers also
-  exist. Preserve those findings and halt automatic fixes.
+- **Pause:** When the preceding round added at least 20 production lines,
+  growth above 15% of those additions triggers a growth assessment.
+  Approach Challenger (unless disabled) and the Unified Advisory Critic
+  assess simpler alternatives. A completed review returns
+  `redesign_required` regardless of either round's blocker count.
+  Preserve any findings and halt automatic fixes.
 - **Out of scope:** Style nits, speculative future-proofing and
   defensive checks on trusted internal paths are not blockers.
 

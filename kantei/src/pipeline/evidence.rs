@@ -17,7 +17,7 @@ pub struct Evidence {
 
 impl Evidence {
     pub fn build(opts: TargetOptions) -> Result<Self> {
-        let (target, config) = opts.resolve()?;
+        let (target, config) = opts.resolve(None)?;
         let files =
             git::Snapshots::new(&opts.repo).changed_files(&target.base_sha, &target.head_sha)?;
         let preflight = if files.is_empty() {

@@ -1139,13 +1139,14 @@ async fn finish_approach(
     }
 }
 
-pub async fn run_review(mut opts: RunOptions) -> Result<ReviewReport> {
+pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let mut prior = Vec::new();
     let mut rereview = None;
+    let mut prior_head = None;
     if let Some(id) = opts.rereview {
         let report = crate::transcript::previous(&opts.diff.target.repo, &id)
             .map_err(|e| PreflightError(format!("cannot rereview session: {e:#}")))?;
-        opts.diff.target.base = Some(report.target.head_sha);
+        prior_head = Some(report.target.head_sha);
         prior = report.blocking_findings;
         rereview = Some(crate::types::Rereview {
             parent_session_id: id,
@@ -1158,7 +1159,7 @@ pub async fn run_review(mut opts: RunOptions) -> Result<ReviewReport> {
                 .collect(),
         });
     }
-    let (target, mut kantei_cfg) = opts.diff.resolve()?;
+    let (target, mut kantei_cfg) = opts.diff.resolve(prior_head.as_deref())?;
     let base_sha = target.base_sha.clone();
     let head_sha = target.head_sha.clone();
     let mut provider = opts.review.resolve(

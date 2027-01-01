@@ -113,7 +113,7 @@ For example, after a first review with one trace-backed finding:
    count once per round. Other outcomes do not count.
 4. **Growth:** The [growth guard](CONTRACT-cli-and-output.md#4-finding--proof-invariants)
    compares adjacent rounds and can pause fixes after review. It
-   depends on prior blockers, not test results.
+   depends on production growth, not blockers or test results.
 
 ## 6. Calibration and alternatives
 

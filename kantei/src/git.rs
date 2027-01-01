@@ -297,6 +297,19 @@ pub fn rev_parse(repo: &Path, rev: &str) -> Result<Option<String>> {
     Ok(Some(sha.trim().to_string()))
 }
 
+pub fn is_ancestor(repo: &Path, base: &str, head: &str) -> Result<bool> {
+    let args = ["merge-base", "--is-ancestor", base, head];
+    let out = local_command(repo)
+        .args(args)
+        .output()
+        .context("check review range ancestry")?;
+    if out.status.code() == Some(1) {
+        return Ok(false);
+    }
+    checked_output(&args, out)?;
+    Ok(true)
+}
+
 pub fn default_base_ref(repo: &Path) -> Result<String> {
     if let Ok(s) = git_stdout(repo, &["symbolic-ref", "refs/remotes/origin/HEAD"])
         && let Some(branch) = s.trim().strip_prefix("refs/remotes/origin/")
