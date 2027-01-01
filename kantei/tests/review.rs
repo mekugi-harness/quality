@@ -1798,9 +1798,10 @@ IFS= read -r request
 printf '%s\n' "$request" > "$HOME/request-$$"
 case "$request" in
   *Candidate\ \#0:*) cat "$HOME/decision"; exit;;
-  *'"severity"'*) cat "$HOME/candidates";;
-  *) printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[],\"doc_and_wording_findings\":[],\"perf_findings\":[],\"test_quality_findings\":[]}","tool_calls":0}';;
+  *'"severity"'*) cat "$HOME/candidates"; exit;;
+  *'"bloat_candidates"'*) if test -f "$HOME/advisory"; then cat "$HOME/advisory"; exit; fi;;
 esac
+printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[],\"doc_and_wording_findings\":[],\"perf_findings\":[],\"test_quality_findings\":[]}","tool_calls":0}'
 "#).unwrap();
     set_candidate(&repo, [1, 1]);
     repo
@@ -2323,11 +2324,69 @@ fn falsifier_gets_its_role_and_rules_without_critic_roles() {
 }
 
 #[test]
+fn critic_end_suffix_is_recovered_before_verification_and_advisory_output() {
+    let repo = candidate_fixture();
+    // The advisory critic can still cite the deleted file at base.
+    run_git(repo.path(), &["rm", "two.rs"]);
+    let src = fs::read_to_string(repo.path().join("one.rs")).unwrap();
+    fs::write(
+        repo.path().join("one.rs"),
+        src.replace("u32 = 10;", "u32 = 20;"),
+    )
+    .unwrap();
+    run_git(repo.path(), &["commit", "-am", "update constants"]);
+    set_candidate(&repo, [12, 13255]);
+    let advisory = json!({
+        "doc_and_wording_findings":[
+            {"file":"two.rs","lines":[12,14255],"summary":"stale"},
+            {"file":"one.rs","lines":[12,99999],"summary":"no valid prefix"}
+        ],
+        "perf_findings":[{"file":"one.rs","lines":[12,1531415926535984u64],
+            "kind":"full_pass_rescan","hot_path":"render","summary":"scan","suggested_fix":"cache"}],
+        "test_quality_findings":[{"file":"two.rs","lines":[12,1601],
+            "kind":"tautological_test","test_name":"test","summary":"tautology","suggested_fix":"delete"}],
+        "bloat_candidates":[{"file":"one.rs","lines":[12,171851],
+            "kind":"project_rule","rationale":"reuse","estimated_loc_saved":2}]
+    });
+    let event = json!({"type":"result","text":advisory.to_string(),"tool_calls":0});
+    fs::write(repo.path().join("advisory"), format!("{event}\n")).unwrap();
+    let mut proof = trace_proof();
+    proof["evidence"] = json!([hop("one.rs", [12, 12], "EXPECTED_RESULT_10")]);
+    let report = decide(&repo, proof, &[], 1);
+    assert!(take_requests(repo.path()).iter().any(|req| {
+        req["stage_input"]
+            .as_str()
+            .and_then(|s| s.split_once("one.rs:12-13"))
+            .is_some_and(|(_, tail)| !tail.starts_with(char::is_numeric))
+    }));
+    assert_eq!(report["blocking_findings"][0]["lines"], json!([12, 13]));
+    assert_eq!(
+        report["doc_and_wording_findings"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        report["doc_and_wording_findings"][0]["lines"],
+        json!([12, 14])
+    );
+    assert_eq!(report["perf_findings"][0]["lines"], json!([12, 15]));
+    assert_eq!(report["test_quality_findings"][0]["lines"], json!([12, 16]));
+    assert!(
+        report["bloat_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["source"] == "advisory_critic" && row["lines"] == json!([12, 17]))
+    );
+}
+
+#[test]
 fn verified_trace_must_cover_a_real_head_location() {
     let repo = candidate_fixture();
     for (lines, evidence) in [
         ([90, 91], hop("driver.rs", [2, 2], "main")),
         ([1, 22], hop("one.rs", [1, 1], "total")),
+        ([1, 12255], hop("one.rs", [1, 1], "total")),
+        ([1, 1], hop("one.rs", [1, 3255], "total")),
         ([0, 1], hop("one.rs", [1, 1], "total")),
         ([2, 1], hop("one.rs", [1, 2], "total")),
         ([1, 1], hop("driver.rs", [2, 2], "main")),
@@ -2980,7 +3039,7 @@ printf '{"type":"result","text":"%s","tool_calls":0}\n' "$text"
     // exhausted output. The tolerant parser accepts a missing channel.
     reply(r#"{"perf_findings":[]}"#, false);
     assert_eq!(review(&repo, &[], 0)["usage"]["stage_calls"], 1);
-    let complete = r#"{"doc_and_wording_findings":[{"file":"guide.md","lines":[1,1],"summary":"stale"}],"perf_findings":[],"test_quality_findings":[],"bloat_candidates":[]}"#;
+    let complete = r#"{"doc_and_wording_findings":[{"file":"one.rs","lines":[1,1],"summary":"stale"}],"perf_findings":[],"test_quality_findings":[],"bloat_candidates":[]}"#;
     for exhausted in [true, false] {
         reply(complete, exhausted);
         let retry = review(&repo, &[], 0);

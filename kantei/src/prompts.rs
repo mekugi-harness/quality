@@ -40,6 +40,14 @@ pub const CATEGORIES: &[&str] = &[
 ];
 pub const SEVERITIES: &[&str] = &["P0", "P1"];
 
+fn critic_lines() -> Value {
+    json!({
+        "description": "Inclusive [start, end] copied from the cited file. Repeat start for one line. No columns or other digits.",
+        "type": "array", "minItems": 2, "maxItems": 2,
+        "items": { "type": "integer", "minimum": 1 }
+    })
+}
+
 pub fn blocking_critic_schema() -> Value {
     json!({
         "type": "object", "additionalProperties": false,
@@ -58,7 +66,7 @@ pub fn blocking_critic_schema() -> Value {
                         },
                         "severity": { "type": "string", "enum": SEVERITIES },
                         "file": { "type": "string" },
-                        "lines": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
+                        "lines": critic_lines(),
                         "summary": { "type": "string" },
                         "initial_evidence": { "type": "string" }
                     }
@@ -89,7 +97,7 @@ pub fn advisory_critic_schema() -> Value {
                     "required": ["file", "lines", "summary"],
                     "properties": {
                         "file": { "type": "string" },
-                        "lines": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
+                        "lines": critic_lines(),
                         "summary": { "type": "string" }
                     }
                 }
@@ -101,7 +109,7 @@ pub fn advisory_critic_schema() -> Value {
                     "required": ["file", "lines", "kind", "hot_path", "summary", "suggested_fix"],
                     "properties": {
                         "file": { "type": "string" },
-                        "lines": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
+                        "lines": critic_lines(),
                         "kind": { "type": "string", "enum": ["redundant_allocation", "full_pass_rescan", "repeated_work_in_loop", "unnecessary_clone", "blocking_on_hot_path"] },
                         "hot_path": { "type": "string" },
                         "summary": { "type": "string" },
@@ -116,7 +124,7 @@ pub fn advisory_critic_schema() -> Value {
                     "required": ["file", "lines", "kind", "test_name", "summary", "suggested_fix"],
                     "properties": {
                         "file": { "type": "string" },
-                        "lines": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
+                        "lines": critic_lines(),
                         "kind": { "type": "string", "enum": ["tautological_test", "change_detector_test", "redundant_test_case", "slow_or_sleep_test"] },
                         "test_name": { "type": "string" },
                         "summary": { "type": "string" },
@@ -131,7 +139,7 @@ pub fn advisory_critic_schema() -> Value {
                     "required": ["file", "lines", "kind", "rationale", "estimated_loc_saved"],
                     "properties": {
                         "file": { "type": "string" },
-                        "lines": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
+                        "lines": critic_lines(),
                         "kind": { "type": "string", "enum": BLOAT_KINDS },
                         "rationale": { "type": "string" },
                         "estimated_loc_saved": { "type": "integer", "minimum": 0 }

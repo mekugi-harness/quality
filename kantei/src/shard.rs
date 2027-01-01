@@ -571,7 +571,7 @@ fn append_distinct_evidence(dst: &mut String, extra: &str) {
 
 pub fn deduplicate_candidates(
     mut candidates: Vec<ShardCandidate>,
-    mut eligible: impl FnMut(&ShardCandidate) -> bool,
+    mut eligible: impl FnMut(&mut ShardCandidate) -> bool,
 ) -> Vec<ShardCandidate> {
     // Deterministic input order before clustering
     candidates.sort_by_key(|c| (c.sort_shard_id, c.idx));
@@ -579,7 +579,7 @@ pub fn deduplicate_candidates(
 
     for mut cand in candidates {
         cand.file = normalize_repo_path(&cand.file);
-        if !eligible(&cand) {
+        if !eligible(&mut cand) {
             continue;
         }
         let dup_idx = merged.iter().position(|existing| {

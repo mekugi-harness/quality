@@ -575,6 +575,13 @@ The advisory critic adds semantic simplifications and concrete project
 rule violations (`advisory_critic`). Its response cannot relabel
 deterministic rows. Failed or missing responses leave them intact.
 
+- **Critic citations:** Check inclusive line pairs against the pinned file
+  (head, or base for a deleted file in advisory review). If the end is
+  past EOF, recover it only when exactly one decimal prefix gives a valid
+  range and at least two trailing digits were appended. Never change a
+  valid range or infer a start. Drop invalid advisory locations. This
+  recovery does not apply to falsifier proof. Transcripts retain the
+  original response.
 - **No proof, no block:** A blocker needs a `reachability_trace`
   corroborated against the pinned head and Kagami graph. Kantei
   rejects a missing file or invalid line range before deduplication
