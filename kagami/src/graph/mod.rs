@@ -3,6 +3,7 @@ pub mod bridges;
 pub mod dead;
 pub mod impact;
 pub mod markdown;
+pub mod reuse;
 mod rust_index;
 mod tsconfig;
 
@@ -27,7 +28,7 @@ use crate::walker::{DiscoveredFile, detect_language};
 use anyhow::Result;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -493,6 +494,128 @@ fn load_extracts(
     (extracts, manifest, gaps)
 }
 
+/// A full graph with the package metadata used during resolution. Keep
+/// it for reuse queries: an ordinary CodeGraph can be edge-only and
+/// cannot reconstruct dependency boundaries from a later source reader.
+pub struct SourceIndex {
+    graph: CodeGraph,
+    cargo: HashMap<String, String>,
+    go_modules: Vec<(String, String)>,
+    incomplete: BTreeSet<String>,
+    skipped: Vec<String>,
+    proposed: Option<String>,
+}
+
+impl SourceIndex {
+    /// Build from a single in-memory snapshot without filesystem access.
+    pub fn from_sources<'a, S, B>(
+        sources: &'a [(S, B)],
+        opts: &SourceBuildOptions<'a>,
+    ) -> Result<Self>
+    where
+        S: AsRef<str> + Sync,
+        B: AsRef<[u8]> + Sync,
+    {
+        let (mut index, _) = CodeGraph::index_sources(sources, opts, |_, _| None::<()>)?;
+        // A listed manifest with no readable contents is not the same
+        // as a checkout with no manifest at all.
+        let paths = sources
+            .iter()
+            .map(|(path, _)| path.as_ref())
+            .chain(opts.known_paths.into_iter().flatten().map(String::as_str));
+        for path in paths.filter(|p| p.ends_with("Cargo.toml")) {
+            let path = normalize_rel_path(path);
+            if (path == "Cargo.toml" || path.ends_with("/Cargo.toml"))
+                && !index.cargo.contains_key(&path)
+            {
+                index.incomplete.insert(path);
+            }
+        }
+        Ok(index)
+    }
+
+    /// Index one checkout, optionally substituting a complete draft.
+    /// Only the other files' extracts can enter the disk cache.
+    pub fn build(
+        root: &Path,
+        files: &[DiscoveredFile],
+        use_cache: bool,
+        cfg: &crate::config::KagamiConfig,
+        draft: Option<(&str, &str)>,
+    ) -> Result<Self> {
+        let md_cfg = &cfg.markdown;
+        let md = md_cfg.fingerprint_bytes();
+        let store = CacheStore::new(root);
+        let (mut extracts, _, gaps) = load_extracts(
+            root,
+            files,
+            use_cache.then_some(&store),
+            BuildKind::WithExtracts,
+            md_cfg,
+            &md,
+            None,
+        );
+        let mut proposed = None;
+        if let Some((path, text)) = draft {
+            let language = detect_language(Path::new(path))
+                .ok_or_else(|| anyhow::anyhow!("unsupported draft: {path}"))?;
+            let draft = lang::extract_file_with_config(
+                path,
+                language,
+                text,
+                source_hash(language, text.as_bytes(), &md),
+                md_cfg,
+            )?;
+            if !root.join(path).exists() {
+                proposed = Some(path.to_owned());
+            }
+            extracts.retain(|e| e.file != path);
+            extracts.push(draft);
+            extracts.sort_unstable_by(|a, b| a.file.cmp(&b.file));
+        }
+        let mut cargo = HashMap::new();
+        let mut gaps_in_cargo = BTreeSet::new();
+        let rust = extracts
+            .iter()
+            .filter(|e| e.lang == Language::Rust)
+            .map(|e| e.file.as_str())
+            .collect::<Vec<_>>();
+        for path in collect_cargo_manifest_paths(root, &rust) {
+            match fs::read_to_string(root.join(&path)) {
+                Ok(contents) => {
+                    cargo.insert(path, contents);
+                }
+                Err(_) => {
+                    gaps_in_cargo.insert(path);
+                }
+            }
+        }
+        let crates = discover_cargo_crates_from_manifests(&cargo, &extracts);
+        let mut index = CodeGraph::from_extracts_internal(
+            extracts,
+            crates,
+            PathExistence::Fs(root),
+            md_cfg.build_roots_globset()?.as_ref(),
+            ParseControl::default(),
+            None,
+            None,
+        )?;
+        index.incomplete.extend(gaps_in_cargo);
+        index.cargo = cargo;
+        index.proposed = proposed;
+        index.skipped = gaps.skipped;
+        if let Some(paths) = cfg.build_test_paths_globset()? {
+            index.graph.apply_test_paths(&paths);
+        }
+        Ok(index)
+    }
+
+    /// Reuse the same graph for other analyses without a second parse.
+    pub fn graph(&self) -> &CodeGraph {
+        &self.graph
+    }
+}
+
 pub struct CodeGraph {
     pub extracts: Vec<FileExtract>,
     pub symbols: HashMap<String, Symbol>,
@@ -769,7 +892,8 @@ impl CodeGraph {
             ParseControl::default(),
             compact.then_some(&mut groups),
             (compact || use_snapshot).then_some(&mut sites),
-        )?;
+        )?
+        .graph;
         let t_graph = t0.elapsed();
 
         let manifest = cargo_entries.map(|cargo_entries| {
@@ -862,6 +986,19 @@ impl CodeGraph {
         opts: &SourceBuildOptions<'a>,
         inspect: impl Fn(&str, lang::structure::Syntax<'_>) -> Option<T> + Sync,
     ) -> Result<(Self, HashMap<String, T>)>
+    where
+        S: AsRef<str> + Sync,
+        B: AsRef<[u8]> + Sync,
+        T: Send,
+    {
+        Self::index_sources(sources, opts, inspect).map(|(index, facts)| (index.graph, facts))
+    }
+
+    fn index_sources<'a, S, B, T>(
+        sources: &'a [(S, B)],
+        opts: &SourceBuildOptions<'a>,
+        inspect: impl Fn(&str, lang::structure::Syntax<'_>) -> Option<T> + Sync,
+    ) -> Result<(SourceIndex, HashMap<String, T>)>
     where
         S: AsRef<str> + Sync,
         B: AsRef<[u8]> + Sync,
@@ -1002,9 +1139,16 @@ impl CodeGraph {
             })
             .collect();
         let mut by_file = HashMap::new();
+        let mut skipped = Vec::new();
         let extracts: Vec<FileExtract> = parsed?
             .into_iter()
-            .flatten()
+            .zip(work)
+            .filter_map(|(parsed, item)| {
+                if parsed.is_none() {
+                    skipped.push(item.rel_path);
+                }
+                parsed
+            })
             .map(|(extract, facts)| {
                 if let Some(value) = facts {
                     by_file.insert(extract.file.clone(), value);
@@ -1018,7 +1162,7 @@ impl CodeGraph {
         }
 
         let crate_roots = discover_cargo_crates_from_manifests(&merged_manifests, &extracts);
-        let mut graph = Self::from_extracts_internal(
+        let mut index = Self::from_extracts_internal(
             extracts,
             crate_roots,
             PathExistence::Virtual {
@@ -1032,9 +1176,11 @@ impl CodeGraph {
             None,
         )?;
         if let Some(tp) = opts.test_paths {
-            graph.apply_test_paths(tp);
+            index.graph.apply_test_paths(tp);
         }
-        Ok((graph, by_file))
+        index.cargo = merged_manifests;
+        index.skipped = skipped;
+        Ok((index, by_file))
     }
 
     pub fn from_extracts(extracts: Vec<FileExtract>) -> Self {
@@ -1068,6 +1214,7 @@ impl CodeGraph {
             None,
         )
         .expect("from_extracts_internal is infallible without cancellation")
+        .graph
     }
 
     fn from_extracts_internal(
@@ -1078,7 +1225,7 @@ impl CodeGraph {
         control: ParseControl<'_>,
         mut field_groups: Option<&mut FieldGroups>,
         mut sites: Option<&mut SiteIndex>,
-    ) -> Result<Self> {
+    ) -> Result<SourceIndex> {
         if control.is_cancelled() {
             return Err(CancelledError.into());
         }
@@ -1099,7 +1246,8 @@ impl CodeGraph {
             .collect();
         let prof = std::env::var_os("KAGAMI_PROFILE").is_some();
         let t0 = std::time::Instant::now();
-        let rust_modules = rust_index::propagate_rust_cfg_test_modules(&mut extracts, &crate_roots);
+        let mut rust_modules =
+            rust_index::propagate_rust_cfg_test_modules(&mut extracts, &crate_roots);
         let total_syms: usize = extracts.iter().map(|e| e.symbols.len()).sum();
         let mut symbols: HashMap<String, Symbol> = HashMap::with_capacity(total_syms);
         let mut known_files: HashSet<&str> = HashSet::with_capacity(extracts.len());
@@ -1170,11 +1318,13 @@ impl CodeGraph {
         let tsconfig_index = TsConfigIndex::build(&extracts, path_check, &mut watched_paths);
         let mut seen_go_mod_watched: HashSet<String> =
             watched_paths.iter().map(|(p, _)| p.clone()).collect();
+        let mut incomplete = BTreeSet::new();
         let module_roots = markdown::discover_go_modules(
             path_check,
             &extracts,
             &mut watched_paths,
             &mut seen_go_mod_watched,
+            &mut incomplete,
         );
 
         let mut go_modules = HashMap::new();
@@ -1191,7 +1341,7 @@ impl CodeGraph {
                 &extracts,
                 &known_files,
                 &tsconfig_index,
-                rust_modules,
+                std::mem::take(&mut rust_modules.incoming),
                 &go_modules,
             );
         }
@@ -1284,7 +1434,7 @@ impl CodeGraph {
             .iter()
             .map(|(k, v)| (k.clone(), (v.src_dir.clone(), v.lib_file.clone())))
             .collect();
-        let rust_index = RustTypeIndex::build(&extracts, &symbols, crate_roots);
+        let rust_index = RustTypeIndex::build(&extracts, &symbols, crate_roots, rust_modules);
         let t_rust = t0.elapsed();
         if control.is_cancelled() {
             return Err(CancelledError.into());
@@ -1484,11 +1634,22 @@ impl CodeGraph {
                                 && q.chars().all(|c| c.is_alphanumeric() || c == '_')
                                 && !alias_map.contains_key(q.as_str())
                         })
-                        && by_pkg_name.contains_key(&(
-                            ext.lang,
-                            ext.package_or_module.as_str(),
-                            r.target_name.as_str(),
-                        ))
+                        && by_pkg_name
+                            .get(&(
+                                ext.lang,
+                                ext.package_or_module.as_str(),
+                                r.target_name.as_str(),
+                            ))
+                            .is_some_and(|ids| {
+                                ids.iter().any(|id| {
+                                    let candidate = &symbols[id];
+                                    candidate.kind == SymbolKind::Method
+                                        && !associated.contains(id)
+                                        && (ext.lang != Language::Rust
+                                            || rust_index
+                                                .is_visible_from_file(&ext.file, candidate))
+                                })
+                            })
                     {
                         unresolved.push(gap());
                         *has_gap = true;
@@ -1775,17 +1936,24 @@ impl CodeGraph {
             .map(|ext| ext.file.clone())
             .collect();
 
-        Ok(Self {
-            extracts,
-            symbols,
-            edges,
-            outgoing,
-            incoming,
-            interface_impls,
-            unresolved_doc_links: md_res.unresolved_doc_links,
-            file_doc_refs: md_res.file_doc_refs,
-            watched_paths,
-            go_build_tagged_files,
+        Ok(SourceIndex {
+            graph: Self {
+                extracts,
+                symbols,
+                edges,
+                outgoing,
+                incoming,
+                interface_impls,
+                unresolved_doc_links: md_res.unresolved_doc_links,
+                file_doc_refs: md_res.file_doc_refs,
+                watched_paths,
+                go_build_tagged_files,
+            },
+            go_modules: module_roots,
+            incomplete,
+            cargo: HashMap::new(),
+            proposed: None,
+            skipped: Vec::new(),
         })
     }
 }
@@ -3578,45 +3746,40 @@ fn resolve_typed_field(
         .get(&r.from_symbol_id)
         .map(|s| s.is_test)
         .unwrap_or(false);
-    if let Some(ref chain) = r.receiver_chain {
-        let resolved_targets: Vec<String> = rust_index
-            .resolve_receiver_chains(
-                ext,
-                &r.from_symbol_id,
-                chain,
-                by_file_name,
-                by_pkg_name,
-                symbols,
-            )
-            .into_iter()
-            .filter_map(|(tid, depth)| if depth == 0 { Some(tid) } else { None })
-            .collect();
-        if !resolved_targets.is_empty() {
-            let mut hits: Vec<(String, Confidence)> = Vec::new();
-            let mut seen_ids: FxHashSet<String> = FxHashSet::default();
-            let mut has_concrete_struct = false;
-            for target_type_id in &resolved_targets {
-                if symbols
-                    .get(target_type_id.as_str())
-                    .is_some_and(|s| s.kind == SymbolKind::Struct)
-                {
-                    has_concrete_struct = true;
-                }
-                for fid in rust_index.lookup_fields_on_type(
-                    target_type_id,
-                    &r.target_name,
-                    caller_is_test,
-                    symbols,
-                ) {
-                    if seen_ids.insert(fid.clone()) {
-                        hits.push((fid, Confidence::Resolved));
-                    }
-                }
-            }
-            if !hits.is_empty() || has_concrete_struct {
-                return Some(hits);
+    let resolved_targets = rust_index.resolve_receiver_chains(
+        ext,
+        &r.from_symbol_id,
+        r.receiver_chain.as_deref()?,
+        by_file_name,
+        by_pkg_name,
+        symbols,
+    )?;
+    if resolved_targets.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut hits: Vec<(String, Confidence)> = Vec::new();
+    let mut seen_ids: FxHashSet<String> = FxHashSet::default();
+    let mut has_concrete_struct = false;
+    for target_type_id in &resolved_targets {
+        if symbols
+            .get(target_type_id.as_str())
+            .is_some_and(|s| s.kind == SymbolKind::Struct)
+        {
+            has_concrete_struct = true;
+        }
+        for fid in rust_index.lookup_fields_on_type(
+            target_type_id,
+            &r.target_name,
+            caller_is_test,
+            symbols,
+        ) {
+            if seen_ids.insert(fid.clone()) {
+                hits.push((fid, Confidence::Resolved));
             }
         }
+    }
+    if !hits.is_empty() || has_concrete_struct {
+        return Some(hits);
     }
     None
 }
@@ -3907,64 +4070,53 @@ fn resolve_ref(
     // 0c. Precise Rust receiver/field/method-return chain resolution
     if ext.lang == Language::Rust
         && let Some(ref chain) = r.receiver_chain
+        && let Some(resolved_targets) = rust_index.resolve_receiver_chains(
+            ext,
+            &r.from_symbol_id,
+            chain,
+            by_file_name,
+            by_pkg_name,
+            symbols,
+        )
     {
-        let resolved_targets: Vec<String> = rust_index
-            .resolve_receiver_chains(
-                ext,
-                &r.from_symbol_id,
-                chain,
-                by_file_name,
-                by_pkg_name,
-                symbols,
-            )
-            .into_iter()
-            .filter_map(|(tid, depth)| if depth == 0 { Some(tid) } else { None })
-            .collect();
         let caller_is_test = symbols[&r.from_symbol_id].is_test;
-        if !resolved_targets.is_empty()
-            || rust_index.external_receiver(ext, &r.from_symbol_id, chain, caller_is_test, symbols)
-        {
-            let mut hits: Vec<(String, Confidence)> = Vec::new();
-            let mut seen_ids: FxHashSet<String> = FxHashSet::default();
-            for target_type_id in resolved_targets {
-                let methods = rust_index.lookup_methods_on_type(
-                    &target_type_id,
-                    &r.target_name,
-                    caller_is_test,
-                );
-                if !methods.is_empty() {
-                    for id in methods {
-                        if seen_ids.insert(id.clone()) {
-                            hits.push((id, Confidence::Resolved));
-                        }
+        let mut hits: Vec<(String, Confidence)> = Vec::new();
+        let mut seen_ids: FxHashSet<String> = FxHashSet::default();
+        for target_type_id in resolved_targets {
+            let methods =
+                rust_index.lookup_methods_on_type(&target_type_id, &r.target_name, caller_is_test);
+            if !methods.is_empty() {
+                for id in methods {
+                    if seen_ids.insert(id.clone()) {
+                        hits.push((id, Confidence::Resolved));
                     }
-                    continue;
                 }
-                if symbols
+                continue;
+            }
+            if symbols
+                .get(&target_type_id)
+                .map(|s| s.kind == SymbolKind::Trait)
+                .unwrap_or(false)
+                && rust_index
+                    .trait_methods
                     .get(&target_type_id)
-                    .map(|s| s.kind == SymbolKind::Trait)
+                    .map(|ms| ms.contains(&r.target_name))
                     .unwrap_or(false)
-                    && rust_index
-                        .trait_methods
-                        .get(&target_type_id)
-                        .map(|ms| ms.contains(&r.target_name))
-                        .unwrap_or(false)
-                    && seen_ids.insert(target_type_id.clone())
-                {
-                    hits.push((target_type_id, Confidence::Resolved));
-                }
+                && seen_ids.insert(target_type_id.clone())
+            {
+                hits.push((target_type_id, Confidence::Resolved));
             }
-            if !hits.is_empty() {
-                return hits;
-            }
-            return rust_index.resolve_extension_trait_methods(
-                &ext.file,
-                &r.from_symbol_id,
-                &r.target_name,
-                caller_is_test,
-                symbols,
-            );
         }
+        if !hits.is_empty() {
+            return hits;
+        }
+        return rust_index.resolve_extension_trait_methods(
+            &ext.file,
+            &r.from_symbol_id,
+            &r.target_name,
+            caller_is_test,
+            symbols,
+        );
     }
 
     // 1. O(1) same-file match
@@ -4222,6 +4374,9 @@ fn resolve_ref(
                 }
                 return out;
             }
+            if rust_index.external_type(&symbols[&r.from_symbol_id], qual) {
+                return Vec::new();
+            }
         }
 
         // A standard type not shadowed in the caller's scope cannot
@@ -4301,6 +4456,15 @@ fn resolve_ref(
                     .collect();
                 if !visible.is_empty() {
                     return visible;
+                }
+            }
+            if include_types {
+                qbuf.clear();
+                qbuf.push_str(qual);
+                qbuf.push_str("::");
+                qbuf.push_str(&r.target_name);
+                if rust_index.external_type(&symbols[&r.from_symbol_id], qbuf) {
+                    return Vec::new();
                 }
             }
         }
@@ -4501,6 +4665,12 @@ fn resolve_ref(
         }
     }
 
+    // A package or import alone cannot establish a receiver's type.
+    let confidence = if r.qualifier.is_some() && r.kind == EdgeKind::Calls {
+        Confidence::Heuristic
+    } else {
+        Confidence::Resolved
+    };
     // 3. O(1) same-package/module match
     if !ext.package_or_module.is_empty()
         && let Some(ids) = by_pkg_name.get(&(
@@ -4558,7 +4728,7 @@ fn resolve_ref(
         if !filtered.is_empty() && filtered.len() <= 4 {
             return filtered
                 .into_iter()
-                .map(|id| (id.clone(), Confidence::Resolved))
+                .map(|id| (id.clone(), confidence))
                 .collect();
         }
     }
@@ -4654,10 +4824,7 @@ fn resolve_ref(
                 .map(|id| (*id).clone())
                 .collect();
             if !imported.is_empty() && imported.len() <= 4 {
-                return imported
-                    .into_iter()
-                    .map(|id| (id, Confidence::Resolved))
-                    .collect();
+                return imported.into_iter().map(|id| (id, confidence)).collect();
             }
         }
         if cands.len() <= 3 && r.target_name.len() >= 5 {

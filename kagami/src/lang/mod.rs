@@ -4,6 +4,8 @@ pub mod guards;
 pub mod justfile;
 pub mod markdown;
 mod php_swift;
+pub(crate) use php_swift::swift_target;
+pub(crate) mod reuse;
 pub mod rust;
 pub mod site;
 pub mod structure;
@@ -733,6 +735,41 @@ pub fn map_unop(op: &str) -> UnOpClass {
         "*" => UnOpClass::Deref,
         "&" => UnOpClass::Ref,
         _ => UnOpClass::Other,
+    }
+}
+
+/// Treat a static string as one value. When a string contains executable
+/// expressions, visit the children and preserve just the literal segments.
+fn text_literal(n: Node<'_>) -> bool {
+    if !n.is_named() {
+        return false;
+    }
+    match n.kind() {
+        "string_literal"
+        | "interpreted_string_literal"
+        | "raw_string"
+        | "ansi_c_string"
+        | "raw_string_literal_expression" => true,
+        "line_string_literal" | "multi_line_string_literal" | "raw_string_literal" => {
+            n.child_by_field_name("interpolation").is_none()
+        }
+        "template_string" | "string" | "encapsed_string" | "heredoc_body" => {
+            let mut cursor = n.walk();
+            n.named_children(&mut cursor).all(|child| {
+                matches!(
+                    child.kind(),
+                    "string_fragment" | "string_content" | "escape_sequence" | "heredoc_content"
+                )
+            })
+        }
+        "string_fragment"
+        | "string_content"
+        | "heredoc_content"
+        | "line_str_text"
+        | "multi_line_str_text"
+        | "raw_str_part"
+        | "raw_str_end_part" => true,
+        _ => false,
     }
 }
 

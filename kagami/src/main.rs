@@ -1,6 +1,7 @@
 mod blast;
 mod dead;
 mod hook;
+mod reuse;
 
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
@@ -211,6 +212,15 @@ enum Commands {
     },
     /// Return a JSON/Markdown table of structurally similar functions via canonical IR
     Similar {
+        /// Find accessible implementations, grouping helpers and local closures
+        #[arg(long)]
+        reuse: bool,
+        /// Require an operation, type or identifier (repeat for all)
+        #[arg(long, requires = "reuse", value_name = "NAME")]
+        uses: Vec<String>,
+        /// Compare stdin as the complete prospective file without saving it
+        #[arg(long, requires = "reuse", value_name = "FILE")]
+        draft: Option<String>,
         /// Comma-separated language filter (go,rust,ts,js,svelte,just,sh,md,php,swift)
         #[arg(long)]
         lang: Option<String>,
@@ -226,15 +236,15 @@ enum Commands {
         /// Minimum canonical IR nodes per function
         #[arg(long, default_value_t = 12)]
         min_nodes: usize,
-        /// Compare functions across different languages
-        #[arg(long)]
+        /// Compare raw IR across languages, not access across incompatible runtimes
+        #[arg(long, conflicts_with = "reuse")]
         cross_lang: bool,
         /// Preserve exact literal values instead of type-class bucketing
         #[arg(long)]
         strict_literals: bool,
-        /// Max pairs to return (0 = unlimited)
-        #[arg(long, default_value_t = 100)]
-        limit: usize,
+        /// Max results (100 pairs or 8 reuse groups; 0 = unlimited)
+        #[arg(long)]
+        limit: Option<usize>,
     },
 }
 
@@ -475,46 +485,57 @@ fn expand_command(args: &[OsString]) -> String {
 /// Formats the same indexed limits for all snapshot commands. Raw
 /// similarity JSON is a published array, so its notice goes to stderr.
 fn source_coverage(gaps: &kagami::cache::SourceGaps, all: bool) -> String {
+    let (mut note, clipped) = coverage_notice(
+        gaps.skipped.iter(),
+        gaps.recovered
+            .iter()
+            .map(|(path, line)| format!("{path}:{line}")),
+        "syntax",
+        all,
+    );
+    if clipped {
+        note.push_str(" Use --limit 0 for all gaps.");
+    }
+    if !note.is_empty() {
+        note.push('\n');
+    }
+    note
+}
+
+fn coverage_notice(
+    skipped: impl ExactSizeIterator<Item = impl std::fmt::Display>,
+    affected: impl ExactSizeIterator<Item = impl std::fmt::Display>,
+    issue: &str,
+    all: bool,
+) -> (String, bool) {
     let mut notes = Vec::new();
     let max = if all { usize::MAX } else { 1 };
-    if !gaps.skipped.is_empty() {
-        let files = gaps
-            .skipped
-            .iter()
+    let clipped = skipped.len() > max || affected.len() > max;
+    if skipped.len() > 0 {
+        let count = skipped.len();
+        let files = skipped
             .take(max)
             .map(|path| format!("`{path}`"))
             .collect::<Vec<_>>();
-        notes.push(format!(
-            "{} skipped: {}",
-            gaps.skipped.len(),
-            files.join(", ")
-        ));
+        notes.push(format!("{count} skipped: {}", files.join(", ")));
     }
-    if !gaps.recovered.is_empty() {
-        let files = gaps
-            .recovered
-            .iter()
+    if affected.len() > 0 {
+        let count = affected.len();
+        let files = affected
             .take(max)
-            .map(|(path, line)| format!("`{path}:{line}`"))
+            .map(|path| format!("`{path}`"))
             .collect::<Vec<_>>();
-        notes.push(format!(
-            "{} with syntax gaps: {}",
-            gaps.recovered.len(),
-            files.join(", ")
-        ));
+        notes.push(format!("{count} with {issue} gaps: {}", files.join(", ")));
     }
     if notes.is_empty() {
-        return String::new();
+        return (String::new(), false);
     }
-    let more = !all && (gaps.skipped.len() > max || gaps.recovered.len() > max);
-    let hint = if more {
-        " Use --limit 0 for all gaps."
-    } else {
-        ""
-    };
-    format!(
-        "**Partial**: {}. Results may be incomplete.{hint}\n",
-        notes.join("; ")
+    (
+        format!(
+            "**Partial**: {}. Results may be incomplete.",
+            notes.join("; ")
+        ),
+        clipped,
     )
 }
 
@@ -554,6 +575,7 @@ fn main() -> Result<()> {
             explain: Some(args),
             ..
         } => Some(args[0].as_str()),
+        Commands::Similar { draft, .. } => draft.as_deref(),
         _ => None,
     };
     let target = match resolve_target_root(&base_root, &cli.paths, target_file) {
@@ -754,6 +776,9 @@ fn main() -> Result<()> {
             );
         }
         Commands::Similar {
+            reuse,
+            uses,
+            draft: _,
             lang,
             no_docs,
             no_tests,
@@ -769,14 +794,6 @@ fn main() -> Result<()> {
             // elsewhere, while still admitting vendored/third_party files explicitly selected by --path.
             let files = discover_files_with_focus(&root, &extra_ignores, Some(&resolved_paths))?;
             let t_walk = t0.elapsed();
-            let (ir_sigs, mut gaps) = CodeGraph::load_ir_query(
-                &root,
-                &files,
-                !cli.no_cache,
-                strict_literals,
-                &cfg.markdown,
-            )?;
-            let t_load = t0.elapsed();
             let langs = lang.map(|l| {
                 l.split(',')
                     .filter_map(Language::parse)
@@ -787,13 +804,33 @@ fn main() -> Result<()> {
                 min_nodes,
                 cross_lang,
                 strict_literals,
-                limit,
+                limit: limit.unwrap_or(if reuse { 8 } else { 100 }),
                 langs,
                 include_docs: !no_docs,
                 include_tests: !no_tests,
                 path_filter: resolved_paths.glob,
                 focus_paths: resolved_paths.exact,
             };
+            if reuse {
+                let display = reuse::Display {
+                    root: &root,
+                    paths: &target.paths,
+                    draft: target.file_path.as_deref(),
+                    uses: &uses,
+                    format: fmt,
+                    cache: !cli.no_cache,
+                    expand: &expand_command(&normalized_args),
+                };
+                return display.run(files, opts, &cfg);
+            }
+            let (ir_sigs, mut gaps) = CodeGraph::load_ir_query(
+                &root,
+                &files,
+                !cli.no_cache,
+                strict_literals,
+                &cfg.markdown,
+            )?;
+            let t_load = t0.elapsed();
             let pairs = find_similar_from_sig_cache(&ir_sigs, &opts, test_paths.as_ref());
             if prof {
                 let t_sim = t0.elapsed() - t_load;

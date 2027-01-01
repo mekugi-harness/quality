@@ -1857,7 +1857,7 @@ fn extract_interface_members(node: Node<'_>, src: &str) -> (Vec<String>, Vec<Str
     (methods, embeds)
 }
 
-fn is_go_builtin_type(target: &str) -> bool {
+pub(super) fn is_go_builtin_type(target: &str) -> bool {
     matches!(
         target,
         "string"

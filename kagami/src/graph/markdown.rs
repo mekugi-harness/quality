@@ -5,7 +5,7 @@ use crate::model::{
 };
 use globset::{GlobBuilder, GlobSet};
 use rustc_hash::FxHashSet;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 const ROOT_DOC_NAMES: &[&str] = &[
@@ -383,8 +383,13 @@ pub(crate) fn resolve_markdown_graph_with_paths(
     let go_modules = if let Some(roots) = module_roots {
         roots
     } else {
-        discovered =
-            discover_go_modules(path_check, extracts, &mut watched_paths, &mut seen_watched);
+        discovered = discover_go_modules(
+            path_check,
+            extracts,
+            &mut watched_paths,
+            &mut seen_watched,
+            &mut BTreeSet::new(),
+        );
         &discovered
     };
 
@@ -1194,6 +1199,7 @@ pub(super) fn discover_go_modules(
     extracts: &[FileExtract],
     watched: &mut Vec<(String, bool)>,
     seen_watched: &mut HashSet<String>,
+    incomplete: &mut BTreeSet<String>,
 ) -> Vec<(String, String)> {
     if !path_check.has_backend() {
         return Vec::new();
@@ -1223,6 +1229,8 @@ pub(super) fn discover_go_modules(
                 && let Some(mod_path) = parse_go_mod_module_path(&content)
             {
                 modules.push((dir.clone(), mod_path));
+            } else if path_check.is_file_and_watch(&rel_mod, watched, seen_watched) {
+                incomplete.insert(rel_mod);
             }
             if dir.is_empty() {
                 break;
@@ -1238,7 +1246,7 @@ pub(super) fn discover_go_modules(
     modules
 }
 
-fn parse_go_mod_module_path(content: &str) -> Option<String> {
+pub(super) fn parse_go_mod_module_path(content: &str) -> Option<String> {
     for line in content.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("module")

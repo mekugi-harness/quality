@@ -884,94 +884,39 @@ fn d(x: T) {x.entry();}
 }
 
 #[test]
-fn module_qualified_macro_types_follow_the_import_and_reexport() {
-    let dir = project(&[
-        ("src/lib.rs", "mod wire; mod routes;"),
-        ("src/wire/mod.rs", "pub mod v2;"),
-        ("src/wire/v2/mod.rs", "mod api;\npub use api::*;"),
-        (
-            "src/wire/v2/api.rs",
-            "pub struct Request;\npub struct Response;",
-        ),
-        ("src/other.rs", "pub struct Request;"),
-        (
-            "src/routes.rs",
-            r#"use crate::wire::v2;
-use external::v2 as external;
-declare! {
-    Send => {
-        params: v2::Request,
-        returns: v2::Response,
-    }
-    Forward => { params: external::Request, }
-}
-events! {
-    Changed(v2::Response)
-}"#,
-        ),
-    ]);
-    let report = json(
-        dir.path(),
-        &[
-            "blast-radius",
-            "src/wire/v2/api.rs",
-            "--direction",
-            "callers",
-        ],
-    );
-    assert_eq!(report["total_impacted"], 2, "{report}");
-    let sites = report["consumers"].as_array().unwrap();
-    assert_eq!(sites.len(), 3, "{report}");
-    for (symbol, line) in [("Request", 5), ("Response", 6), ("Response", 11)] {
-        assert!(
-            sites.iter().any(|site| {
-                site["target"] == symbol
-                    && site["relation"] == "type"
-                    && site["lines"] == serde_json::json!([line])
-            }),
-            "{sites:?}"
-        );
-    }
-}
-
-#[test]
-fn new_accepts_go_expressions_without_swallowing_nested_or_later_calls() {
-    let dir = project(&[
-        ("lib.go", "package view\nfunc size() int { return 1 }"),
-        (
-            "panel.go",
-            r#"package view
-type Panel struct {}
-func draw() {
-    _ = new(Panel)
-    _ = new(max(0, size()-1))
-    _ = new ("panel")
-    _ = new(Panel{})
-}
-func update() { _ = size() }
-"#,
-        ),
-    ]);
-    let report = json(dir.path(), &["blast-radius", "lib.go", "size"]);
-    let consumers = report["consumers"].as_array().unwrap();
-    assert_eq!(consumers.len(), 2, "{report}");
-    for (name, line) in [("draw", 5), ("update", 9)] {
-        assert!(
-            consumers.iter().any(|s| s["owner"]["symbol"] == name
-                && s["lines"] == serde_json::json!([line])
-                && s["relation"] == "call"),
-            "{report}"
-        );
-    }
-    let ty = json(dir.path(), &["blast-radius", "panel.go", "Panel"]);
+fn typed_standard_receivers_exclude_unrelated_methods_but_keep_extensions() {
+    let dir = project(&[(
+        "lib.rs",
+        r#"struct Buffer;
+impl Buffer { fn len(&self) -> usize { 0 } }
+fn borrowed(text: &str) { text.len(); }
+fn owned(text: String) { text.len(); }
+fn bytes(data: Vec<u8>) { data.len(); }
+fn slice(data: &[u8]) { data.len(); }
+fn actual(b: Buffer) { b.len(); }
+fn unknown<T>(other: T) { other.len(); }
+trait Extra { fn size(&self); }
+impl Extra for String { fn size(&self) {} }
+fn uses_ext(text: &String) { text.size(); }"#,
+    )]);
+    let view = json(dir.path(), &["blast-radius", "lib.rs", "Buffer::len"]);
+    let sites = view["consumers"].as_array().unwrap();
+    assert_eq!(sites.len(), 2, "{view}");
+    assert_eq!(sites[0]["owner"]["symbol"], "actual");
+    assert_eq!(sites[1]["owner"]["symbol"], "unknown");
+    assert_eq!(sites[1]["confidence"], "heuristic");
+    let route = json(dir.path(), &["blast-radius", "lib.rs", "Extra"]);
+    assert_eq!(route["consumers"][0]["owner"]["symbol"], "uses_ext");
+    assert_eq!(route["consumers"][0]["relation"], "dispatch");
+    assert_eq!(route["consumers"][0]["confidence"], "heuristic");
+    let ext = json(dir.path(), &["blast-radius", "lib.rs", "String::size"]);
     assert!(
-        ty["consumers"]
+        ext["impacts"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|site| site["owner"]["symbol"] == "draw"
-                && site["lines"] == serde_json::json!([4, 7])),
-        "{ty}"
+            .any(|i| i["symbol"] == "uses_ext"),
+        "{ext}"
     );
 }
 
@@ -1022,6 +967,128 @@ fn checked(x: crate::models::First) { let _ = x.data; }"#,
         &["blast-radius", "src/models.rs", "Second::data"],
     );
     assert_eq!(one["consumers"].as_array().unwrap().len(), 1, "{one}");
+}
+
+#[test]
+fn ranges_do_not_keep_same_named_fields_live() {
+    let dir = project(&[(
+        "main.rs",
+        r#"struct Window { start: u32, end: u32 }
+fn read(r: std::ops::Range<u32>, w: Window) -> u32 { r.start + r.end + w.start }
+fn main() { read(0..1, Window { start: 0, end: 1 }); }"#,
+    )]);
+    let seen = json(dir.path(), &["blast-radius", "main.rs", "Window::start"]);
+    assert_eq!(seen["consumers"][0]["confidence"], "resolved");
+    let not_seen = json(dir.path(), &["blast-radius", "main.rs", "Window::end"]);
+    assert_eq!(not_seen["consumers"], serde_json::json!([]));
+    let detail = json(dir.path(), &["dead", "--explain", "main.rs", "Window::end"]);
+    assert_eq!(detail["status"], "dead");
+}
+
+#[test]
+fn enumerating_a_pair_resolves_both_entries_not_the_index() {
+    let dir = project(&[(
+        "lib.rs",
+        r#"struct Key;
+struct Value;
+impl Key { fn to_string(&self) -> String { todo!() } }
+impl Value { fn to_string(&self) -> String { todo!() } }
+fn collect(pairs: Vec<(Key, Value)>) {
+    for (i, (key, value)) in pairs.iter().enumerate() {
+        i.to_string();
+        key.to_string();
+        value.to_string();
+    }
+}"#,
+    )]);
+    for (target, line) in [("Key::to_string", 8), ("Value::to_string", 9)] {
+        let view = json(dir.path(), &["blast-radius", "lib.rs", target]);
+        let sites = view["consumers"].as_array().unwrap();
+        assert_eq!(sites.len(), 1, "{sites:?}");
+        assert_eq!(sites[0]["lines"], serde_json::json!([line]), "{sites:?}");
+        assert_eq!(sites[0]["confidence"], "resolved");
+    }
+}
+
+#[test]
+fn chained_receivers_keep_the_declared_type_at_each_step() {
+    let dir = project(&[
+        (
+            "src/lib.rs",
+            r#"mod data;
+use crate::data::{Info, Label};
+struct Page { info: Info }
+impl Page {
+    fn title(&self) -> &String { &self.info.title }
+    fn local(&self) -> &Label { &self.info.label }
+    fn strings(&self) {
+        self.info.title.as_str();
+        self.title().as_str();
+        self.info.titles.first().unwrap().as_str();
+        let text = Label::default().0;
+        text.as_str();
+    }
+    fn labels(&self) {
+        self.info.label.as_str();
+        self.local().as_str();
+        self.info.labels.first().unwrap().as_str();
+    }
+}
+fn unknown<T>(item: T) { item.as_str(); }"#,
+        ),
+        (
+            "src/data.rs",
+            r#"#[derive(Default)]
+pub struct Label(pub String);
+impl Label { pub fn as_str(&self) -> &str { &self.0 } }
+pub struct Info {
+    pub title: String,
+    pub titles: Vec<String>,
+    pub label: Label,
+    pub labels: Vec<Label>,
+}"#,
+        ),
+    ]);
+    let view = json(
+        dir.path(),
+        &["blast-radius", "src/data.rs", "Label::as_str"],
+    );
+    let sites = view["consumers"].as_array().unwrap();
+    assert_eq!(sites.len(), 2, "{sites:?}");
+    assert_eq!(sites[0]["owner"]["symbol"], "Page::labels");
+    assert_eq!(sites[0]["confidence"], "resolved");
+    assert_eq!(sites[0]["lines"], serde_json::json!([15, 16, 17]));
+    assert_eq!(sites[1]["owner"]["symbol"], "unknown");
+    assert_eq!(sites[1]["confidence"], "heuristic");
+}
+
+#[test]
+fn external_return_types_are_not_callers_but_unknown_results_remain_possible() {
+    let dir = project(&[(
+        "src/lib.rs",
+        r#"use std::path::PathBuf;
+pub struct Local;
+impl Local { pub fn ancestors(&self) {} }
+fn folder() -> Result<PathBuf> { todo!() }
+fn choose() -> Local { Local }
+fn known() { let root = folder()?; root.ancestors(); }
+fn real() { choose().ancestors(); }
+fn other() { unknown().ancestors(); }"#,
+    )]);
+    let view = json(
+        dir.path(),
+        &["blast-radius", "src/lib.rs", "Local::ancestors"],
+    );
+    let sites = view["consumers"].as_array().unwrap();
+    assert_eq!(sites.len(), 2, "{view}");
+    for (name, level) in [("real", "resolved"), ("other", "heuristic")] {
+        assert!(
+            sites
+                .iter()
+                .any(|s| s["owner"]["symbol"] == name && s["confidence"] == level),
+            "{view}"
+        );
+    }
 }
 
 #[test]
@@ -1225,6 +1292,282 @@ fn root() { store::Client::new(); }
     };
     assert_eq!(names(0), ["each", "root"], "{reports}");
     assert_eq!(names(1), ["either"], "{reports}");
+}
+
+#[test]
+fn inline_types_do_not_replace_the_prelude_in_other_modules() {
+    let dir = project(&[(
+        "src/lib.rs",
+        r#"mod custom {
+    pub struct String;
+    impl String {
+        pub fn len(&self) -> usize { 1 }
+        pub fn new() -> Self { Self }
+    }
+    fn local(item: String) { item.len(); String::new(); }
+}
+mod nearby {
+    use super::custom::String;
+    fn matched(item: String) { item.len(); String::new(); }
+}
+mod other { fn normal(s: String) { s.len(); String::new(); } }
+fn text(s: String) { s.len(); String::new(); }
+fn reference(a: custom::String) { a.len(); custom::String::new(); }
+"#,
+    )]);
+    let reports = json(
+        dir.path(),
+        &[
+            "blast-radius",
+            "--direction",
+            "callers",
+            "--target",
+            "src/lib.rs",
+            "String::len",
+            "--target",
+            "src/lib.rs",
+            "String::new",
+        ],
+    );
+    for report in reports.as_array().unwrap() {
+        let calls = report["consumers"].as_array().unwrap();
+        let mut names: Vec<_> = calls
+            .iter()
+            .map(|c| c["owner"]["symbol"].as_str().unwrap())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["local", "matched", "reference"], "{report}");
+        assert!(
+            calls.iter().all(|c| c["confidence"] == "resolved"),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn a_local_type_can_shadow_a_standard_type_but_cannot_replace_its_import() {
+    let dir = project(&[
+        ("src/lib.rs", "mod local; mod elsewhere;"),
+        (
+            "src/local.rs",
+            r#"pub struct PathBuf;
+impl PathBuf { pub fn ancestors(&self) {} }
+fn make() -> PathBuf { PathBuf }
+fn local() { make().ancestors(); }"#,
+        ),
+        (
+            "src/elsewhere.rs",
+            r#"use std::path::PathBuf;
+fn imported(p: &PathBuf) { p.ancestors(); }
+fn qualified(p: &std::path::PathBuf) { p.ancestors(); }"#,
+        ),
+    ]);
+    let view = json(
+        dir.path(),
+        &["blast-radius", "src/local.rs", "PathBuf::ancestors"],
+    );
+    let sites = view["consumers"].as_array().unwrap();
+    assert_eq!(sites.len(), 1, "{view}");
+    assert_eq!(sites[0]["owner"]["symbol"], "local");
+    assert_eq!(sites[0]["confidence"], "resolved");
+}
+
+#[test]
+fn an_external_import_or_qualified_path_never_resolves_to_an_unrelated_client() {
+    let dir = project(&[
+        (
+            "src/lib.rs",
+            "pub mod local { pub struct Client;\nimpl Client { pub fn new() -> Self { Self }\npub fn get(&self) {} } }\nmod io;",
+        ),
+        (
+            "src/io.rs",
+            r#"use redis::Client;
+use redis::Client as Remote;
+use redis as redis_api;
+fn named(c: &Client) { c.get(); }
+fn renamed(c: &Remote) { c.get(); }
+fn qualified(c: &redis::Client) { c.get(); }
+fn path_alias(c: &redis_api::Client) { c.get(); }
+fn local(c: &crate::local::Client) { c.get(); }
+fn maker() { Client::new().get(); }
+fn inner() { redis::Client::new().get(); }
+fn make_local() { crate::local::Client::new().get(); }
+"#,
+        ),
+    ]);
+    let reports = json(
+        dir.path(),
+        &[
+            "blast-radius",
+            "--direction",
+            "callers",
+            "--target",
+            "src/lib.rs",
+            "Client::get",
+            "--target",
+            "src/lib.rs",
+            "Client::new",
+            "--target",
+            "src/lib.rs",
+            "Client",
+        ],
+    );
+    for (i, expected) in [
+        (0, &["local", "make_local"][..]),
+        (1, &["make_local"][..]),
+        (2, &["local", "make_local"][..]),
+    ] {
+        let sites = reports[i]["consumers"].as_array().unwrap();
+        let mut names: Vec<_> = sites
+            .iter()
+            .filter(|s| s["owner"]["file"] == "src/io.rs")
+            .map(|s| s["owner"]["symbol"].as_str().unwrap())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, expected, "{}", reports[i]);
+    }
+}
+
+#[test]
+fn exported_method_on_crate_local_type_is_not_a_cross_crate_guess() {
+    let dir = project(&[
+        (
+            "lib/Cargo.toml",
+            "[package]\nname='library'\nversion='0.1.0'",
+        ),
+        (
+            "lib/src/lib.rs",
+            "pub mod feature;\nfn consume(x: T){ x.enter(); }",
+        ),
+        (
+            "lib/src/feature.rs",
+            "pub(super) struct Local;\nimpl Local { pub fn enter(&self){} }",
+        ),
+        (
+            "bin/Cargo.toml",
+            "[package]\nname='consumer'\nversion='0.1.0'",
+        ),
+        ("bin/src/main.rs", "fn foreign(x: T){ x.enter(); }"),
+    ]);
+    let view = json(
+        dir.path(),
+        &["blast-radius", "lib/src/feature.rs", "Local::enter"],
+    );
+    let sites = view["consumers"].as_array().unwrap();
+    assert_eq!(sites.len(), 1, "{view}");
+    assert_eq!(sites[0]["owner"]["symbol"], "consume", "{view}");
+    assert_eq!(sites[0]["confidence"], "heuristic");
+}
+
+#[test]
+fn private_method_guesses_respect_external_mod_boundaries() {
+    let dir = project(&[
+        ("lib.rs", "mod feature;\nmod sibling;"),
+        (
+            "feature.rs",
+            "struct Local; impl Local { fn entry(&self){} }\n#[cfg(test)] mod tests;",
+        ),
+        ("feature/tests.rs", "fn inside(x: T) { x.entry(); }"),
+        ("sibling.rs", "fn unrelated(x: T) { x.entry(); }"),
+    ]);
+    let view = json(dir.path(), &["blast-radius", "feature.rs", "Local::entry"]);
+    let sites = view["consumers"].as_array().unwrap();
+    assert_eq!(sites.len(), 1, "{view}");
+    assert_eq!(sites[0]["owner"]["symbol"], "inside");
+    assert_eq!(view["unresolved"], serde_json::json!([]));
+    assert_eq!(sites[0]["confidence"], "heuristic");
+}
+
+#[test]
+fn module_qualified_macro_types_follow_the_import_and_reexport() {
+    let dir = project(&[
+        ("src/lib.rs", "mod wire; mod routes;"),
+        ("src/wire/mod.rs", "pub mod v2;"),
+        ("src/wire/v2/mod.rs", "mod api;\npub use api::*;"),
+        (
+            "src/wire/v2/api.rs",
+            "pub struct Request;\npub struct Response;",
+        ),
+        ("src/other.rs", "pub struct Request;"),
+        (
+            "src/routes.rs",
+            r#"use crate::wire::v2;
+use external::v2 as external;
+declare! {
+    Send => {
+        params: v2::Request,
+        returns: v2::Response,
+    }
+    Forward => { params: external::Request, }
+}
+events! {
+    Changed(v2::Response)
+}"#,
+        ),
+    ]);
+    let report = json(
+        dir.path(),
+        &[
+            "blast-radius",
+            "src/wire/v2/api.rs",
+            "--direction",
+            "callers",
+        ],
+    );
+    assert_eq!(report["total_impacted"], 2, "{report}");
+    let sites = report["consumers"].as_array().unwrap();
+    assert_eq!(sites.len(), 3, "{report}");
+    for (symbol, line) in [("Request", 5), ("Response", 6), ("Response", 11)] {
+        assert!(
+            sites.iter().any(|site| {
+                site["target"] == symbol
+                    && site["relation"] == "type"
+                    && site["lines"] == serde_json::json!([line])
+            }),
+            "{sites:?}"
+        );
+    }
+}
+
+#[test]
+fn new_accepts_go_expressions_without_swallowing_nested_or_later_calls() {
+    let dir = project(&[
+        ("lib.go", "package view\nfunc size() int { return 1 }"),
+        (
+            "panel.go",
+            r#"package view
+type Panel struct {}
+func draw() {
+    _ = new(Panel)
+    _ = new(max(0, size()-1))
+    _ = new ("panel")
+    _ = new(Panel{})
+}
+func update() { _ = size() }
+"#,
+        ),
+    ]);
+    let report = json(dir.path(), &["blast-radius", "lib.go", "size"]);
+    let consumers = report["consumers"].as_array().unwrap();
+    assert_eq!(consumers.len(), 2, "{report}");
+    for (name, line) in [("draw", 5), ("update", 9)] {
+        assert!(
+            consumers.iter().any(|s| s["owner"]["symbol"] == name
+                && s["lines"] == serde_json::json!([line])
+                && s["relation"] == "call"),
+            "{report}"
+        );
+    }
+    let ty = json(dir.path(), &["blast-radius", "panel.go", "Panel"]);
+    assert!(
+        ty["consumers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|site| site["owner"]["symbol"] == "draw"
+                && site["lines"] == serde_json::json!([4, 7])),
+        "{ty}"
+    );
 }
 
 #[test]

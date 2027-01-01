@@ -110,7 +110,7 @@ pub(super) fn export_name(name: &str) -> &str {
     if name == "default" { "<default>" } else { name }
 }
 
-fn has_child_kind(node: Node<'_>, kind: &str) -> bool {
+pub(super) fn has_child_kind(node: Node<'_>, kind: &str) -> bool {
     let mut c = node.walk();
     node.children(&mut c).any(|ch| ch.kind() == kind)
 }
@@ -2278,6 +2278,13 @@ fn walk_ts_nodes(
                                 let qname = format!("{}.{}", cls, m);
                                 let mspan = node_span(member, line_offset);
                                 let mid = make_symbol_id(rel_path, &qname, mspan.start_line);
+                                let restricted = m.starts_with('#') || {
+                                    let mut cursor = member.walk();
+                                    member.children(&mut cursor).any(|c| {
+                                        c.kind() == "accessibility_modifier"
+                                            && matches!(node_text(c, src), "private" | "protected")
+                                    })
+                                };
                                 symbols.push(Symbol {
                                     id: mid.clone(),
                                     name: m.clone(),
@@ -2286,7 +2293,11 @@ fn walk_ts_nodes(
                                     lang,
                                     file: rel_path.to_string(),
                                     span: mspan,
-                                    visibility: Visibility::Public,
+                                    visibility: if restricted {
+                                        Visibility::Private
+                                    } else {
+                                        Visibility::Public
+                                    },
                                     is_test: is_test_file,
                                     is_entrypoint: m == "constructor"
                                         || (is_worklet

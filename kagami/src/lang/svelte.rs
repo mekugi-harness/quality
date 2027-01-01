@@ -5,11 +5,11 @@ use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-struct ScriptBlock {
-    body_start: usize,
-    body_end: usize,
-    line_offset: usize,
-    is_module: bool,
+pub(super) struct ScriptBlock {
+    pub(super) body_start: usize,
+    pub(super) body_end: usize,
+    pub(super) line_offset: usize,
+    pub(super) is_module: bool,
 }
 
 pub fn extract(rel_path: &str, src: &str, blake3_hex: String) -> Result<FileExtract> {
@@ -247,13 +247,13 @@ pub(super) fn extract_with_recovery(
 }
 
 #[derive(Default)]
-struct Blocks {
-    scripts: Vec<ScriptBlock>,
-    skip: Vec<(usize, usize)>,
-    unclosed: Option<usize>,
+pub(super) struct Blocks {
+    pub(super) scripts: Vec<ScriptBlock>,
+    pub(super) skip: Vec<(usize, usize)>,
+    pub(super) unclosed: Option<usize>,
 }
 
-fn component_blocks(src: &str) -> Blocks {
+pub(super) fn component_blocks(src: &str) -> Blocks {
     let mut blocks = Blocks::default();
     let mut pos = 0;
     while let Some(offset) = src[pos..].find(['<', '{']) {

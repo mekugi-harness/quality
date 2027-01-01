@@ -245,7 +245,11 @@ pub fn render_similar(pairs: &[SimilarPair], fmt: Format) -> Result<String> {
         Format::Json => Ok(serde_json::to_string_pretty(pairs)?),
         Format::Md => {
             let mut out = String::new();
-            out.push_str(&format!("## Similar Functions ({} pairs)\n\n", pairs.len()));
+            let unit = if pairs.len() == 1 { "pair" } else { "pairs" };
+            out.push_str(&format!(
+                "## Similar Functions ({} {unit})\n\n",
+                pairs.len()
+            ));
             if pairs.is_empty() {
                 out.push_str("_No similar pairs found above threshold._\n");
                 return Ok(out);

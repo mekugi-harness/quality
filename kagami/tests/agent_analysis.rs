@@ -10,6 +10,8 @@ use tempfile::TempDir;
 mod dead;
 #[path = "agent_analysis/impact.rs"]
 mod impact;
+#[path = "agent_analysis/reuse.rs"]
+mod reuse;
 
 fn project(files: &[(&str, &str)]) -> TempDir {
     let dir = TempDir::new().unwrap();

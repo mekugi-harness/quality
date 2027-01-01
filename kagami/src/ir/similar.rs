@@ -996,7 +996,7 @@ fn compute_ir_exact_hash(node: &IrNode) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-fn hash_len_str(hasher: &mut blake3::Hasher, s: &str) {
+pub(crate) fn hash_len_str(hasher: &mut blake3::Hasher, s: &str) {
     hasher.update(&(s.len() as u64).to_le_bytes());
     hasher.update(s.as_bytes());
 }

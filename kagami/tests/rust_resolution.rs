@@ -23,19 +23,23 @@ fn ambiguous_reads_preserve_edges_and_query_results() {
 struct B { start: u32, end: u32 }
 #[cfg(test)]
 struct Test { start: u32 }
-fn typed_first(a: A, r: std::ops::Range<u32>) {
+fn typed_first(a: A, r: <Projection as Data>::Range) {
     let _ = a.start;
     let _ = r.start;
 }
-fn fallback_first(a: A, r: std::ops::Range<u32>) {
+fn fallback_first(a: A, r: <Projection as Data>::Range) {
     let _ = r.start;
     let _ = a.start;
     let _ = r.start;
 }
-fn unreachable(r: std::ops::Range<u32>) { let _ = r.end; }
+fn unreachable(r: <Projection as Data>::Range) { let _ = r.end; }
 #[test]
 fn test_reader() { let _ = (0..1).start; }
-fn main() { typed_first(A { start: 0, end: 1 }, 0..1); }
+fn main() { typed_first(A { start: 0, end: 1 }, B { start: 0, end: 1 }); }
+// An associated type that needs trait projection remains ambiguous.
+trait Data { type Range; }
+struct Projection;
+impl Data for Projection { type Range = B; }
 "#,
     )
     .unwrap();

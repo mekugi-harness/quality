@@ -10,11 +10,44 @@ use crate::model::{
     TraitImplInfo, Visibility,
 };
 use anyhow::Result;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Parser};
 
+// Keep exact restrictions with the declaration they came from. These
+// facts are needed only for a reuse query, not the public FileExtract.
+#[derive(Default)]
+pub(crate) struct RustPaths {
+    pub modules: Vec<(Binding, Option<RustModPath>)>,
+    pub exports: Vec<Binding>,
+    pub item_limits: HashMap<String, String>,
+}
+
+#[derive(Clone)]
+pub(crate) enum Exposure {
+    Public,
+    Restricted(String),
+    Private,
+}
+
+pub(crate) struct Binding {
+    pub scope: String,
+    pub target: String,
+    pub exposure: Exposure,
+    pub test_only: bool,
+}
+
+#[derive(Default)]
+enum RustPass<'a> {
+    #[default]
+    Full,
+    Modules,
+    Access(&'a mut RustPaths),
+}
+
+#[derive(Default)]
 struct RustExtractCtx<'a> {
-    modules_only: bool,
+    pass: RustPass<'a>,
     src: &'a str,
     rel_path: &'a str,
     pkg: &'a str,
@@ -194,36 +227,21 @@ pub(super) fn extract_items(
     let pkg = rel_path.split('/').take(2).collect::<Vec<_>>().join("/");
 
     let mut ctx = RustExtractCtx {
-        modules_only,
+        pass: if modules_only {
+            RustPass::Modules
+        } else {
+            RustPass::Full
+        },
         src,
         rel_path,
         pkg: &pkg,
-        imports: Vec::new(),
-        symbols: Vec::new(),
         includes: if modules_only {
             Vec::new()
         } else {
             extract_rust_includes(tree.root_node(), src)
         },
-        refs: Vec::new(),
-        bridges: Vec::new(),
-        ir_funcs: Vec::new(),
-        interface_methods: HashMap::new(),
-        embedded_types: HashMap::new(),
-        struct_fields: HashMap::new(),
-        func_return_types: HashMap::new(),
-        func_callback_params: HashMap::new(),
-        trait_impls: Vec::new(),
-        impl_macros: Vec::new(),
-        cfg_gated_symbols: HashMap::new(),
-        type_aliases: HashMap::new(),
-        rust_uses: Vec::new(),
-        rust_mod_paths: Vec::new(),
-        rust_macro_defs: HashMap::new(),
-        rust_top_level_macros: Vec::new(),
-        symbol_mod_scopes: HashMap::new(),
-        mod_dir_scopes: Vec::new(),
         control,
+        ..Default::default()
     };
 
     let mut top_methods = Vec::new();
@@ -292,6 +310,27 @@ pub(super) fn extract_items(
         doc_units: Vec::new(),
         md_imports,
     })
+}
+
+pub(super) fn access_paths(root: Node<'_>, src: &str, ext: &FileExtract) -> RustPaths {
+    let mut paths = RustPaths::default();
+    let mut ctx = RustExtractCtx {
+        pass: RustPass::Access(&mut paths),
+        src,
+        rel_path: &ext.file,
+        ..Default::default()
+    };
+    walk_rust_items(
+        root,
+        &mut ctx,
+        None,
+        "",
+        ext.is_test_file,
+        false,
+        false,
+        &mut vec![],
+    );
+    paths
 }
 
 fn extract_rust_includes(root: Node<'_>, src: &str) -> Vec<(usize, MarkdownImportRef)> {
@@ -1408,7 +1447,7 @@ fn walk_rust_items(
         let attrs = std::mem::take(&mut pending_attrs);
         // Module propagation needs external declarations and production
         // entrypoints, not call edges, field types or function body IR.
-        if ctx.modules_only
+        if matches!(ctx.pass, RustPass::Modules)
             && child.kind() != "mod_item"
             && !(child.kind() == "function_item"
                 && child
@@ -1418,10 +1457,29 @@ fn walk_rust_items(
         {
             continue;
         }
+        let has_test_attr = attrs.iter().any(|&a| attr_is_test(node_text(a, ctx.src)));
+        if let RustPass::Access(paths) = &mut ctx.pass {
+            match child.kind() {
+                "mod_item" | "use_declaration" => {}
+                "struct_item" | "enum_item" | "type_item" => {
+                    if let Exposure::Restricted(path) = exposure(child, ctx.src)
+                        && let Some(name) = child.child_by_field_name("name")
+                    {
+                        let id = make_symbol_id(
+                            ctx.rel_path,
+                            node_text(name, ctx.src),
+                            child.start_position().row + 1,
+                        );
+                        paths.item_limits.insert(id, path);
+                    }
+                    continue;
+                }
+                _ => continue,
+            }
+        }
         let has_runnable_test_attr = attrs
             .iter()
             .any(|&a| attr_is_runnable_test(node_text(a, ctx.src)));
-        let has_test_attr = attrs.iter().any(|&a| attr_is_test(node_text(a, ctx.src)));
         let has_cfg_attr = attrs
             .iter()
             .any(|&a| attr_is_non_test_cfg(node_text(a, ctx.src)));
@@ -1456,8 +1514,12 @@ fn walk_rust_items(
 
         match child.kind() {
             "use_declaration" => {
-                ctx.imports.push(node_text(child, ctx.src).to_string());
                 let is_pub = rust_visibility(child, ctx.src) != Visibility::Private;
+                if !matches!(ctx.pass, RustPass::Access(_)) {
+                    ctx.imports.push(node_text(child, ctx.src).to_string());
+                } else if !is_pub {
+                    continue;
+                }
                 let is_test = in_test_mod || has_test_attr;
                 if let Some(arg) = child.child_by_field_name("argument") {
                     extract_rust_use_items(
@@ -1469,6 +1531,21 @@ fn walk_rust_items(
                         is_test,
                         &mut ctx.rust_uses,
                     );
+                    if let RustPass::Access(paths) = &mut ctx.pass {
+                        let limit = exposure(child, ctx.src);
+                        paths
+                            .exports
+                            .extend(ctx.rust_uses.drain(..).map(|item| Binding {
+                                scope: item.mod_scope,
+                                test_only: item.is_test,
+                                target: if item.local_name == "*" {
+                                    format!("{}::*", item.target_path)
+                                } else {
+                                    item.target_path
+                                },
+                                exposure: limit.clone(),
+                            }));
+                    }
                 }
             }
             "mod_item" => {
@@ -1485,7 +1562,16 @@ fn walk_rust_items(
                 } else {
                     format!("{}::{}", mod_path, mod_name)
                 };
+                let binding = |test_only| Binding {
+                    test_only,
+                    scope: mod_path.to_owned(),
+                    target: mod_name.to_owned(),
+                    exposure: exposure(child, ctx.src),
+                };
                 if let Some(body) = child.child_by_field_name("body") {
+                    if let RustPass::Access(paths) = &mut ctx.pass {
+                        paths.modules.push((binding(sub_test), None));
+                    }
                     let prev_dir_scopes = ctx.mod_dir_scopes.clone();
                     let mut active_paths: Vec<(String, bool)> = Vec::new();
                     let mut cond_preds: Vec<String> = Vec::new();
@@ -1590,6 +1676,11 @@ fn walk_rust_items(
                                     is_test: mod_is_test,
                                 });
                             }
+                        }
+                    }
+                    if let RustPass::Access(paths) = &mut ctx.pass {
+                        for path in ctx.rust_mod_paths.drain(..) {
+                            paths.modules.push((binding(path.is_test), Some(path)));
                         }
                     }
                 }
@@ -1941,7 +2032,7 @@ fn walk_rust_items(
                         package_or_module: ctx.pkg.to_string(),
                     });
 
-                    if ctx.modules_only {
+                    if matches!(ctx.pass, RustPass::Modules) {
                         continue;
                     }
                     if let Some(ty) = impl_type
@@ -2662,26 +2753,38 @@ fn extract_rust_trait_methods(
     methods
 }
 
-fn rust_visibility(node: Node<'_>, src: &str) -> Visibility {
+// Parse restriction paths here, not from a formatted display signature.
+// The visibility node's named child omits the `in` token and whitespace.
+pub(super) fn exposure(node: Node<'_>, src: &str) -> Exposure {
     let mut c = node.walk();
-    for ch in node.children(&mut c) {
-        if ch.kind() == "visibility_modifier" {
-            let txt = node_text(ch, src).trim();
-            if txt == "pub" {
-                return Visibility::Public;
-            }
-            if let Some(rest) = txt.strip_prefix("pub") {
-                let rest = rest.trim();
-                if let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
-                    if inner.trim() == "self" {
-                        return Visibility::Private;
-                    }
-                    return Visibility::Internal;
-                }
-            }
-        }
+    let Some(modifier) = node
+        .children(&mut c)
+        .find(|n| n.kind() == "visibility_modifier")
+    else {
+        return Exposure::Private;
+    };
+    if node_text(modifier, src) == "pub" {
+        return Exposure::Public;
     }
-    Visibility::Private
+    let mut c = modifier.walk();
+    let Some(path) = modifier
+        .named_children(&mut c)
+        .find(|child| !child.is_extra())
+    else {
+        return Exposure::Private;
+    };
+    match node_text(path, src) {
+        "self" => Exposure::Private,
+        path => Exposure::Restricted(clean_rust_use_path(path)),
+    }
+}
+
+fn rust_visibility(node: Node<'_>, src: &str) -> Visibility {
+    match exposure(node, src) {
+        Exposure::Public => Visibility::Public,
+        Exposure::Private => Visibility::Private,
+        Exposure::Restricted(_) => Visibility::Internal,
+    }
 }
 
 fn min_visibility(a: Visibility, b: Visibility) -> Visibility {
@@ -2962,18 +3065,21 @@ fn bind_rust_pattern(
                     }
                 }
             }
-            let is_enumerate_elem = elems.len() == 2
-                && inferred_chain.as_ref().is_some_and(|v| {
-                    v.len() >= 2
-                        && matches!(v.last(), Some(ReceiverStep::Elem))
-                        && matches!(
-                            &v[v.len() - 2],
-                            ReceiverStep::MethodCall { name, .. } if name == "enumerate"
-                        )
-                });
-            if is_enumerate_elem {
+            let mut inferred_chain = inferred_chain;
+            if elems.len() == 2
+                && let Some(chain) = &mut inferred_chain
+                && matches!(
+                    chain.as_slice(),
+                    [.., ReceiverStep::MethodCall { name, .. }, ReceiverStep::Elem]
+                        if name == "enumerate"
+                )
+            {
+                // Consume the adapter once: in (i, (key, value)) the
+                // inner pattern destructures the original iterator item.
+                chain.remove(chain.len() - 2);
                 if let Some(first_pat) = elems[0].1 {
-                    bind_rust_pattern(first_pat, src, None, impl_type, env);
+                    let index = vec![ReceiverStep::Type("usize".to_string())];
+                    bind_rust_pattern(first_pat, src, Some(index), impl_type, env);
                 }
                 if let Some(second_pat) = elems[1].1 {
                     bind_rust_pattern(second_pat, src, inferred_chain, impl_type, env);
@@ -3137,34 +3243,10 @@ fn extract_rust_tuple_expr_chains(
     if out.is_empty() { None } else { Some(out) }
 }
 
-pub(crate) fn is_rust_builtin_type(t: &str) -> bool {
+pub(crate) fn is_rust_primitive(t: &str) -> bool {
     matches!(
         t,
-        "String"
-            | "Vec"
-            | "VecDeque"
-            | "Option"
-            | "Result"
-            | "Box"
-            | "Arc"
-            | "Rc"
-            | "Pin"
-            | "Mutex"
-            | "RwLock"
-            | "RefCell"
-            | "Cell"
-            | "OnceLock"
-            | "OnceCell"
-            | "LazyLock"
-            | "HashMap"
-            | "HashSet"
-            | "BTreeMap"
-            | "BTreeSet"
-            | "IndexMap"
-            | "IndexSet"
-            | "Cow"
-            | "Self"
-            | "usize"
+        "usize"
             | "isize"
             | "u8"
             | "u16"
@@ -3181,13 +3263,44 @@ pub(crate) fn is_rust_builtin_type(t: &str) -> bool {
             | "bool"
             | "char"
             | "str"
-            | "Path"
-            | "PathBuf"
-            | "Duration"
-            | "Instant"
-            | "Bytes"
-            | "PhantomData"
     )
+}
+
+pub(crate) fn is_rust_builtin_type(t: &str) -> bool {
+    is_rust_primitive(t)
+        || matches!(
+            t,
+            "String"
+                | "Vec"
+                | "VecDeque"
+                | "Option"
+                | "Result"
+                | "Box"
+                | "Arc"
+                | "Rc"
+                | "Pin"
+                | "Mutex"
+                | "RwLock"
+                | "RefCell"
+                | "Cell"
+                | "OnceLock"
+                | "OnceCell"
+                | "LazyLock"
+                | "HashMap"
+                | "HashSet"
+                | "BTreeMap"
+                | "BTreeSet"
+                | "IndexMap"
+                | "IndexSet"
+                | "Cow"
+                | "Self"
+                | "Path"
+                | "PathBuf"
+                | "Duration"
+                | "Instant"
+                | "Bytes"
+                | "PhantomData"
+        )
 }
 
 fn is_rust_keyword_or_literal(ident: &str) -> bool {
@@ -3490,8 +3603,13 @@ fn normalize_rust_type_text(raw: &str, impl_type: Option<&str>) -> String {
         return String::new();
     }
 
+    // Keep named receiver types even if their short name also occurs in
+    // std. The resolver needs the binding (not just the spelling) to
+    // exclude unrelated methods or to follow a local shadowing type.
+    if is_rust_primitive(short_base) {
+        return short_base.to_owned();
+    }
     if short_base.is_empty()
-        || is_rust_builtin_type(short_base)
         || !short_base
             .chars()
             .next()
@@ -3499,17 +3617,9 @@ fn normalize_rust_type_text(raw: &str, impl_type: Option<&str>) -> String {
     {
         return String::new();
     }
-    // Preserve module qualifier (e.g. `remote::Worker`) while dropping `crate`/`super`/`self`.
-    let segs: Vec<&str> = base
-        .split("::")
-        .map(str::trim)
-        .filter(|p| !p.is_empty() && !matches!(*p, "crate" | "super" | "self"))
-        .collect();
-    if segs.len() >= 2 {
-        segs.join("::")
-    } else {
-        short_base.to_string()
-    }
+    // Keep the root: crate::local::Client and local::Client can bind
+    // to different modules, just as they would in a use declaration.
+    clean_rust_use_path(base)
 }
 
 fn extract_rust_result_err_type(raw: &str, impl_type: Option<&str>) -> String {
@@ -4579,6 +4689,24 @@ fn walk_rust_condition(
         _ => {
             walk_rust_expr(cond, src, from_id, impl_type, env, refs, bridges);
         }
+    }
+}
+
+// Leading super segments climb through inline modules before leaving
+// the file. A remaining module prefix is still relative to this file.
+pub(crate) fn inline_import_path<'a>(mut scope: &str, mut path: &'a str) -> Cow<'a, str> {
+    let mut climbed = false;
+    while !scope.is_empty()
+        && let Some(rest) = path.strip_prefix("super::")
+    {
+        scope = scope.rsplit_once("::").map_or("", |(p, _)| p);
+        path = rest;
+        climbed = true;
+    }
+    if climbed && !scope.is_empty() {
+        Cow::Owned(format!("{scope}::{path}"))
+    } else {
+        Cow::Borrowed(path)
     }
 }
 
