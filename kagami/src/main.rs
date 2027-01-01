@@ -1,7 +1,8 @@
+mod blast;
 mod hook;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use kagami::config::{
     KagamiConfig, MultiRootError, load_allowlist, resolve_path_filters, resolve_target_root,
     shell_quote_arg,
@@ -11,7 +12,7 @@ use kagami::graph::dead::{DeadKinds, DeadOptions, DeadScope};
 use kagami::graph::{CodeGraph, QueryGraph};
 use kagami::ir::similar::{SimilarOptions, find_similar_from_sig_cache};
 use kagami::model::{Confidence, Language};
-use kagami::output::{Format, render_blast, render_dead, render_dead_explanation, render_similar};
+use kagami::output::{Format, render_dead, render_dead_explanation, render_similar};
 use kagami::walker::{discover_files, discover_files_with_filter, discover_files_with_focus};
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -148,9 +149,16 @@ enum Commands {
     /// Return a symbol, its references, and relationships across languages
     BlastRadius {
         /// File path relative to repo root
-        file_path: String,
+        #[arg(required_unless_present = "targets", conflicts_with = "targets")]
+        file_path: Option<String>,
         /// Symbol name (or Type.Method / Type::method; optional — defaults to <doc> for Markdown or file-level <file> for code)
         symbol: Option<String>,
+        /// Query multiple targets in the same index; repeat for each file or symbol
+        #[arg(long = "target", num_args = 1..=2, value_names = ["FILE", "SYMBOL"], action = clap::ArgAction::Append)]
+        targets: Vec<String>,
+        /// Display matching paths only, without restricting discovery
+        #[arg(long, num_args = 1.., action = clap::ArgAction::Append)]
+        focus: Vec<String>,
         /// Max traversal depth (0 = unbounded)
         #[arg(long, default_value_t = 3)]
         depth: usize,
@@ -169,8 +177,8 @@ enum Commands {
         /// Exclude Markdown documents and sections from results
         #[arg(long)]
         no_docs: bool,
-        /// Max rows in markdown output (0 = unlimited)
-        #[arg(long, default_value_t = 100)]
+        /// Max rows in the first view (0 = all rows and sites)
+        #[arg(long, default_value_t = 12)]
         limit: usize,
     },
     /// Return symbols with no reachable call site
@@ -422,9 +430,111 @@ fn build_multi_root_commands(
         .collect()
 }
 
+fn expand_command(args: &[OsString]) -> String {
+    let mut parts = vec!["kagami".to_owned()];
+    let mut args = args.iter().skip(1);
+    for arg in args.by_ref() {
+        let val = arg.to_string_lossy();
+        if val == "--" {
+            break;
+        }
+        parts.push(val.into_owned());
+    }
+    let mut ordered = vec![];
+    let mut head = parts.into_iter().peekable();
+    while let Some(value) = head.next() {
+        // A display focus can hide whole consumers. Expand those too,
+        // without removing an explicit --path index restriction.
+        if value == "--focus" {
+            while head.next_if(|arg| !arg.starts_with('-')).is_some() {}
+            continue;
+        }
+        if value.starts_with("--focus=") {
+            continue;
+        }
+        if value == "--limit" {
+            head.next();
+            continue;
+        }
+        if !value.starts_with("--limit=") {
+            ordered.push(shell_quote_arg(&value));
+        }
+    }
+    ordered.push("--limit 0".into());
+    let tail = args
+        .map(|a| shell_quote_arg(&a.to_string_lossy()))
+        .collect::<Vec<_>>();
+    if !tail.is_empty() {
+        ordered.push("--".into());
+        ordered.extend(tail);
+    }
+    ordered.join(" ")
+}
+
+/// Formats the same indexed limits for all snapshot commands. Raw
+/// similarity JSON is a published array, so its notice goes to stderr.
+fn source_coverage(gaps: &kagami::cache::SourceGaps, all: bool) -> String {
+    let mut notes = Vec::new();
+    let max = if all { usize::MAX } else { 1 };
+    if !gaps.skipped.is_empty() {
+        let files = gaps
+            .skipped
+            .iter()
+            .take(max)
+            .map(|path| format!("`{path}`"))
+            .collect::<Vec<_>>();
+        notes.push(format!(
+            "{} skipped: {}",
+            gaps.skipped.len(),
+            files.join(", ")
+        ));
+    }
+    if !gaps.recovered.is_empty() {
+        let files = gaps
+            .recovered
+            .iter()
+            .take(max)
+            .map(|(path, line)| format!("`{path}:{line}`"))
+            .collect::<Vec<_>>();
+        notes.push(format!(
+            "{} with syntax gaps: {}",
+            gaps.recovered.len(),
+            files.join(", ")
+        ));
+    }
+    if notes.is_empty() {
+        return String::new();
+    }
+    let more = !all && (gaps.skipped.len() > max || gaps.recovered.len() > max);
+    let hint = if more {
+        " Use --limit 0 for all gaps."
+    } else {
+        ""
+    };
+    format!(
+        "**Partial**: {}. Results may be incomplete.{hint}\n",
+        notes.join("; ")
+    )
+}
+
 fn main() -> Result<()> {
     let normalized_args = normalize_cli_args(std::env::args_os().collect());
-    let cli = Cli::parse_from(&normalized_args);
+    let mut matches = Cli::command().get_matches_from(&normalized_args);
+    // Clap flattens variadic repeated options into Vec<String> when deriving
+    // the CLI. Retain occurrence boundaries for file-only targets.
+    let mut batch: Vec<(String, String)> = matches
+        .subcommand_matches("blast-radius")
+        .and_then(|args| args.get_occurrences::<String>("targets"))
+        .into_iter()
+        .flatten()
+        .map(|mut pair| {
+            (
+                pair.next().unwrap().clone(),
+                pair.next().cloned().unwrap_or_default(),
+            )
+        })
+        .collect();
+    let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| e.exit());
     if let Commands::Hook { capture, wait } = cli.command {
         if let Err(err) = hook::run(capture, wait) {
             eprintln!("kagami hook: {err:#}");
@@ -436,7 +546,9 @@ fn main() -> Result<()> {
     }
     let base_root = cli.root.canonicalize().unwrap_or(cli.root.clone());
     let target_file = match &cli.command {
-        Commands::BlastRadius { file_path, .. } => Some(file_path.as_str()),
+        Commands::BlastRadius { file_path, .. } => file_path
+            .as_deref()
+            .or_else(|| batch.first().map(|t| t.0.as_str())),
         Commands::Dead {
             explain: Some(args),
             ..
@@ -455,6 +567,19 @@ fn main() -> Result<()> {
         }
     };
     let root = target.root;
+    for (file, _) in &mut batch {
+        let selected = resolve_target_root(&base_root, &cli.paths, Some(file))?;
+        if selected.root != root {
+            anyhow::bail!(
+                "batch spans multiple Git roots: {} and {}; run separate --root queries",
+                root.display(),
+                selected.root.display()
+            );
+        }
+        if let Some(path) = selected.file_path {
+            *file = path;
+        }
+    }
     let cfg = KagamiConfig::load(&root)?;
     let extra_ignores = cfg.build_ignore_globset()?;
     let test_paths = cfg.build_test_paths_globset()?;
@@ -474,8 +599,10 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Hook { .. } => unreachable!(),
         Commands::BlastRadius {
-            file_path,
+            file_path: _,
             symbol,
+            targets: _,
+            focus,
             depth,
             direction,
             no_cross_lang,
@@ -486,15 +613,14 @@ fn main() -> Result<()> {
         } => {
             let prof = std::env::var_os("KAGAMI_PROFILE").is_some();
             let t0 = std::time::Instant::now();
-            let file_path = target.file_path.unwrap_or(file_path);
-            let norm_fp = file_path.trim_start_matches("./").replace('\\', "/");
-            let is_md = norm_fp.to_ascii_lowercase().ends_with(".md")
-                || norm_fp.to_ascii_lowercase().ends_with(".markdown");
-            let symbol_str = match symbol {
-                Some(s) => s,
-                None if is_md => "<doc>".to_string(),
-                None => String::new(),
-            };
+            let is_batch = !batch.is_empty();
+            if !is_batch {
+                batch.push((
+                    target.file_path.expect("positional target"),
+                    symbol.unwrap_or_default(),
+                ));
+            }
+            let focus = resolve_path_filters(Some(&root), &focus)?;
             let blast_scope = (!resolved_paths.is_empty()).then_some(&resolved_paths);
             let files = discover_files_with_filter(&root, &extra_ignores, blast_scope)?;
             let t_walk = t0.elapsed();
@@ -509,14 +635,16 @@ fn main() -> Result<()> {
             let query = build_query(&files, blast_scope.is_some())?;
             let t_build = t0.elapsed();
 
-            let report_res = query.blast_radius(&file_path, &symbol_str, &blast_opts);
-            let report = match report_res {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("Error: {}", e);
-                    std::process::exit(2);
-                }
-            };
+            let ok = blast::Display {
+                root: &root,
+                format: fmt,
+                focus: &focus,
+                scope: &target.paths,
+                expand: &expand_command(&normalized_args),
+                limit,
+                batch: is_batch,
+            }
+            .run(query, &blast_opts, batch)?;
             if prof {
                 let t_blast = t0.elapsed() - t_build;
                 eprintln!(
@@ -531,7 +659,9 @@ fn main() -> Result<()> {
                 eprintln!("[profile] analyze_blast: {:.3}s", t_blast.as_secs_f64());
                 eprintln!("[profile] total wall: {:.3}s", t0.elapsed().as_secs_f64());
             }
-            print!("{}", render_blast(&report, fmt, limit)?);
+            if !ok {
+                std::process::exit(2);
+            }
         }
         Commands::Dead {
             explain,
@@ -633,7 +763,7 @@ fn main() -> Result<()> {
             // elsewhere, while still admitting vendored/third_party files explicitly selected by --path.
             let files = discover_files_with_focus(&root, &extra_ignores, Some(&resolved_paths))?;
             let t_walk = t0.elapsed();
-            let ir_sigs = CodeGraph::load_ir_signatures_with_config(
+            let (ir_sigs, mut gaps) = CodeGraph::load_ir_query(
                 &root,
                 &files,
                 !cli.no_cache,
@@ -646,22 +776,19 @@ fn main() -> Result<()> {
                     .filter_map(Language::parse)
                     .collect::<HashSet<_>>()
             });
-            let pairs = find_similar_from_sig_cache(
-                &ir_sigs,
-                &SimilarOptions {
-                    min_similarity: min_similarity.clamp(0.0, 1.0),
-                    min_nodes,
-                    cross_lang,
-                    strict_literals,
-                    limit,
-                    langs,
-                    include_docs: !no_docs,
-                    include_tests: !no_tests,
-                    path_filter: resolved_paths.glob,
-                    focus_paths: resolved_paths.exact,
-                },
-                test_paths.as_ref(),
-            );
+            let opts = SimilarOptions {
+                min_similarity: min_similarity.clamp(0.0, 1.0),
+                min_nodes,
+                cross_lang,
+                strict_literals,
+                limit,
+                langs,
+                include_docs: !no_docs,
+                include_tests: !no_tests,
+                path_filter: resolved_paths.glob,
+                focus_paths: resolved_paths.exact,
+            };
+            let pairs = find_similar_from_sig_cache(&ir_sigs, &opts, test_paths.as_ref());
             if prof {
                 let t_sim = t0.elapsed() - t_load;
                 eprintln!(
@@ -679,6 +806,41 @@ fn main() -> Result<()> {
                     pairs.len()
                 );
                 eprintln!("[profile] total wall: {:.3}s", t0.elapsed().as_secs_f64());
+            }
+            // Unlike graph reachability, a pair cannot depend on a
+            // language outside the search. Focus limits one endpoint.
+            let focus: HashSet<_> = files
+                .iter()
+                .filter(|f| opts.matches_path(&f.rel_path))
+                .map(|f| f.lang)
+                .collect();
+            let relevant = |path: &str| {
+                if !opts.include_tests
+                    && (kagami::lang::is_test_path(path)
+                        || test_paths.as_ref().is_some_and(|set| set.is_match(path)))
+                {
+                    return false;
+                }
+                let Some(lang) = kagami::walker::detect_language(Path::new(path)) else {
+                    return false;
+                };
+                if !opts.cross_lang && !focus.contains(&lang) {
+                    return false;
+                }
+                if lang == Language::Markdown {
+                    return opts.include_docs
+                        && (opts.cross_lang
+                            || opts.langs.as_ref().is_none_or(|set| set.contains(&lang)));
+                }
+                opts.langs.as_ref().is_none_or(|set| set.contains(&lang))
+            };
+            gaps.skipped.retain(|path| relevant(path));
+            gaps.recovered.retain(|path, _| relevant(path));
+            let notice = source_coverage(&gaps, opts.limit == 0);
+            if fmt == Format::Json {
+                eprint!("{notice}");
+            } else {
+                print!("{notice}");
             }
             print!("{}", render_similar(&pairs, fmt)?);
         }

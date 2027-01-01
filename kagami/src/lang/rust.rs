@@ -1121,7 +1121,7 @@ fn extract_rust_attr_nodes_refs(
     }
 }
 
-fn strip_balanced_generics(path: &str) -> String {
+pub(super) fn strip_balanced_generics(path: &str) -> String {
     let trimmed = path.trim();
     // Handle `<Type as Trait>::method` -> keep `Type::method`
     let mut out = String::with_capacity(trimmed.len());
@@ -1188,21 +1188,16 @@ fn emit_scoped_call_ref_opts(
     }
     let clean = strip_balanced_generics(path);
     let parts: Vec<&str> = clean.split("::").filter(|p| !p.is_empty()).collect();
-    let Some(&last) = parts.last() else {
+    let Some((&last, prefix_parts)) = parts.split_last() else {
         return;
     };
-    let has_crate_root = parts.len() >= 3 && parts[0] == "crate";
-    let prefix_parts: Vec<&str> = parts[..parts.len() - 1]
-        .iter()
-        .copied()
-        .filter(|p| !matches!(*p, "crate" | "super" | "self"))
-        .collect();
+    // Even a single crate:: or super:: selects a different binding
+    // from an unqualified name, especially after a glob import.
+    let prefix_parts = prefix_parts.strip_prefix(&["self"]).unwrap_or(prefix_parts);
     let qual = if prefix_parts.is_empty() {
         None
     } else if prefix_parts.last() == Some(&"Self") {
         impl_type.map(|t| t.to_string())
-    } else if has_crate_root {
-        Some(format!("crate::{}", prefix_parts.join("::")))
     } else {
         Some(prefix_parts.join("::"))
     };
@@ -1247,15 +1242,10 @@ fn emit_scoped_call_ref_opts(
         && last.chars().next().is_some_and(|c| c.is_ascii_uppercase())
         && let Some(ref q) = qual
     {
-        let variant_qual = if parts.len() >= 3 && parts[0] == "super" {
-            parts[..parts.len() - 1].join("::")
-        } else {
-            q.clone()
-        };
         refs.push(RawRef {
             from_symbol_id: from_id.to_string(),
             target_name: last.to_string(),
-            qualifier: Some(variant_qual),
+            qualifier: Some(q.clone()),
             kind: EdgeKind::VariantConstruct,
             line,
             receiver_chain: None,
@@ -1449,6 +1439,20 @@ fn walk_rust_items(
         let has_variant_constructing_derive = attrs
             .iter()
             .any(|&a| attr_constructs_enum_variants(node_text(a, ctx.src)));
+
+        // A cfg-gated declaration can coexist with a re-export under
+        // another configuration. Remember this for types and constants
+        // as well as functions so neither binding masks the other.
+        let mut record_scope = |id: &str| {
+            if !mod_path.is_empty() {
+                ctx.symbol_mod_scopes
+                    .insert(id.to_owned(), mod_path.to_owned());
+            }
+            if (in_cfg_item || has_cfg_attr) && !(in_test_mod || has_test_attr) {
+                ctx.cfg_gated_symbols
+                    .insert(id.to_owned(), mod_path.to_owned());
+            }
+        };
 
         match child.kind() {
             "use_declaration" => {
@@ -1692,10 +1696,7 @@ fn walk_rust_items(
                     let span = node_span(child, 0);
                     let id = make_symbol_id(ctx.rel_path, &macro_sym_name, span.start_line);
                     let is_test = in_test_mod || has_test_attr;
-                    if !mod_path.is_empty() {
-                        ctx.symbol_mod_scopes
-                            .insert(id.clone(), mod_path.to_string());
-                    }
+                    record_scope(&id);
                     ctx.bind_includes(child, &attrs, &id);
                     ctx.symbols.push(Symbol {
                         id: id.clone(),
@@ -1772,10 +1773,7 @@ fn walk_rust_items(
                             let macro_target = format!("{}!", mname);
                             let inv_name = format!("{}#{}!", mname, span.start_line);
                             let inv_id = make_symbol_id(ctx.rel_path, &inv_name, span.start_line);
-                            if !mod_path.is_empty() {
-                                ctx.symbol_mod_scopes
-                                    .insert(inv_id.clone(), mod_path.to_string());
-                            }
+                            record_scope(&inv_id);
                             ctx.bind_includes(mcall, &attrs, &inv_id);
                             ctx.symbols.push(Symbol {
                                 id: inv_id.clone(),
@@ -1846,10 +1844,7 @@ fn walk_rust_items(
                         if in_trait_impl {
                             collected_methods.push(id.clone());
                         }
-                        if !mod_path.is_empty() {
-                            ctx.symbol_mod_scopes
-                                .insert(id.clone(), mod_path.to_string());
-                        }
+                        record_scope(&id);
                         ctx.bind_includes(child, &attrs, &id);
                         ctx.symbols.push(Symbol {
                             id: id.clone(),
@@ -1920,17 +1915,9 @@ fn walk_rust_items(
                     let id = make_symbol_id(ctx.rel_path, &qname, span.start_line);
                     let vis = rust_visibility(child, ctx.src);
                     let is_test = in_test_mod || has_test_attr;
-                    let is_cfg = (in_cfg_item || has_cfg_attr) && !is_test;
                     let is_entrypoint =
                         name == "main" || has_export_attr || (is_test && has_runnable_test_attr);
-                    if !mod_path.is_empty() {
-                        ctx.symbol_mod_scopes
-                            .insert(id.clone(), mod_path.to_string());
-                    }
-                    if is_cfg {
-                        ctx.cfg_gated_symbols
-                            .insert(id.clone(), mod_path.to_string());
-                    }
+                    record_scope(&id);
                     collected_methods.push(id.clone());
                     ctx.bind_includes(child, &attrs, &id);
                     ctx.symbols.push(Symbol {
@@ -2082,15 +2069,12 @@ fn walk_rust_items(
                     };
                     let is_test = in_test_mod || has_test_attr;
                     let container_vis = rust_visibility(child, ctx.src);
-                    let skip_members =
+                    let external_members =
                         has_serde_attr || has_repr_c_or_transparent || has_allow_dead_code;
                     if child.kind() == "type_item" && in_trait_impl {
                         collected_methods.push(id.clone());
                     }
-                    if !mod_path.is_empty() {
-                        ctx.symbol_mod_scopes
-                            .insert(id.clone(), mod_path.to_string());
-                    }
+                    record_scope(&id);
                     ctx.bind_includes(child, &attrs, &id);
                     ctx.symbols.push(Symbol {
                         id: id.clone(),
@@ -2128,50 +2112,42 @@ fn walk_rust_items(
                         });
                     }
 
-                    if kind == SymbolKind::Struct {
-                        let fields = extract_rust_struct_fields(
-                            child,
-                            ctx.src,
-                            &id,
-                            &mut ctx.refs,
-                            &mut ctx.bridges,
-                        );
+                    if matches!(kind, SymbolKind::Struct | SymbolKind::Enum) {
+                        let (fields, derived) = if kind == SymbolKind::Struct {
+                            let fields = extract_rust_struct_fields(
+                                child,
+                                ctx.src,
+                                &id,
+                                &mut ctx.refs,
+                                &mut ctx.bridges,
+                            );
+                            (fields, has_field_reading_derive)
+                        } else {
+                            extract_rust_enum_attrs(
+                                child,
+                                ctx.src,
+                                &id,
+                                &mut ctx.refs,
+                                &mut ctx.bridges,
+                            );
+                            (
+                                extract_rust_enum_fields(child, ctx.src),
+                                has_variant_constructing_derive,
+                            )
+                        };
                         if !fields.is_empty() {
                             ctx.struct_fields.insert(id.clone(), fields);
                         }
-                        if !skip_members && !has_field_reading_derive {
-                            emit_rust_struct_field_symbols(
-                                child,
-                                &name,
-                                container_vis,
-                                is_test,
-                                mod_path,
-                                ctx,
-                            );
-                        }
-                    } else if kind == SymbolKind::Enum {
-                        extract_rust_enum_attrs(
+                        emit_rust_member_symbols(
                             child,
-                            ctx.src,
+                            &name,
                             &id,
-                            &mut ctx.refs,
-                            &mut ctx.bridges,
+                            container_vis,
+                            is_test,
+                            external_members || derived,
+                            mod_path,
+                            ctx,
                         );
-                        let efields = extract_rust_enum_fields(child, ctx.src);
-                        if !efields.is_empty() {
-                            ctx.struct_fields.insert(id.clone(), efields);
-                        }
-                        if !skip_members && !has_variant_constructing_derive {
-                            emit_rust_enum_variant_symbols(
-                                child,
-                                &name,
-                                &id,
-                                container_vis,
-                                is_test,
-                                mod_path,
-                                ctx,
-                            );
-                        }
                     } else if kind == SymbolKind::Trait {
                         let trait_methods = extract_rust_trait_methods(
                             child,
@@ -2289,164 +2265,102 @@ fn extract_rust_struct_fields(
     fields
 }
 
-fn emit_rust_struct_field_symbols(
-    struct_node: Node<'_>,
-    struct_name: &str,
-    container_vis: Visibility,
-    container_is_test: bool,
-    mod_path: &str,
-    ctx: &mut RustExtractCtx<'_>,
-) {
-    let Some(body) = struct_node.child_by_field_name("body") else {
-        return;
-    };
-    if body.kind() != "field_declaration_list" {
-        return;
-    }
-    let mut pending_attrs: Vec<Node<'_>> = Vec::new();
-    let mut c = body.walk();
-    for ch in body.children(&mut c) {
-        if ch.kind() == "attribute_item" {
-            pending_attrs.push(ch);
-            continue;
-        }
-        if matches!(ch.kind(), "line_comment" | "block_comment") {
-            continue;
-        }
-        if ch.kind() == "field_declaration" {
-            let attrs = std::mem::take(&mut pending_attrs);
-            let skip_field = attrs.iter().any(|&a| {
-                let t = node_text(a, ctx.src);
-                attr_allows_dead_code(t) || attr_is_serde(t)
-            });
-            if skip_field {
-                continue;
-            }
-            let field_is_test =
-                container_is_test || attrs.iter().any(|&a| attr_is_test(node_text(a, ctx.src)));
-            if let Some(fname_node) = ch.child_by_field_name("name") {
-                let fname = node_text(fname_node, ctx.src);
-                if fname.is_empty() || fname.starts_with('_') {
-                    continue;
-                }
-                let qname = format!("{}::{}", struct_name, fname);
-                let span = node_span(ch, 0);
-                let id = make_symbol_id(ctx.rel_path, &qname, span.start_line);
-                if !mod_path.is_empty() {
-                    ctx.symbol_mod_scopes
-                        .insert(id.clone(), mod_path.to_string());
-                }
-                let vis = min_visibility(container_vis, rust_visibility(ch, ctx.src));
-                ctx.bind_includes(ch, &attrs, &id);
-                ctx.symbols.push(Symbol {
-                    id,
-                    name: fname.to_string(),
-                    qualified_name: qname,
-                    kind: SymbolKind::Field,
-                    lang: Language::Rust,
-                    file: ctx.rel_path.to_string(),
-                    span,
-                    visibility: vis,
-                    is_test: field_is_test,
-                    is_entrypoint: false,
-                    is_dynamic_candidate: vis == Visibility::Public,
-                    is_generated: false,
-                    package_or_module: ctx.pkg.to_string(),
-                });
-            }
-        } else if ch.kind() != "," {
-            pending_attrs.clear();
-        }
-    }
-}
-
+// A derive, ABI or lint attribute can rule out a cleanup finding.
+// It must not erase the member from impact or removal queries.
 #[allow(clippy::too_many_arguments)]
-fn emit_rust_enum_variant_symbols(
-    enum_node: Node<'_>,
-    enum_name: &str,
-    enum_id: &str,
+fn emit_rust_member_symbols(
+    node: Node<'_>,
+    owner: &str,
+    owner_id: &str,
     container_vis: Visibility,
     container_is_test: bool,
+    external_members: bool,
     mod_path: &str,
     ctx: &mut RustExtractCtx<'_>,
 ) {
-    let Some(body) = enum_node.child_by_field_name("body") else {
+    let Some(body) = node.child_by_field_name("body") else {
         return;
     };
-    if body.kind() != "enum_variant_list" {
-        return;
-    }
-    let mut pending_attrs: Vec<Node<'_>> = Vec::new();
+    let (member, kind) = match body.kind() {
+        "field_declaration_list" => ("field_declaration", SymbolKind::Field),
+        "enum_variant_list" => ("enum_variant", SymbolKind::Variant),
+        _ => return,
+    };
+    let mut pending_attrs = Vec::new();
     let mut c = body.walk();
     for ch in body.children(&mut c) {
         if ch.kind() == "attribute_item" {
             pending_attrs.push(ch);
             continue;
         }
-        if matches!(ch.kind(), "line_comment" | "block_comment") {
+        if matches!(ch.kind(), "line_comment" | "block_comment" | ",") {
             continue;
         }
-        if ch.kind() == "enum_variant" {
-            let mut attrs = std::mem::take(&mut pending_attrs);
-            let mut vc = ch.walk();
-            for vch in ch.children(&mut vc) {
-                if vch.kind() == "attribute_item" {
-                    attrs.push(vch);
-                }
-            }
-            let skip_variant = attrs.iter().any(|&a| {
+        if ch.kind() != member {
+            pending_attrs.clear();
+            continue;
+        }
+        let mut attrs = std::mem::take(&mut pending_attrs);
+        let Some(name_node) = ch.child_by_field_name("name") else {
+            continue;
+        };
+        let name = node_text(name_node, ctx.src);
+        if name.is_empty() || name.starts_with('_') {
+            continue;
+        }
+        let visibility = if kind == SymbolKind::Variant {
+            attrs.extend(
+                ch.children(&mut ch.walk())
+                    .filter(|a| a.kind() == "attribute_item"),
+            );
+            container_vis
+        } else {
+            min_visibility(container_vis, rust_visibility(ch, ctx.src))
+        };
+        let external = external_members
+            || attrs.iter().any(|&a| {
                 let t = node_text(a, ctx.src);
                 attr_allows_dead_code(t) || attr_is_serde(t)
-            }) || variant_has_from_attr(ch, ctx.src);
-            if skip_variant {
-                continue;
-            }
-            let variant_is_test =
-                container_is_test || attrs.iter().any(|&a| attr_is_test(node_text(a, ctx.src)));
-            let is_default_variant = attrs
+            })
+            || (kind == SymbolKind::Variant && variant_has_from_attr(ch, ctx.src));
+        let is_test =
+            container_is_test || attrs.iter().any(|&a| attr_is_test(node_text(a, ctx.src)));
+        let qname = format!("{owner}::{name}");
+        let span = node_span(ch, 0);
+        let id = make_symbol_id(ctx.rel_path, &qname, span.start_line);
+        if !mod_path.is_empty() {
+            ctx.symbol_mod_scopes
+                .insert(id.clone(), mod_path.to_string());
+        }
+        ctx.bind_includes(ch, &attrs, &id);
+        ctx.symbols.push(Symbol {
+            id,
+            name: name.to_string(),
+            qualified_name: qname,
+            kind,
+            lang: Language::Rust,
+            file: ctx.rel_path.to_string(),
+            span,
+            visibility,
+            is_test,
+            is_entrypoint: external,
+            is_dynamic_candidate: external || visibility == Visibility::Public,
+            is_generated: false,
+            package_or_module: ctx.pkg.to_string(),
+        });
+        if kind == SymbolKind::Variant
+            && attrs
                 .iter()
-                .any(|&a| attr_is_default_variant(node_text(a, ctx.src)));
-            if let Some(vname_node) = ch.child_by_field_name("name") {
-                let vname = node_text(vname_node, ctx.src);
-                if vname.is_empty() || vname.starts_with('_') {
-                    continue;
-                }
-                let qname = format!("{}::{}", enum_name, vname);
-                let span = node_span(ch, 0);
-                let id = make_symbol_id(ctx.rel_path, &qname, span.start_line);
-                if !mod_path.is_empty() {
-                    ctx.symbol_mod_scopes
-                        .insert(id.clone(), mod_path.to_string());
-                }
-                ctx.bind_includes(ch, &attrs, &id);
-                ctx.symbols.push(Symbol {
-                    id,
-                    name: vname.to_string(),
-                    qualified_name: qname,
-                    kind: SymbolKind::Variant,
-                    lang: Language::Rust,
-                    file: ctx.rel_path.to_string(),
-                    span,
-                    visibility: container_vis,
-                    is_test: variant_is_test,
-                    is_entrypoint: false,
-                    is_dynamic_candidate: container_vis == Visibility::Public,
-                    is_generated: false,
-                    package_or_module: ctx.pkg.to_string(),
-                });
-                if is_default_variant {
-                    ctx.refs.push(RawRef {
-                        from_symbol_id: enum_id.to_string(),
-                        target_name: vname.to_string(),
-                        qualifier: Some(enum_name.to_string()),
-                        kind: EdgeKind::VariantConstruct,
-                        line: span.start_line,
-                        receiver_chain: None,
-                    });
-                }
-            }
-        } else if ch.kind() != "," {
-            pending_attrs.clear();
+                .any(|&a| attr_is_default_variant(node_text(a, ctx.src)))
+        {
+            ctx.refs.push(RawRef {
+                from_symbol_id: owner_id.to_string(),
+                target_name: name.to_string(),
+                qualifier: Some(owner.to_string()),
+                kind: EdgeKind::VariantConstruct,
+                line: span.start_line,
+                receiver_chain: None,
+            });
         }
     }
 }
@@ -4272,8 +4186,8 @@ fn walk_rust_expr(
                                 target_name: mname.to_string(),
                                 qualifier: qual,
                                 kind: EdgeKind::Calls,
-                                line,
-                                receiver_chain: chain,
+                                line: field.start_position().row + 1,
+                                receiver_chain: Some(chain.unwrap_or_default()),
                             });
                         }
                     }
@@ -4403,7 +4317,7 @@ fn walk_rust_expr(
                         target_name: fname.to_string(),
                         qualifier: qual,
                         kind: EdgeKind::FieldRead,
-                        line,
+                        line: field.start_position().row + 1,
                         receiver_chain: chain,
                     });
                 }
@@ -5159,7 +5073,7 @@ fn collect_pattern_type_refs(
                                         target_name: fname.to_string(),
                                         qualifier: Some(raw_type.to_string()),
                                         kind: EdgeKind::FieldRead,
-                                        line: fch.start_position().row + 1,
+                                        line: fname_node.start_position().row + 1,
                                         receiver_chain: recv_chain.clone(),
                                     });
                                 }
@@ -5183,19 +5097,42 @@ fn collect_pattern_type_refs(
                     receiver_chain: None,
                 });
             }
-            "scoped_identifier" => {
+            "scoped_identifier" | "scoped_type_identifier" => {
                 let txt = node_text(n, src);
-                if let Some(first) = txt.split("::").next()
-                    && first.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                // A match arm consumes the variant's identity but cannot
+                // construct it. Keep these separate in the resolved graph.
+                if let Some((owner, variant)) = txt.rsplit_once("::")
+                    && variant.starts_with(char::is_uppercase)
+                    && owner
+                        .rsplit("::")
+                        .next()
+                        .is_some_and(|s| s.starts_with(char::is_uppercase))
                 {
                     refs.push(RawRef {
-                        from_symbol_id: from_id.to_string(),
-                        target_name: first.to_string(),
-                        qualifier: None,
+                        from_symbol_id: from_id.to_owned(),
+                        target_name: variant.to_owned(),
+                        qualifier: Some(
+                            if owner == "Self" {
+                                impl_type.unwrap_or(owner)
+                            } else {
+                                owner
+                            }
+                            .to_owned(),
+                        ),
                         kind: EdgeKind::TypeRef,
-                        line: n.start_position().row + 1,
+                        line: n.end_position().row + 1,
                         receiver_chain: None,
                     });
+                }
+                // The type itself can also be module-qualified. Resolve
+                // its path just as we would in a parameter declaration.
+                if n.kind() == "scoped_type_identifier"
+                    || txt
+                        .rsplit("::")
+                        .next()
+                        .is_some_and(|name| name.starts_with(char::is_uppercase))
+                {
+                    emit_scoped_type_ref(txt, from_id, impl_type, n.start_position().row + 1, refs);
                 }
             }
             _ => {
@@ -5871,6 +5808,7 @@ fn scan_rust_token_slice_scoped<'a>(
 
         if kind == "." && i + 1 < len && children[i + 1].kind() == "identifier" {
             let method_name = node_text(children[i + 1], src);
+            let line = children[i + 1].start_position().row + 1;
             let mut next_idx = i + 2;
             if next_idx + 1 < len
                 && children[next_idx].kind() == "::"
@@ -5905,7 +5843,7 @@ fn scan_rust_token_slice_scoped<'a>(
                     qualifier: Some(prev_ident.unwrap_or_else(|| "_expr".to_string())),
                     kind: EdgeKind::Calls,
                     line,
-                    receiver_chain: chain,
+                    receiver_chain: Some(chain.unwrap_or_default()),
                 });
                 i += 2;
                 continue;
@@ -5993,14 +5931,27 @@ fn scan_rust_token_slice_scoped<'a>(
 
             if segments.len() >= 2 {
                 let full_path = segments.join("::");
-                emit_scoped_call_ref_opts(
-                    from_id,
-                    &full_path,
-                    impl_type,
-                    line,
-                    allow_variant_construct,
-                    refs,
-                );
+                let line = children[end_idx].start_position().row + 1;
+                // Macro arguments are token trees, not typed expressions.
+                // A path like api::Request in a declaration needs the type
+                // namespace. Keep Type::Variant and actual calls separate.
+                if segments[segments.len() - 2].starts_with(char::is_lowercase)
+                    && segments[segments.len() - 1].starts_with(char::is_uppercase)
+                    && !children.get(end_idx + 1).is_some_and(|n| {
+                        n.kind() == "token_tree" && node_text(*n, src).starts_with('(')
+                    })
+                {
+                    emit_scoped_type_ref(&full_path, from_id, impl_type, line, refs);
+                } else {
+                    emit_scoped_call_ref_opts(
+                        from_id,
+                        &full_path,
+                        impl_type,
+                        line,
+                        allow_variant_construct,
+                        refs,
+                    );
+                }
                 i = end_idx + 1;
                 continue;
             }

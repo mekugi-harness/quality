@@ -22,6 +22,16 @@ pub fn extract_with_control(
     blake3_hex: String,
     control: ParseControl<'_>,
 ) -> Result<FileExtract> {
+    extract_with_recovery(rel_path, src, blake3_hex, control, &mut None)
+}
+
+pub(super) fn extract_with_recovery(
+    rel_path: &str,
+    src: &str,
+    blake3_hex: String,
+    control: ParseControl<'_>,
+    gap: &mut Option<usize>,
+) -> Result<FileExtract> {
     if control.is_cancelled() {
         return Err(CancelledError.into());
     }
@@ -68,7 +78,11 @@ pub fn extract_with_control(
     let mut embedded_types: HashMap<String, Vec<String>> = HashMap::new();
 
     // 1. Locate the component's raw script and style blocks.
-    let (script_blocks, skip_ranges) = component_blocks(src);
+    let Blocks {
+        scripts: script_blocks,
+        skip: skip_ranges,
+        unclosed,
+    } = component_blocks(src);
 
     // 2. Collect combined script context (imports, namespace imports, local callables)
     let mut shared_ctx = TsRefContext {
@@ -79,9 +93,11 @@ pub fn extract_with_control(
         let script_src = &src[sb.body_start..sb.body_end];
         if let Err(err) =
             ts_js::collect_svelte_script_context(rel_path, script_src, &mut shared_ctx, control)
-            && (err.is::<CancelledError>() || control.is_cancelled())
         {
-            return Err(CancelledError.into());
+            if err.is::<CancelledError>() || control.is_cancelled() {
+                return Err(CancelledError.into());
+            }
+            gap.get_or_insert(sb.line_offset + 1);
         }
     }
 
@@ -104,20 +120,30 @@ pub fn extract_with_control(
     // 4. Extract <script> blocks with shared context (including bind:this component bindings)
     for sb in &script_blocks {
         let script_src = &src[sb.body_start..sb.body_end];
-        let sub = match ts_js::extract_with_context(
+        let sub = match ts_js::extract_with_context_inner(
             rel_path,
             script_src,
             String::new(),
             Language::Svelte,
+            false,
             sb.line_offset,
             Some(&shared_ctx),
             control,
+            &mut |tree| {
+                if let Some(line) = super::syntax_gap(tree.root_node(), script_src) {
+                    let line = sb.line_offset + line;
+                    *gap = Some(gap.map_or(line, |first| first.min(line)));
+                }
+            },
         ) {
             Ok(sub) => sub,
             Err(err) if err.is::<CancelledError>() || control.is_cancelled() => {
                 return Err(CancelledError.into());
             }
-            Err(_) => continue,
+            Err(_) => {
+                gap.get_or_insert(sb.line_offset + 1);
+                continue;
+            }
         };
         {
             let mut sub = sub;
@@ -165,6 +191,8 @@ pub fn extract_with_control(
             }
         }
     }
+
+    *gap = gap.or(unclosed);
 
     // 5. Parse all collected Svelte 5 template expressions via TypeScript parser
     if let Err(err) = ts_js::extract_template_exprs(
@@ -218,9 +246,15 @@ pub fn extract_with_control(
     })
 }
 
-fn component_blocks(src: &str) -> (Vec<ScriptBlock>, Vec<(usize, usize)>) {
-    let mut scripts = Vec::new();
-    let mut skip = Vec::new();
+#[derive(Default)]
+struct Blocks {
+    scripts: Vec<ScriptBlock>,
+    skip: Vec<(usize, usize)>,
+    unclosed: Option<usize>,
+}
+
+fn component_blocks(src: &str) -> Blocks {
+    let mut blocks = Blocks::default();
     let mut pos = 0;
     while let Some(offset) = src[pos..].find(['<', '{']) {
         let start = pos + offset;
@@ -255,13 +289,14 @@ fn component_blocks(src: &str) -> (Vec<ScriptBlock>, Vec<(usize, usize)>) {
         };
         let body_start = pos;
         let Some(len) = src[body_start..].find(close) else {
+            blocks.unclosed = Some(src[..start].matches('\n').count() + 1);
             break;
         };
         let body_end = body_start + len;
         pos = body_end + close.len();
-        skip.push((start, pos));
+        blocks.skip.push((start, pos));
         if name == Some("script") {
-            scripts.push(ScriptBlock {
+            blocks.scripts.push(ScriptBlock {
                 body_start,
                 body_end,
                 line_offset: src[..body_start].bytes().filter(|&b| b == b'\n').count(),
@@ -269,7 +304,7 @@ fn component_blocks(src: &str) -> (Vec<ScriptBlock>, Vec<(usize, usize)>) {
             });
         }
     }
-    (scripts, skip)
+    blocks
 }
 
 /// Project executable regions into one TypeScript parse, keeping source
@@ -279,7 +314,7 @@ pub(super) fn typescript_source(
     src: &str,
     control: ParseControl<'_>,
 ) -> Option<String> {
-    let (scripts, skip) = component_blocks(src);
+    let Blocks { scripts, skip, .. } = component_blocks(src);
     let mut exprs = Vec::new();
     scan_template(
         path,

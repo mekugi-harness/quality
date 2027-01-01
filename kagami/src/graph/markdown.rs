@@ -1111,7 +1111,7 @@ pub(crate) fn resolve_markdown_graph_with_paths(
         let fallback_owner = ext
             .symbols
             .iter()
-            .find(|s| s.is_entrypoint)
+            .find(|s| s.is_entry_root())
             .or_else(|| ext.symbols.first())
             .map(|s| s.id.clone());
         for imp in &ext.md_imports {

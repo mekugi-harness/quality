@@ -2,9 +2,9 @@ use super::{
     Cause, DeadExclusion, DeadOptions, DeadScope, dead_reason, eligible_finding, mark_snapshot,
 };
 use crate::cache::GraphSnapshot;
-use crate::graph::blast::{exact_symbol_match, format_symbol_not_found, snapshot_file_symbols};
-use crate::model::{Confidence, EdgeKind, Language, Symbol};
-use anyhow::{Result, bail};
+use crate::graph::blast::{select_symbol, snapshot_file_symbols};
+use crate::model::{Confidence, EdgeKind, Symbol};
+use anyhow::Result;
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 
@@ -76,23 +76,7 @@ pub(in crate::graph) fn explain_snapshot(
 ) -> Result<DeadExplanation> {
     let file = file.trim_start_matches("./").replace('\\', "/");
     let candidates = snapshot_file_symbols(snap, &file)?;
-    let query = query.trim();
-    let is_md = candidates
-        .first()
-        .is_some_and(|(_, s)| s.lang == Language::Markdown);
-    let matches_name = exact_symbol_match(query, is_md);
-    let mut matches = candidates.iter().filter(|(_, s)| matches_name(s));
-    let Some(&(idx, target)) = matches.next() else {
-        let symbols: Vec<_> = candidates.iter().map(|(_, s)| *s).collect();
-        bail!("{}", format_symbol_not_found(query, &file, &symbols));
-    };
-    if let Some((_, other)) = matches.next() {
-        bail!(
-            "ambiguous symbol '{query}' in '{file}' (matches '{}' and '{}'); use a qualified name",
-            target.qualified_name,
-            other.qualified_name
-        );
-    }
+    let (idx, target) = select_symbol(&file, query.trim(), candidates.iter().copied())?;
     let idx = idx as usize;
     let mut trace = Vec::new();
     let reachability = mark_snapshot(snap, field_groups, opts, Some(&mut trace));

@@ -4,6 +4,7 @@ pub mod justfile;
 pub mod markdown;
 mod php_swift;
 pub mod rust;
+pub mod site;
 pub mod structure;
 pub mod svelte;
 pub mod ts_js;
@@ -186,6 +187,74 @@ pub(crate) fn parse_failure_to_anyhow(
     }
 }
 
+// Recognize grammar errors only when the intact surrounding nodes
+// carry the relationship (field, type or redirect destination).
+// Never forgive an adjacent malformed field, missing token or bad import.
+fn supported_recovery(n: Node<'_>, src: &str) -> bool {
+    if !n.is_error() {
+        return false;
+    }
+    let (Some(parent), Some(next)) = (n.parent(), n.next_named_sibling()) else {
+        return false;
+    };
+    match (parent.kind(), next.kind()) {
+        ("struct_pattern", "field_pattern") => node_text(n, src)
+            .strip_prefix("#[cfg(")
+            .and_then(|rest| rest.strip_suffix(")]"))
+            .is_some_and(|flag| {
+                flag.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && flag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            }),
+        // Bash file descriptors can be opened for both reading and
+        // writing. Whitespace between the two tokens is not equivalent.
+        ("file_redirect", _) => {
+            node_text(n, src) == ">"
+                && n.prev_sibling()
+                    .is_some_and(|prev| prev.kind() == "<" && prev.end_byte() == n.start_byte())
+                && parent.child_by_field_name("destination") == Some(next)
+        }
+        // In a type annotation, import("./flags").Flag[] or Flag["x"]
+        // can parse as an intact member followed by a tuple.
+        ("type_annotation", "tuple_type")
+            if node_text(next, src) == "[]"
+                || next.child_count() == 3
+                    && next
+                        .named_child(0)
+                        .is_some_and(|key| key.kind() == "literal_type" && !key.has_error()) =>
+        {
+            n.named_child(0).is_some_and(|m| {
+                m.kind() == "member_expression"
+                    && m.byte_range() == n.byte_range()
+                    && !m.has_error()
+                    && ts_js::imported_type(m, src).is_some()
+            })
+        }
+        _ => false,
+    }
+}
+
+/// First source line the grammar could not account for.
+pub(crate) fn syntax_gap(root: Node<'_>, src: &str) -> Option<usize> {
+    if !root.has_error() {
+        return None;
+    }
+    let mut cursor = root.walk();
+    loop {
+        let n = cursor.node();
+        if n.is_missing() || n.is_error() && !supported_recovery(n, src) {
+            return Some(n.start_position().row + 1);
+        }
+        if n.has_error() && cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return None;
+            }
+        }
+    }
+}
+
 fn syntax_tree(
     lang: Language,
     rel_path: &str,
@@ -209,7 +278,11 @@ fn syntax_tree(
     };
     let mut parser = Parser::new();
     parser.set_language(&grammar.into()).ok()?;
-    parse_with_control(&mut parser, src, control).ok()
+    if lang == Language::Go {
+        go::parse(&mut parser, src, control).ok()
+    } else {
+        parse_with_control(&mut parser, src, control).ok()
+    }
 }
 
 fn build_line_starts(src: &str) -> Vec<usize> {
@@ -246,9 +319,7 @@ impl IdentifierLookup {
         Some(Self { src, starts, tree })
     }
 
-    /// Yield exact identifier occurrences in an inclusive, one-based span.
-    pub fn lines<'a>(&'a self, query: &'a str, span: Span) -> impl Iterator<Item = usize> + 'a {
-        let name = query.rsplit([':', '.']).next().unwrap_or_default();
+    fn exact_nodes<'a>(&'a self, name: &'a str, span: Span) -> impl Iterator<Item = Node<'a>> {
         let src = &self.src;
         let start = span
             .start_line
@@ -264,52 +335,61 @@ impl IdentifierLookup {
             .filter_map(move |(offset, _)| {
                 let start = start + offset;
                 let end = start + name.len();
-                let mut node = self
+                let node = self
                     .tree
                     .root_node()
                     .descendant_for_byte_range(start, end)?;
-                let line = node.start_position().row + 1;
-                let kind = node.kind();
-                if node.byte_range() != (start..end)
-                    || !(kind.ends_with("identifier")
-                        || matches!(
-                            kind,
-                            "shorthand_property_identifier_pattern" | "name" | "variable_name"
-                        ))
+                (node.byte_range() == (start..end)).then_some(node)
+            })
+    }
+
+    /// Yield exact identifier occurrences in an inclusive, one-based span.
+    pub fn lines<'a>(&'a self, query: &'a str, span: Span) -> impl Iterator<Item = usize> + 'a {
+        let name = query.rsplit([':', '.']).next().unwrap_or_default();
+        let src = &self.src;
+        self.exact_nodes(name, span).filter_map(move |mut node| {
+            let end = node.end_byte();
+            let line = node.start_position().row + 1;
+            let kind = node.kind();
+            if !(kind.ends_with("identifier")
+                || matches!(
+                    kind,
+                    "shorthand_property_identifier_pattern" | "name" | "variable_name"
+                ))
+            {
+                return None;
+            }
+            if name == query {
+                return Some(line);
+            }
+            // A formatted receiver can span several lines. In a Rust macro the
+            // access is a chain of sibling tokens, not a field expression.
+            let matches = |start: Node<'_>| {
+                start.start_position().row + 1 >= span.start_line
+                    && src[start.start_byte()..end]
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .eq(query.chars())
+            };
+            let parent = node.parent()?;
+            if parent.kind() == "token_tree" {
+                while let Some(op) = node
+                    .prev_sibling()
+                    .filter(|n| matches!(n.kind(), "." | "::"))
                 {
-                    return None;
+                    node = op.prev_sibling()?;
                 }
-                if name == query {
+                return matches(node).then_some(line);
+            }
+            node = parent;
+            while node.end_byte() == end {
+                if matches(node) {
                     return Some(line);
                 }
-                // A formatted receiver can span several lines. In a Rust macro the
-                // access is a chain of sibling tokens, not a field expression.
-                let matches = |start: Node<'_>| {
-                    start.start_position().row + 1 >= span.start_line
-                        && src[start.start_byte()..end]
-                            .chars()
-                            .filter(|c| !c.is_whitespace())
-                            .eq(query.chars())
-                };
-                let parent = node.parent()?;
-                if parent.kind() == "token_tree" {
-                    while let Some(op) = node
-                        .prev_sibling()
-                        .filter(|n| matches!(n.kind(), "." | "::"))
-                    {
-                        node = op.prev_sibling()?;
-                    }
-                    return matches(node).then_some(line);
-                }
-                node = parent;
-                while node.end_byte() == end {
-                    if matches(node) {
-                        return Some(line);
-                    }
-                    node = node.parent()?;
-                }
-                None
-            })
+                node = node.parent()?;
+            }
+            None
+        })
     }
 }
 
@@ -355,6 +435,7 @@ pub fn extract_file_with_options(
     control: ParseControl<'_>,
 ) -> Result<FileExtract> {
     extract_observing(rel_path, lang, src, blake3_hex, md_cfg, control, |_| {})
+        .map(|(file, _)| file)
 }
 
 // Observe only the initial source tree, never recovery parses,
@@ -369,16 +450,21 @@ pub(crate) fn extract_observing(
     md_cfg: &MarkdownConfig,
     control: ParseControl<'_>,
     mut observe: impl FnMut(structure::Syntax<'_>),
-) -> Result<FileExtract> {
+) -> Result<(FileExtract, Option<usize>)> {
     if control.is_cancelled() {
         return Err(CancelledError.into());
     }
+    // Coverage also accounts for script regions, which must not be
+    // passed to observers expecting a single, complete source tree.
+    let mut gap = None;
     let on_tree: OnTree<'_> = &mut |tree| {
-        observe(structure::Syntax {
+        let syntax = structure::Syntax {
             root: tree.root_node(),
             src,
             control,
-        })
+        };
+        gap = syntax.first_gap();
+        observe(syntax)
     };
     let mut ext = match lang {
         Language::Php | Language::Swift => {
@@ -397,7 +483,9 @@ pub(crate) fn extract_observing(
             control,
             on_tree,
         ),
-        Language::Svelte => svelte::extract_with_control(rel_path, src, blake3_hex, control),
+        Language::Svelte => {
+            svelte::extract_with_recovery(rel_path, src, blake3_hex, control, &mut gap)
+        }
         Language::Bash => {
             bash::extract_observing(rel_path, src, blake3_hex, 0, None, control, on_tree)
         }
@@ -413,7 +501,7 @@ pub(crate) fn extract_observing(
             sym.is_generated = true;
         }
     }
-    Ok(ext)
+    Ok((ext, gap))
 }
 
 const GENERATED_HEADER_MAX_LINES: usize = 10;

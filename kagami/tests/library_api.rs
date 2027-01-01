@@ -81,6 +81,18 @@ fn script_test_paths_agree_with_symbols_and_ir() {
 }
 
 #[test]
+fn rich_queries_require_an_index_of_sites_not_just_edges() {
+    let files = [("lib.rs", "fn x() {}\nfn f() { x();\n x(); }")];
+    let graph = CodeGraph::build_from_sources(&files, &Default::default()).unwrap();
+    assert_eq!(graph.edges.len(), 1);
+    let err = kagami::graph::QueryGraph::Full(graph)
+        .into_snapshot()
+        .err()
+        .expect("edge-only graph cannot restore the second caller site");
+    assert!(err.to_string().contains("site index"), "{err}");
+}
+
+#[test]
 fn module_scan_and_graph_agree_when_a_fixture_also_has_a_production_parent() {
     let sources = [
         (

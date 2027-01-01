@@ -32,11 +32,11 @@ pub(crate) struct TsRefContext {
 }
 
 #[derive(Debug, Default)]
-struct TsImports {
-    bindings: HashMap<String, ImportedBinding>,
-    type_bindings: HashMap<String, ImportedBinding>,
-    namespaces: HashMap<String, String>,
-    type_namespaces: HashMap<String, String>,
+pub(super) struct TsImports {
+    pub(super) bindings: HashMap<String, ImportedBinding>,
+    pub(super) type_bindings: HashMap<String, ImportedBinding>,
+    pub(super) namespaces: HashMap<String, String>,
+    pub(super) type_namespaces: HashMap<String, String>,
 }
 
 impl TsRefContext {
@@ -90,7 +90,7 @@ struct EnclosingClassInfo {
 type ClassFieldTarget = (String, Option<String>);
 type ClassFieldMap = HashMap<String, ClassFieldTarget>;
 
-fn unwrap_ts_expr(mut node: Node<'_>) -> Node<'_> {
+pub(super) fn unwrap_ts_expr(mut node: Node<'_>) -> Node<'_> {
     while matches!(
         node.kind(),
         "parenthesized_expression" | "non_null_expression"
@@ -102,6 +102,10 @@ fn unwrap_ts_expr(mut node: Node<'_>) -> Node<'_> {
         }
     }
     node
+}
+
+pub(super) fn export_name(name: &str) -> &str {
+    if name == "default" { "<default>" } else { name }
 }
 
 fn has_child_kind(node: Node<'_>, kind: &str) -> bool {
@@ -475,11 +479,8 @@ pub(crate) fn collect_svelte_script_context(
 ) -> Result<()> {
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())?;
-    let tree = match parse_with_control(&mut parser, script_src, control) {
-        Ok(tree) => tree,
-        Err(crate::lang::ParseFailure::Cancelled) => return Err(CancelledError.into()),
-        Err(_) => return Ok(()),
-    };
+    let tree = parse_with_control(&mut parser, script_src, control)
+        .map_err(|err| parse_failure_to_anyhow(err, "Svelte", rel_path, control))?;
     let ts_imports = collect_ts_imports(tree.root_node(), script_src, rel_path);
     ctx.imported_bindings.extend(ts_imports.bindings);
     ctx.type_imported_bindings.extend(ts_imports.type_bindings);
@@ -574,7 +575,17 @@ pub fn extract_with_control(
     line_offset: usize,
     control: ParseControl<'_>,
 ) -> Result<FileExtract> {
-    extract_with_context(rel_path, src, blake3_hex, lang, line_offset, None, control)
+    extract_with_context_inner(
+        rel_path,
+        src,
+        blake3_hex,
+        lang,
+        path_is_tsx(rel_path),
+        line_offset,
+        None,
+        control,
+        &mut |_| {},
+    )
 }
 
 pub(crate) fn extract_tsx_with_control(
@@ -592,28 +603,6 @@ pub(crate) fn extract_tsx_with_control(
         true,
         line_offset,
         None,
-        control,
-        &mut |_| {},
-    )
-}
-
-pub(crate) fn extract_with_context(
-    rel_path: &str,
-    src: &str,
-    blake3_hex: String,
-    lang: Language,
-    line_offset: usize,
-    extra_ctx: Option<&TsRefContext>,
-    control: ParseControl<'_>,
-) -> Result<FileExtract> {
-    extract_with_context_inner(
-        rel_path,
-        src,
-        blake3_hex,
-        lang,
-        path_is_tsx(rel_path),
-        line_offset,
-        extra_ctx,
         control,
         &mut |_| {},
     )
@@ -1120,7 +1109,7 @@ pub(crate) fn extract_wails_go_target(specifier: &str) -> Option<(String, String
     Some((pkg.to_string(), ty.to_string()))
 }
 
-fn resolve_ts_import_qualifier(current_file: &str, import_path: &str) -> Option<String> {
+pub(crate) fn resolve_ts_import_qualifier(current_file: &str, import_path: &str) -> Option<String> {
     resolve_relative_path(current_file, import_path).or_else(|| {
         if !import_path.is_empty() {
             Some(format!("mod:{}", import_path))
@@ -1180,7 +1169,7 @@ pub(crate) fn resolve_relative_path(current_file: &str, import_path: &str) -> Op
     }
 }
 
-fn collect_ts_imports(root: Node<'_>, src: &str, rel_path: &str) -> TsImports {
+pub(super) fn collect_ts_imports(root: Node<'_>, src: &str, rel_path: &str) -> TsImports {
     let mut out = TsImports::default();
     let mut rc = root.walk();
     for ch in root.children(&mut rc) {
@@ -1334,11 +1323,41 @@ fn extract_dynamic_import_specifier(call_node: Node<'_>, src: &str) -> Option<St
     if !matches!(first_arg.kind(), "string" | "template_string") {
         return None;
     }
-    let raw = node_text(first_arg, src);
-    if raw.contains("${") {
+    static_literal(node_text(first_arg, src))
+}
+
+/// Decode the common static subset of script literals. An interpolated
+/// template or unsupported escape is never a verified property name.
+pub fn static_literal(raw: &str) -> Option<String> {
+    let quote = raw
+        .chars()
+        .next()
+        .filter(|q| matches!(q, '"' | '\'' | '`'))?;
+    let inner = raw.strip_prefix(quote)?.strip_suffix(quote)?;
+    if quote == '`' && inner.contains("${") {
         return None;
     }
-    Some(strip_quotes(raw))
+    if !inner.contains('\\') {
+        return Some(inner.into());
+    }
+    if quote == '"' {
+        serde_json::from_str(raw).ok()
+    } else {
+        serde_json::from_str(&format!("\"{inner}\"")).ok()
+    }
+}
+
+pub(super) fn awaited_import(obj: Node<'_>, src: &str) -> Option<String> {
+    let obj = unwrap_ts_expr(obj);
+    if obj.kind() != "await_expression" {
+        return None;
+    }
+    extract_dynamic_import_specifier(unwrap_ts_expr(first_named_non_comment_child(obj)?), src)
+}
+
+pub(super) fn imported_type<'a>(n: Node<'a>, src: &str) -> Option<(String, Node<'a>)> {
+    let path = extract_dynamic_import_specifier(n.child_by_field_name("object")?, src)?;
+    Some((path, n.child_by_field_name("property")?))
 }
 
 fn collect_ts_dynamic_imports(root: Node<'_>, src: &str, imports: &mut Vec<String>) {
@@ -1603,7 +1622,9 @@ fn walk_ts_nodes(
                     rel_path,
                     lang,
                     line_offset,
-                    true,
+                    // A named default declaration is local. Only an
+                    // explicit named export exposes its original spelling.
+                    !is_default,
                     is_test_file,
                     entry_flags,
                     ctx,
@@ -1626,14 +1647,7 @@ fn walk_ts_nodes(
                         kind: SymbolKind::Script,
                         lang,
                         file: rel_path.to_string(),
-                        span: if has_decl {
-                            crate::model::Span {
-                                start_line: 0,
-                                end_line: 0,
-                            }
-                        } else {
-                            span
-                        },
+                        span,
                         visibility: Visibility::Public,
                         is_test: is_test_file,
                         is_entrypoint: !is_test_file
@@ -1727,11 +1741,7 @@ fn walk_ts_nodes(
                             let ident = node_text(orig, src);
                             let alias =
                                 spec.child_by_field_name("alias").map(|a| node_text(a, src));
-                            let export_name = if alias == Some("default") {
-                                "<default>"
-                            } else {
-                                alias.unwrap_or(ident)
-                            };
+                            let export_name = export_name(alias.unwrap_or(ident));
                             // Skip same-name local re-export (e.g. export { localFn }) since
                             // localFn already has its own Function/Class symbol in this file.
                             if reexport_source.is_none()
@@ -1770,10 +1780,7 @@ fn walk_ts_nodes(
                                 kind: SymbolKind::Script,
                                 lang,
                                 file: rel_path.to_string(),
-                                span: crate::model::Span {
-                                    start_line: 0,
-                                    end_line: 0,
-                                },
+                                span,
                                 visibility: Visibility::Public,
                                 is_test: is_test_file,
                                 is_entrypoint: is_reexport_entry,
@@ -2776,39 +2783,29 @@ fn resolve_member_target(
     ctx: &TsRefContext,
     scopes: &[HashSet<String>],
     enclosing_class: Option<&EnclosingClassInfo>,
-) -> (String, Option<String>) {
+) -> Option<ClassFieldTarget> {
     let unwrapped = unwrap_ts_expr(obj);
     match unwrapped.kind() {
         "identifier" => {
             let name = node_text(unwrapped, src);
             if !is_shadowed(scopes, name) {
                 if let Some(svelte_file) = ctx.svelte_bind_this.get(name) {
-                    return (prop.to_string(), Some(svelte_file.clone()));
+                    return Some((prop.to_string(), Some(svelte_file.clone())));
                 }
                 if let Some(ns_file) = ctx.namespace_imports.get(name) {
-                    return (prop.to_string(), Some(ns_file.clone()));
+                    return Some((export_name(prop).to_string(), Some(ns_file.clone())));
                 }
             }
-            (prop.to_string(), Some(name.to_string()))
+            None
         }
         "this" => {
-            if let Some(cls_info) = enclosing_class {
-                if cls_info.declared_methods.contains(prop) {
-                    (
-                        format!("{}.{}", cls_info.name, prop),
-                        Some(ctx.file.clone()),
-                    )
-                } else if let Some((ref base_name, ref base_file)) = cls_info.base_class {
-                    (format!("{}.{}", base_name, prop), base_file.clone())
-                } else {
-                    (
-                        format!("{}.{}", cls_info.name, prop),
-                        Some(ctx.file.clone()),
-                    )
-                }
-            } else {
-                (prop.to_string(), Some("this".to_string()))
+            let class = enclosing_class?;
+            if !class.declared_methods.contains(prop)
+                && let Some((base, file)) = &class.base_class
+            {
+                return Some((format!("{base}.{prop}"), file.clone()));
             }
+            Some((format!("{}.{}", class.name, prop), Some(ctx.file.clone())))
         }
         "member_expression" => {
             if let Some(cls_info) = enclosing_class
@@ -2827,12 +2824,12 @@ fn resolve_member_target(
                     &cls_info.instance_fields
                 };
                 if let Some((target_cls, target_file)) = fields.get(field_name) {
-                    return (format!("{}.{}", target_cls, prop), target_file.clone());
+                    return Some((format!("{}.{}", target_cls, prop), target_file.clone()));
                 }
             }
-            (prop.to_string(), Some(node_text(obj, src).to_string()))
+            None
         }
-        _ => (prop.to_string(), Some(node_text(obj, src).to_string())),
+        _ => None,
     }
 }
 
@@ -2875,6 +2872,18 @@ fn walk_ts_expr_refs(
     bridges: &mut Vec<BridgeHint>,
 ) {
     let line = n.start_position().row + 1 + line_offset;
+    // Both a type annotation and a typeof query can select an export.
+    let type_import = |member| {
+        let (path, name) = imported_type(member, src)?;
+        Some(RawRef {
+            from_symbol_id: from_id.to_owned(),
+            target_name: export_name(node_text(name, src)).to_owned(),
+            qualifier: Some(resolve_ts_import_qualifier(&ctx.file, &path)?),
+            kind: EdgeKind::TypeRef,
+            line: name.start_position().row + 1 + line_offset,
+            receiver_chain: None,
+        })
+    };
     match n.kind() {
         "switch_body" => {
             let mut switch_scope = HashSet::new();
@@ -3162,7 +3171,21 @@ fn walk_ts_expr_refs(
             if let Some(func) = n.child_by_field_name("function") {
                 match func.kind() {
                     "import" => {
-                        if let Some(path) = extract_dynamic_import_specifier(n, src)
+                        // Loading a module for side effects doesn't read
+                        // its default. Its file import is already recorded.
+                        let mut expr = n;
+                        while let Some(parent) = expr.parent()
+                            && matches!(
+                                parent.kind(),
+                                "await_expression" | "parenthesized_expression"
+                            )
+                        {
+                            expr = parent;
+                        }
+                        if !expr
+                            .parent()
+                            .is_some_and(|p| p.kind() == "expression_statement")
+                            && let Some(path) = extract_dynamic_import_specifier(n, src)
                             && let Some(resolved_file) =
                                 resolve_ts_import_qualifier(&ctx.file, &path)
                         {
@@ -3179,7 +3202,7 @@ fn walk_ts_expr_refs(
                                 from_symbol_id: from_id.to_string(),
                                 target_name,
                                 qualifier: Some(resolved_file),
-                                kind: EdgeKind::Calls,
+                                kind: EdgeKind::Imports,
                                 line,
                                 receiver_chain: None,
                             });
@@ -3201,47 +3224,6 @@ fn walk_ts_expr_refs(
                                 line,
                                 receiver_chain: None,
                             });
-                        }
-                    }
-                    "member_expression" => {
-                        let prop = func
-                            .child_by_field_name("property")
-                            .map(|p| node_text(p, src));
-                        if let Some(prop_name) = prop {
-                            let (target_name, qualifier) = func
-                                .child_by_field_name("object")
-                                .map(|o| {
-                                    resolve_member_target(
-                                        o,
-                                        prop_name,
-                                        src,
-                                        ctx,
-                                        scopes,
-                                        enclosing_class,
-                                    )
-                                })
-                                .unwrap_or_else(|| (prop_name.to_string(), None));
-                            refs.push(RawRef {
-                                from_symbol_id: from_id.to_string(),
-                                target_name,
-                                qualifier,
-                                kind: EdgeKind::Calls,
-                                line,
-                                receiver_chain: None,
-                            });
-                        }
-                        if let Some(obj) = func.child_by_field_name("object") {
-                            walk_ts_expr_refs(
-                                obj,
-                                src,
-                                line_offset,
-                                from_id,
-                                ctx,
-                                scopes,
-                                enclosing_class,
-                                refs,
-                                bridges,
-                            );
                         }
                     }
                     _ => {
@@ -3338,6 +3320,32 @@ fn walk_ts_expr_refs(
             }
             return;
         }
+        "subscript_expression" => {
+            // An unshadowed namespace import plus a literal key is as
+            // specific as `ns.member`. Never infer this for arbitrary maps.
+            if let Some(obj) = n.child_by_field_name("object").map(unwrap_ts_expr)
+                && let Some(key) = n.child_by_field_name("index")
+                && matches!(key.kind(), "string" | "template_string")
+                && let Some(name) = static_literal(node_text(key, src))
+                && let Some(module) =
+                    if obj.kind() == "identifier" && !is_shadowed(scopes, node_text(obj, src)) {
+                        ctx.namespace_imports.get(node_text(obj, src)).cloned()
+                    } else {
+                        awaited_import(obj, src)
+                            .and_then(|p| resolve_ts_import_qualifier(&ctx.file, &p))
+                    }
+            {
+                refs.push(RawRef {
+                    from_symbol_id: from_id.to_string(),
+                    target_name: export_name(&name).to_owned(),
+                    qualifier: Some(module),
+                    kind: EdgeKind::Calls,
+                    line: key.start_position().row + 1 + line_offset,
+                    receiver_chain: None,
+                });
+                return;
+            }
+        }
         "member_expression" => {
             let txt = node_text(n, src);
             if let Some(var) = txt
@@ -3356,22 +3364,44 @@ fn walk_ts_expr_refs(
                 }
                 return;
             }
-            if !is_inside_ts_type(n)
+            let type_context = is_inside_ts_type(n);
+            // import("./module").Name is a named type reference, not a
+            // runtime invocation of that module's default export.
+            if type_context && let Some(reference) = type_import(n) {
+                refs.push(reference);
+                return;
+            }
+            if !type_context
                 && let Some(prop) = n.child_by_field_name("property")
+                && let Some(obj) = n.child_by_field_name("object")
             {
-                let prop_name = node_text(prop, src);
-                let (target_name, qualifier) = n
-                    .child_by_field_name("object")
-                    .map(|o| resolve_member_target(o, prop_name, src, ctx, scopes, enclosing_class))
-                    .unwrap_or_else(|| (prop_name.to_string(), None));
+                let name = node_text(prop, src);
+                let imported = awaited_import(obj, src)
+                    .and_then(|p| resolve_ts_import_qualifier(&ctx.file, &p));
+                let target = imported
+                    .as_ref()
+                    .map(|module| (export_name(name).to_string(), Some(module.clone())))
+                    .or_else(|| {
+                        resolve_member_target(obj, name, src, ctx, scopes, enclosing_class)
+                    });
+                let receiver_chain = target.is_none().then(Vec::new);
+                let (target_name, qualifier) = target.unwrap_or_else(|| {
+                    (
+                        name.to_string(),
+                        Some(node_text(unwrap_ts_expr(obj), src).to_string()),
+                    )
+                });
                 refs.push(RawRef {
                     from_symbol_id: from_id.to_string(),
                     target_name,
                     qualifier,
                     kind: EdgeKind::Calls,
-                    line,
-                    receiver_chain: None,
+                    line: prop.start_position().row + 1 + line_offset,
+                    receiver_chain,
                 });
+                if imported.is_some() {
+                    return;
+                }
             }
             if let Some(obj) = n.child_by_field_name("object") {
                 walk_ts_expr_refs(
@@ -3484,6 +3514,10 @@ fn walk_ts_expr_refs(
                         }
                     }
                     "member_expression" | "nested_identifier" => {
+                        if let Some(reference) = type_import(ch) {
+                            refs.push(reference);
+                            continue;
+                        }
                         let raw = node_text(ch, src);
                         let parts: Vec<&str> = raw.split('.').map(str::trim).collect();
                         if parts.len() >= 2 {
@@ -3494,7 +3528,7 @@ fn walk_ts_expr_refs(
                             {
                                 refs.push(RawRef {
                                     from_symbol_id: from_id.to_string(),
-                                    target_name: parts[1].to_string(),
+                                    target_name: export_name(parts[1]).to_string(),
                                     qualifier: Some(ns_file.clone()),
                                     kind: EdgeKind::TypeRef,
                                     line,
@@ -3544,7 +3578,7 @@ fn walk_ts_expr_refs(
                 {
                     refs.push(RawRef {
                         from_symbol_id: from_id.to_string(),
-                        target_name: target.to_string(),
+                        target_name: export_name(target).to_string(),
                         qualifier: Some(ns_file.clone()),
                         kind: EdgeKind::TypeRef,
                         line,

@@ -333,9 +333,13 @@ pub(crate) fn has_git_dir_layout(dot_git: &Path) -> bool {
             || (has("objects", fs::Metadata::is_dir) && has("refs", fs::Metadata::is_dir)))
 }
 
-fn strict_nested_git_root(base_root: &Path, dir: &Path) -> Option<PathBuf> {
+pub(crate) fn checkout_boundary(dir: &Path) -> bool {
     let dot_git = dir.join(".git");
-    if fs::metadata(&dot_git).ok()?.is_dir() && !has_git_dir_layout(&dot_git) {
+    fs::metadata(&dot_git).is_ok_and(|meta| !meta.is_dir() || has_git_dir_layout(&dot_git))
+}
+
+fn strict_nested_git_root(base_root: &Path, dir: &Path) -> Option<PathBuf> {
+    if !checkout_boundary(dir) {
         return None;
     }
     let canon = dir.canonicalize().ok()?;

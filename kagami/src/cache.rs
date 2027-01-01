@@ -4,14 +4,14 @@ use crate::model::{
     UnresolvedDocLink,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const PARSER_VERSION: u32 = 42;
+pub const PARSER_VERSION: u32 = 133;
 
 const CACHE_MAGIC: &[u8; 8] = b"KAGAMI02";
 const MANIFEST_MAGIC: &[u8; 8] = b"KAGAMIM2";
@@ -335,12 +335,61 @@ pub struct GraphSnapshot {
     pub go_build_tagged_files: Vec<String>,
 }
 
+/// Inputs missing from a source query, and the first unhandled syntax
+/// error in each file that still contributed partial results.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct SourceGaps {
+    pub skipped: Vec<String>,
+    pub recovered: BTreeMap<String, usize>,
+}
+
+/// Query-only evidence. Public graph edges still deduplicate a caller/target
+/// pair at the first use; subsequent use sites must not alter reachability.
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct SiteIndex {
+    // Source syntax read lazily must still belong to the indexed graph.
+    pub hashes: BTreeMap<String, String>,
+    pub repeats: Vec<(u32, u32, Confidence)>,
+    // One caller can use different contracts on a single declaration.
+    pub extra_bridges: BTreeMap<u32, Vec<(u32, Confidence, String)>>,
+    pub bindings: BTreeMap<u64, Vec<crate::lang::site::Binding>>,
+    pub unresolved: Vec<UnresolvedMember>,
+    pub gaps: SourceGaps,
+}
+
+impl SiteIndex {
+    // Preserve the full edge/line pair with a JSON-compatible map key.
+    pub fn binding_key(edge: u32, line: u32) -> u64 {
+        (u64::from(edge) << 32) | u64::from(line)
+    }
+
+    pub fn bindings(&self, edge: u32, line: u32) -> &[crate::lang::site::Binding] {
+        self.bindings
+            .get(&Self::binding_key(edge, line))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct UnresolvedMember {
+    pub kind: EdgeKind,
+    pub package: String,
+    pub name: String,
+    pub file: String,
+    pub line: u32,
+    pub lang: Language,
+    pub test: bool,
+}
+
 /// Compact query representation. Only this private edge stream can refer
 /// to target lists: the first list has index `graph.symbols.len()`.
 #[derive(Serialize, Deserialize)]
 pub struct QuerySnapshot {
     pub(crate) graph: GraphSnapshot,
     pub(crate) field_groups: Vec<Vec<u32>>,
+    #[serde(default)]
+    pub(crate) sites: SiteIndex,
 }
 
 impl QuerySnapshot {
@@ -348,6 +397,7 @@ impl QuerySnapshot {
         mut graph: GraphSnapshot,
         targets: Vec<Vec<String>>,
         reads: Vec<(usize, usize)>,
+        mut sites: SiteIndex,
     ) -> Self {
         let field_groups = targets
             .into_iter()
@@ -365,9 +415,16 @@ impl QuerySnapshot {
         for (edge, group) in reads {
             graph.edges[edge].to = (graph.symbols.len() + group) as u32;
         }
+        // Sites have line granularity. Keep a typed call over an earlier
+        // guess on the same line, without strengthening other lines.
+        sites
+            .repeats
+            .sort_unstable_by_key(|&(e, line, c)| (e, line, std::cmp::Reverse(c)));
+        sites.repeats.dedup_by_key(|(e, line, _)| (*e, *line));
         Self {
             graph,
             field_groups,
+            sites,
         }
     }
 
@@ -926,35 +983,36 @@ impl CacheStore {
     }
 
     pub fn load(&self) -> CacheData {
-        if !self.persist_checkout_cache {
-            return CacheData {
-                version: PARSER_VERSION,
-                md_fp: [0u8; 32],
-                files: HashMap::new(),
-            };
+        self.load_with_recovery().0
+    }
+
+    pub(crate) fn load_with_recovery(&self) -> (CacheData, BTreeMap<String, usize>) {
+        if self.persist_checkout_cache
+            && let Ok(bytes) = fs::read(&self.path)
+            && let Some((data, recovery)) =
+                Self::decode_framed::<(CacheData, BTreeMap<String, usize>)>(&bytes, CACHE_MAGIC)
+            && data.version == PARSER_VERSION
+        {
+            return (data, recovery);
         }
-        let Ok(bytes) = fs::read(&self.path) else {
-            return CacheData {
+        (
+            CacheData {
                 version: PARSER_VERSION,
-                md_fp: [0u8; 32],
-                files: HashMap::new(),
-            };
-        };
-        match Self::decode_framed::<CacheData>(&bytes, CACHE_MAGIC) {
-            Some(data) if data.version == PARSER_VERSION => data,
-            _ => CacheData {
-                version: PARSER_VERSION,
-                md_fp: [0u8; 32],
-                files: HashMap::new(),
+                ..Default::default()
             },
-        }
+            BTreeMap::new(),
+        )
     }
 
     pub fn save(&self, data: &CacheData) {
+        self.save_with_recovery(data, &BTreeMap::new());
+    }
+
+    pub(crate) fn save_with_recovery(&self, data: &CacheData, recovery: &BTreeMap<String, usize>) {
         if !self.persist_checkout_cache {
             return;
         }
-        if let Some(bytes) = Self::encode_framed(data, CACHE_MAGIC) {
+        if let Some(bytes) = Self::encode_framed(&(data, recovery), CACHE_MAGIC) {
             self.write_atomic(&self.path, &bytes);
             self.cleanup_legacy_json();
         }
@@ -1009,18 +1067,18 @@ impl CacheStore {
     }
 
     pub fn save_graph(&self, snapshot: &GraphSnapshot) {
-        self.save_graph_parts(snapshot, &[]);
+        self.save_graph_parts(snapshot, &[], &SiteIndex::default());
     }
 
     pub(crate) fn save_query_snapshot(&self, snapshot: &QuerySnapshot) {
-        self.save_graph_parts(&snapshot.graph, &snapshot.field_groups);
+        self.save_graph_parts(&snapshot.graph, &snapshot.field_groups, &snapshot.sites);
     }
 
-    fn save_graph_parts(&self, graph: &GraphSnapshot, groups: &[Vec<u32>]) {
+    fn save_graph_parts(&self, graph: &GraphSnapshot, groups: &[Vec<u32>], sites: &SiteIndex) {
         if !self.persist_checkout_cache {
             return;
         }
-        if let Some(bytes) = Self::encode_framed(&(graph, groups), GRAPH_MAGIC) {
+        if let Some(bytes) = Self::encode_framed(&(graph, groups, sites), GRAPH_MAGIC) {
             self.write_atomic(&self.graph_path, &bytes);
             self.cleanup_legacy_json();
         }
@@ -1063,19 +1121,27 @@ impl CacheStore {
     }
 
     pub fn load_ir_sig(&self) -> Option<IrSigCache> {
+        self.load_ir_query().map(|(sig, _)| sig)
+    }
+
+    pub(crate) fn load_ir_query(&self) -> Option<(IrSigCache, SourceGaps)> {
         if !self.persist_checkout_cache {
             return None;
         }
         let bytes = fs::read(&self.ir_sig_path).ok()?;
-        let sig: IrSigCache = Self::decode_framed(&bytes, IR_SIG_MAGIC)?;
-        (sig.version == PARSER_VERSION).then_some(sig)
+        let (sig, gaps): (IrSigCache, SourceGaps) = Self::decode_framed(&bytes, IR_SIG_MAGIC)?;
+        (sig.version == PARSER_VERSION).then_some((sig, gaps))
     }
 
     pub fn save_ir_sig(&self, sig: &IrSigCache) {
+        self.save_ir_query(sig, &SourceGaps::default());
+    }
+
+    pub(crate) fn save_ir_query(&self, sig: &IrSigCache, gaps: &SourceGaps) {
         if !self.persist_checkout_cache {
             return;
         }
-        if let Some(bytes) = Self::encode_framed(sig, IR_SIG_MAGIC) {
+        if let Some(bytes) = Self::encode_framed(&(sig, gaps), IR_SIG_MAGIC) {
             self.write_atomic(&self.ir_sig_path, &bytes);
         }
     }
