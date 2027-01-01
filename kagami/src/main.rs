@@ -820,7 +820,7 @@ fn main() -> Result<()> {
             // elsewhere, while still admitting vendored/third_party files explicitly selected by --path.
             let files = discover_files_with_focus(&root, &extra_ignores, Some(&resolved_paths))?;
             let t_walk = t0.elapsed();
-            let opts = SimilarOptions {
+            let mut opts = SimilarOptions {
                 min_similarity: min_similarity.clamp(0.0, 1.0),
                 min_nodes,
                 cross_lang,
@@ -852,7 +852,15 @@ fn main() -> Result<()> {
                 &cfg.markdown,
             )?;
             let t_load = t0.elapsed();
-            let pairs = find_similar_from_sig_cache(&ir_sigs, &opts, test_paths.as_ref());
+            // The matcher sorts all pairs before truncating. Apply the
+            // same cap here so Markdown can distinguish a preview from a
+            // complete result, without a second search.
+            let limit = std::mem::take(&mut opts.limit);
+            let mut pairs = find_similar_from_sig_cache(&ir_sigs, &opts, test_paths.as_ref());
+            let total = pairs.len();
+            if limit != 0 {
+                pairs.truncate(limit);
+            }
             if prof {
                 let t_sim = t0.elapsed() - t_load;
                 eprintln!(
@@ -900,13 +908,19 @@ fn main() -> Result<()> {
             };
             gaps.skipped.retain(|path| relevant(path));
             gaps.recovered.retain(|path, _| relevant(path));
-            let notice = source_coverage(&gaps, opts.limit == 0);
+            let notice = source_coverage(&gaps, limit == 0);
             if fmt == Format::Json {
                 eprint!("{notice}");
             } else {
                 print!("{notice}");
             }
             print!("{}", render_similar(&pairs, fmt)?);
+            if fmt == Format::Md && pairs.len() < total {
+                println!(
+                    "\n_Showing {limit} of {total} pairs. Expand: `{}`._",
+                    expand_command(&normalized_args, 0)
+                );
+            }
         }
     }
 

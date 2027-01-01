@@ -174,6 +174,28 @@ func draw() {
 }
 
 #[test]
+fn expand_the_raw_pair_list_without_changing_the_json_limit() {
+    let dir = project(&[
+        ("view/one.go", FIRST),
+        ("view/two.go", &FIRST.replace("displayText", "cardText")),
+        ("view/three.go", &FIRST.replace("displayText", "chartText")),
+    ]);
+    let args = ["similar", "--path", "view", "--min-nodes", "4"];
+    let capped = [&args[..], &["--limit=1"]].concat();
+    let all = [&args[..], &["--limit", "0"]].concat();
+    let md = run(dir.path(), &capped);
+    assert!(
+        md.contains("Showing 1 of 3 pairs.")
+            && md.contains("similar --path view --min-nodes 4 --limit 0"),
+        "{md}"
+    );
+    assert!(!run(dir.path(), &all).contains("Expand:"));
+    let complete = json(dir.path(), &all);
+    assert_eq!(complete.as_array().unwrap().len(), 3, "{complete}");
+    assert_eq!(json(dir.path(), &capped), serde_json::json!([complete[0]]));
+}
+
+#[test]
 fn read_a_complete_prospective_file_without_changing_the_cache_or_checkout() {
     let dir = project(&[("view/root.go", FIRST), ("view/draft.go", "package view\n")]);
     let mut proc = cli(dir.path())
