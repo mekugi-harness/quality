@@ -931,18 +931,30 @@ impl CacheStore {
 
     /// Reuse a complete single-input index. Its owner supplies the schema
     /// and a digest covering all source, path and configuration inputs.
-    pub fn load_source_index<T: serde::de::DeserializeOwned>(&self, key: &[u8; 32]) -> Option<T> {
+    pub fn load_source_index<T: serde::de::DeserializeOwned>(
+        &self,
+        key: &[u8; 32],
+    ) -> Option<(T, Vec<u8>)> {
         let bytes = fs::read(self.source_index_path(key)?).ok()?;
-        let (saved, index): ([u8; 32], T) = Self::decode_framed(&bytes, SOURCE_INDEX_MAGIC)?;
+        Some((Self::decode_source_index(key, &bytes)?, bytes))
+    }
+
+    /// Read a retained snapshot even after the shared cache evicts it.
+    pub fn decode_source_index<T: serde::de::DeserializeOwned>(
+        key: &[u8; 32],
+        bytes: &[u8],
+    ) -> Option<T> {
+        let (saved, index): ([u8; 32], T) = Self::decode_framed(bytes, SOURCE_INDEX_MAGIC)?;
         (&saved == key).then_some(index)
     }
 
-    pub fn save_source_index<T: Serialize>(&self, key: &[u8; 32], index: &T) {
-        if let Some(path) = self.source_index_path(key)
-            && let Some(bytes) = Self::encode_framed(&(key, index), SOURCE_INDEX_MAGIC)
-        {
+    /// Return the same versioned bytes to callers that need durable storage.
+    pub fn save_source_index<T: Serialize>(&self, key: &[u8; 32], index: &T) -> Option<Vec<u8>> {
+        let bytes = Self::encode_framed(&(key, index), SOURCE_INDEX_MAGIC)?;
+        if let Some(path) = self.source_index_path(key) {
             self.write_shared(&path, &bytes);
         }
+        Some(bytes)
     }
 
     /// Load a content-addressed `FileExtract` shared across git worktrees under the same

@@ -1,6 +1,10 @@
 //! Read only completed edits from the byte window after the last Stop.
 use super::{Range, Visit};
-use kagami::{model::Language, walker::detect_language};
+use kagami::{
+    config::{KagamiConfig, normalize_rel_path},
+    model::Language,
+    walker::detect_language,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::File;
@@ -15,6 +19,38 @@ pub(super) struct Receipt {
 }
 
 pub(super) fn relevant(path: &Path) -> bool {
+    code(path) || source(path)
+}
+
+pub(super) fn source(path: &Path) -> bool {
+    // Check the name, not the absolute path: a checkout may itself live
+    // under .worktrees/. Source selection is relative to each root.
+    if path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(crate::leftovers::eligible)
+    {
+        return true;
+    }
+    // An explicit root list can have any filename. Only its exact path,
+    // not all files with the same extension, should advance the capture.
+    let Some(root) = path
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.join(".git").exists())
+    else {
+        return false;
+    };
+    root.join(".kagami.toml")
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file())
+        && KagamiConfig::load(root)
+            .ok()
+            .and_then(|config| config.dead.allowlist)
+            .is_some_and(|file| root.join(normalize_rel_path(&file)) == path)
+}
+
+pub(super) fn code(path: &Path) -> bool {
     match detect_language(path) {
         Some(Language::Markdown) => false,
         Some(_) => true,
@@ -65,7 +101,9 @@ fn block(text: &str) -> Option<Vec<(&str, Vec<Range>)>> {
             }
         }
         if code == "R" {
-            file = file.split_once(" -> ")?.1;
+            let (old, new) = file.split_once(" -> ")?;
+            entries.push((old, Vec::new()));
+            file = new;
         }
         entries.push((file, ranges));
     }
@@ -150,8 +188,11 @@ pub(super) fn read(path: &Path, visits: &[Visit], end: u64) -> io::Result<Vec<Re
                     _ => continue,
                 };
                 if let Some(changes) = edit["changes"].as_object() {
-                    for name in changes.keys() {
+                    for (name, change) in changes {
                         record(cwd.join(name), Vec::new());
+                        if let Some(dest) = change["move_path"].as_str() {
+                            record(cwd.join(dest), Vec::new());
+                        }
                     }
                 }
             }

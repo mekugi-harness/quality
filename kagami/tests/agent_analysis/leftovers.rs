@@ -1,24 +1,6 @@
 use super::*;
 
-fn git(root: &Path, args: &[&str]) -> String {
-    let out = isolated("git")
-        .current_dir(root)
-        .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
-}
-
-fn commit(root: &Path) {
-    git(root, &["add", "-A"]);
-    git(root, &["commit", "-qm", "fixture"]);
-}
+use super::support::{commit, git};
 
 fn baseline(files: &[(&str, &str)]) -> TempDir {
     let dir = project(files);

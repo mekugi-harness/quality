@@ -14,7 +14,7 @@ pub(super) fn root(dir: &Path) -> Option<PathBuf> {
     Path::new(&root).canonicalize().ok()
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub(super) struct Pending {
     path: String,
     blob: String,
@@ -25,14 +25,23 @@ pub(super) struct Edits {
     pub pending: Vec<Pending>,
     pub touched: BTreeSet<String>,
     pub ranges: BTreeMap<String, Vec<Range>>,
-    direct: BTreeSet<String>,
+    pub direct: BTreeSet<String>,
 }
 
 impl Edits {
-    pub fn collect(root: &Path, receipts: &[Receipt], from: u64, pending: Vec<Pending>) -> Self {
+    pub fn collect(
+        root: &Path,
+        receipts: &[Receipt],
+        from: u64,
+        pending: Vec<Pending>,
+        accepts: fn(&Path) -> bool,
+    ) -> Self {
         let mut edits = Self::default();
         let mut worktrees: BTreeMap<_, _> = pending.into_iter().map(|p| (p.path, p.blob)).collect();
-        for r in receipts.iter().filter(|r| r.offset > from) {
+        for r in receipts
+            .iter()
+            .filter(|r| r.offset > from && accepts(&r.file))
+        {
             let Some(rel) = r.file.strip_prefix(root).ok().and_then(|p| p.to_str()) else {
                 continue;
             };
@@ -123,6 +132,7 @@ impl Edits {
                     "--first-parent",
                     "--no-merges",
                     "--name-only",
+                    "--no-renames",
                     "--pretty=format:",
                     "-z",
                     &revision,

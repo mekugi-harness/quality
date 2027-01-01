@@ -3,10 +3,12 @@
 mod changes;
 mod findings;
 mod receipts;
+mod source;
 
 use anyhow::{Context, Result};
 use changes::{Edits, Pending, git};
 use findings::Finding;
+use kagami::graph::dead::DeadReport;
 use receipts::Receipt;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
@@ -153,7 +155,7 @@ fn prune(dir: &Path) {
         let path = entry.path();
         if !matches!(
             path.extension().and_then(|s| s.to_str()),
-            Some("json" | "visits" | "lock" | "route-lock")
+            Some("json" | "visits" | "lock" | "route-lock" | "source" | "notice" | "leftovers")
         ) {
             continue;
         }
@@ -187,10 +189,22 @@ fn load<T: DeserializeOwned>(path: &Path) -> Option<T> {
 }
 
 fn save(path: &Path, value: &impl Serialize) -> Result<()> {
+    save_with_body(path, value, &[])
+}
+
+fn save_with_body(path: &Path, value: &impl Serialize, body: &[u8]) -> Result<()> {
+    atomic(path, |writer| {
+        serde_json::to_writer(&mut *writer, value)?;
+        writeln!(writer)?;
+        writer.write_all(body)?;
+        Ok(())
+    })
+}
+
+fn atomic(path: &Path, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("missing state parent")?)?;
     let mut writer = io::BufWriter::new(&mut tmp);
-    serde_json::to_writer(&mut writer, value)?;
-    writeln!(writer)?;
+    write(&mut writer)?;
     writer.flush()?;
     drop(writer);
     tmp.persist(path)?;
@@ -207,6 +221,9 @@ struct Window<'a> {
     since: Option<i64>,
     receipts: Vec<Receipt>,
     refresh: Vec<(PathBuf, Baseline)>,
+    capture_log: Option<&'a Path>,
+    sources: Vec<source::Update>,
+    advice: Vec<String>,
     retry: bool,
 }
 
@@ -217,7 +234,13 @@ impl Window<'_> {
         self.dir.join(format!("{key}.json"))
     }
 
-    fn scan(&mut self, root: &Path, build: &str, added: &mut Vec<Finding>) -> Option<()> {
+    fn scan(
+        &mut self,
+        root: &Path,
+        build: &str,
+        dead: Option<DeadReport>,
+        added: &mut Vec<Finding>,
+    ) -> Option<()> {
         let visual = !build.is_empty();
         let path = self.baseline(root, build);
         let mut prev = load::<Baseline>(&path).filter(|b| b.version == SCHEMA && b.root == root);
@@ -239,6 +262,7 @@ impl Window<'_> {
                     &self.receipts,
                     from,
                     std::mem::take(&mut old.pending_worktree),
+                    receipts::code,
                 );
                 if edits.empty() {
                     old.transcript_offset = self.offset;
@@ -246,7 +270,7 @@ impl Window<'_> {
                     return Some(());
                 }
             } else if !visual {
-                edits = Edits::collect(root, &self.receipts, self.from, Vec::new());
+                edits = Edits::collect(root, &self.receipts, self.from, Vec::new(), receipts::code);
             }
         }
         let bin = if visual {
@@ -289,7 +313,7 @@ impl Window<'_> {
         let current = if visual {
             findings::visual(&bin, root, build)?
         } else {
-            findings::code(&bin, root)?
+            findings::code(&bin, root, dead)?
         };
         let keys = current.iter().map(|f| f.key.clone()).collect();
         if changed && !upgraded {
@@ -355,8 +379,9 @@ impl Window<'_> {
         if !root.join(".git").exists() {
             return None;
         }
+        let (verified, dead) = self.leftovers(root);
         let mut added = Vec::new();
-        if self.scan(root, "", &mut added).is_none() {
+        if self.scan(root, "", dead, &mut added).is_none() {
             self.retry = true;
         }
         if let Some(build) = git(root, &["config", "--local", "--get", "baseline.togiBuild"])
@@ -367,11 +392,15 @@ impl Window<'_> {
                 .join(&build)
                 .canonicalize()
                 .is_ok_and(|p| p.starts_with(root))
-            && self.scan(root, &build, &mut added).is_none()
+            && self.scan(root, &build, None, &mut added).is_none()
         {
             self.retry = true;
         }
-        (!added.is_empty()).then(|| findings::reason(root, added))
+        let other = (!added.is_empty()).then(|| findings::reason(root, added));
+        match (verified, other) {
+            (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+            (first, second) => first.or(second),
+        }
     }
 }
 
@@ -379,6 +408,7 @@ impl Window<'_> {
 struct Capture {
     session_id: String,
     root: PathBuf,
+    transcript_path: Option<PathBuf>,
     offset: u64,
     preserve: bool,
 }
@@ -408,7 +438,7 @@ pub(super) fn run(capture: Option<String>, wait: bool) -> Result<()> {
                 hook_event_name: "capture".into(),
                 cwd: job.root,
                 source: None,
-                transcript_path: None,
+                transcript_path: job.transcript_path,
             },
             Some((job.offset, job.preserve)),
         )
@@ -486,6 +516,7 @@ pub(super) fn run(capture: Option<String>, wait: bool) -> Result<()> {
             let job = Capture {
                 session_id: event.session_id,
                 root,
+                transcript_path: event.transcript_path,
                 offset: offset.unwrap_or_default(),
                 preserve: !reset,
             };
@@ -523,6 +554,9 @@ pub(super) fn run(capture: Option<String>, wait: bool) -> Result<()> {
         since: None,
         receipts: Vec::new(),
         refresh: Vec::new(),
+        capture_log: event.transcript_path.as_deref(),
+        sources: Vec::new(),
+        advice: Vec::new(),
         retry: false,
     };
     if worker.is_some() {
@@ -565,17 +599,29 @@ pub(super) fn run(capture: Option<String>, wait: bool) -> Result<()> {
             .roots
             .extend(dirs.into_iter().filter_map(changes::root));
     }
-    let reasons: Vec<_> = history
+    let mut reasons: Vec<_> = history
         .roots
         .iter()
         .filter_map(|root| window.check(root))
         .collect();
-    // Do not consume any scanner's results if another scan is interrupted.
+    // A verified defect can use the host's existing stop protocol. Never
+    // manufacture an interruption just to deliver an advisory.
     if !reasons.is_empty() {
+        reasons.extend(window.advice);
         println!(
             "{}",
             json!({"decision":if antigravity {"continue"} else {"block"},"reason":reasons.join("\n\n")})
         );
+    } else if !window.advice.is_empty() {
+        let message = window.advice.join("\n\n");
+        if antigravity || worker.is_some() {
+            eprintln!("{message}");
+        } else {
+            println!("{}", json!({"systemMessage":message}));
+        }
+    }
+    for update in window.sources {
+        update.save()?;
     }
     for (path, value) in window.refresh {
         save(&path, &value)?;

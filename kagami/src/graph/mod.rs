@@ -312,11 +312,15 @@ fn load_extracts(
     md_fp: &[u8],
     profile_start: Option<std::time::Instant>,
 ) -> (Vec<FileExtract>, Vec<ManifestEntry>, SourceGaps) {
-    // A scoped Git query can reuse individual blobs without decoding cache.bin.
-    let (prev_cache, recovery) = store
+    // Scoped and IR-only Git queries can use individual shared blobs.
+    // In particular, the hook just populated them during source capture.
+    let checkout = store.filter(|s| s.uses_checkout_cache());
+    let need_manifest =
+        checkout.is_some() && matches!(build, BuildKind::WholeRepo | BuildKind::IrSignatures);
+    let (prev_cache, recovery) = checkout
         .filter(|s| {
-            s.uses_checkout_cache()
-                && (!matches!(build, BuildKind::Scoped) || s.shared_blobs_dir().is_none())
+            !matches!(build, BuildKind::Scoped | BuildKind::IrSignatures)
+                || s.shared_blobs_dir().is_none()
         })
         .map(CacheStore::load_with_recovery)
         .unzip();
@@ -336,15 +340,14 @@ fn load_extracts(
         .par_iter()
         .enumerate()
         .filter_map(|(idx, df)| {
-            let (cached, stat) = match &prev_cache {
-                Some(cache) => (
-                    cache
-                        .files
-                        .get(&df.rel_path)
-                        .filter(|c| c.extract.lang == df.lang),
-                    FileStat::from_path(&df.abs_path).unwrap_or_default(),
-                ),
-                None => (None, FileStat::default()),
+            let cached = prev_cache
+                .as_ref()
+                .and_then(|cache| cache.files.get(&df.rel_path))
+                .filter(|c| c.extract.lang == df.lang);
+            let stat = if need_manifest || prev_cache.is_some() {
+                FileStat::from_path(&df.abs_path).unwrap_or_default()
+            } else {
+                FileStat::default()
             };
             if (df.lang != Language::Markdown || !md_fp_changed)
                 && cached.is_some_and(|entry| entry.stat == stat)
@@ -394,7 +397,18 @@ fn load_extracts(
     let parsed = std::time::Instant::now();
 
     let mut extracts = Vec::with_capacity(probes.len());
-    let mut manifest = Vec::new();
+    let mut manifest = Vec::with_capacity(if need_manifest { probes.len() } else { 0 });
+    let mut keep = |cached: CachedFile| {
+        if need_manifest {
+            manifest.push(ManifestEntry {
+                rel_path: cached.extract.file.clone(),
+                lang: cached.extract.lang,
+                stat: cached.stat,
+                blake3: cached.extract.blake3.clone(),
+            });
+        }
+        extracts.push(cached.extract);
+    };
     let mut gaps = SourceGaps::default();
     if let (Some(store), Some(mut cache)) = (store, prev_cache) {
         let mut active = Vec::with_capacity(probes.len());
@@ -440,25 +454,13 @@ fn load_extracts(
             store.save_with_recovery(&cache, &recovery);
         }
 
-        let need_manifest = matches!(build, BuildKind::WholeRepo | BuildKind::IrSignatures);
-        if need_manifest {
-            manifest.reserve(active.len());
-        }
         // Move out the requested extracts in input order, without cloning.
         for path in active {
             if let Some(cached) = cache.files.remove(path) {
                 if let Some(line) = recovery.remove(path) {
                     gaps.recovered.insert(path.to_owned(), line);
                 }
-                if need_manifest {
-                    manifest.push(ManifestEntry {
-                        rel_path: cached.extract.file.clone(),
-                        lang: cached.extract.lang,
-                        stat: cached.stat,
-                        blake3: cached.extract.blake3.clone(),
-                    });
-                }
-                extracts.push(cached.extract);
+                keep(cached);
             }
         }
     } else {
@@ -467,7 +469,7 @@ fn load_extracts(
                 if let Some(line) = gap {
                     gaps.recovered.insert(file.extract.file.clone(), line);
                 }
-                extracts.push(file.extract);
+                keep(*file);
             }
         }
     }
@@ -1918,7 +1920,9 @@ fn rust_manifest_paths(root: &Path, files: &[DiscoveredFile]) -> Vec<String> {
     collect_cargo_manifest_paths(root, &rust_rel_paths)
 }
 
-fn collect_repo_manifest_paths(root: &Path, files: &[DiscoveredFile]) -> Vec<String> {
+/// Auxiliary Cargo, Go and script configurations consulted when resolving
+/// code in this checkout, including inherited tsconfig files.
+pub fn collect_repo_manifest_paths(root: &Path, files: &[DiscoveredFile]) -> Vec<String> {
     let mut paths = rust_manifest_paths(root, files);
 
     let mut checked_go_dirs: FxHashSet<String> = FxHashSet::default();

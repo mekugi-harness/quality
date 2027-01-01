@@ -1,8 +1,8 @@
 //! Build independent, offline facts. Do not retain source text in a hook
 //! baseline. In particular, offsets only refer to this snapshot's input.
 use super::allowlist::Allowlist;
-use super::input::Input;
 use super::reachability::{self, Unreachable};
+use super::{Archive, input::Input};
 use anyhow::Result;
 use kagami::cache::{CacheStore, QuerySnapshot};
 use kagami::config::KagamiConfig;
@@ -258,15 +258,15 @@ fn parse(
 }
 
 impl Snapshot {
-    pub fn build(input: &Input, cache: Option<&CacheStore>) -> Result<Self> {
+    pub fn build(input: &Input, cache: Option<&CacheStore>) -> Result<(Self, Option<Archive>)> {
         let store = cache
             .filter(|_| input.skipped.is_empty())
             .map(|c| (c, input.fingerprint()));
         if let Some((cache, key)) = store
-            && let Some(mut snapshot) = cache.load_source_index::<Self>(&key)
+            && let Some((mut snapshot, bytes)) = cache.load_source_index::<Self>(&key)
         {
             snapshot.label = input.label.clone();
-            return Ok(snapshot);
+            return Ok((snapshot, Some(Archive { key, bytes })));
         }
         let cfg = &input.config;
         let fp = cfg.markdown.fingerprint_bytes();
@@ -356,12 +356,13 @@ impl Snapshot {
             allowlist,
             gaps,
         };
-        if snapshot.gaps.is_empty()
-            && let Some((cache, key)) = store
-        {
-            cache.save_source_index(&key, &snapshot);
-        }
-        Ok(snapshot)
+        let archive = store
+            .filter(|_| snapshot.gaps.is_empty())
+            .and_then(|(cache, key)| {
+                let bytes = cache.save_source_index(&key, &snapshot)?;
+                Some(Archive { key, bytes })
+            });
+        Ok((snapshot, archive))
     }
 
     pub fn symbols(&self) -> &[Symbol] {

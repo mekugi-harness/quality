@@ -232,7 +232,7 @@ impl Report {
     // Reserve space for distinct causes before spending the whole budget
     // on e.g. 150 occurrences of one retired key. More reliable evidence
     // goes first, including when an earlier group has ambiguous sites.
-    fn budgets(&self, limit: usize) -> Vec<usize> {
+    pub(crate) fn budgets(&self, limit: usize) -> Vec<usize> {
         if limit == 0 {
             return self.groups.iter().map(|g| g.sites.len()).collect();
         }
