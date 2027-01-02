@@ -148,9 +148,11 @@ and revision; Kagami won't substitute an empty tree.
 
 ### Check an agent's edits
 
-Add `kagami hook` as a command hook for `SessionStart` and `Stop` in
-Codex or Claude Code. If your client sends `CwdChanged`, register that
-event too. Merge this example into your hook settings, keeping any
+Add `kagami hook` as a command hook for `SessionStart`, `PostToolUse`
+(on shell tools) and `Stop` in Codex or Claude Code. If your client
+sends `CwdChanged`, register that event too. `PostToolUse` checks
+primary checkouts immediately when `HEAD` moves and exits without
+scanning otherwise. Merge this example into your hook settings, keeping any
 existing entries. Make sure the client can find `git` and `kagami` on
 its PATH, approve the command if prompted, and start a new session.
 
@@ -159,6 +161,11 @@ its PATH, approve the command if prompted, and start a new session.
   "hooks": {
     "SessionStart": [
       {"hooks": [{"type": "command", "command": "kagami hook --wait",
+                  "timeout": 300}]}
+    ],
+    "PostToolUse": [
+      {"matcher": "^(Bash|exec_command)$",
+       "hooks": [{"type": "command", "command": "kagami hook",
                   "timeout": 300}]}
     ],
     "Stop": [

@@ -329,9 +329,14 @@ For Codex and Claude Code, the hook needs a nonempty
   `CwdChanged` preserve existing baselines and record directory visits.
   Use `kagami hook --wait` on startup and directory changes to finish
   capture before editing. Otherwise early edits can enter the baseline.
+- `PostToolUse` checks tracked primary checkouts (`.git` directory, not
+  linked worktrees) whose `HEAD` moved since their saved baseline, and
+  exits without scanning when no primary `HEAD` changed. It runs the same
+  comparison as `Stop` for moved checkouts and advances their baselines
+  without dropping visit history for other roots.
 - `Stop` reads completed patch, file change, change receipt and successful
   editor tool events since the last check. It matches them to Git changes,
-  including first-parent non-merge commits, across edited checkouts.
+  including fast-forward and merge commits, across edited checkouts.
   Shell commands alone do not count. Available receipt ranges narrow
   Kagami matches. Togi uses files, or the whole build when no source
   or story is known. For a newly discovered checkout, Kagami requires

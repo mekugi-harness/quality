@@ -648,3 +648,184 @@ fn grouped_test_references_expand_the_actual_capture_after_a_commit() {
     assert_eq!(expanded.matches("construction in").count(), 8, "{expanded}");
     assert!(event(dir, &root, "Stop").is_none());
 }
+
+#[test]
+fn post_tool_use_checks_worktree_merge_to_main_immediately() {
+    let (state, root) = checkout(&[(
+        "main.go",
+        "package main
+func main() {}
+",
+    )]);
+    let dir = state.path();
+    assert!(event(dir, &root, "SessionStart").is_none());
+
+    let wt = root.join(".worktrees/feat");
+    git(
+        &root,
+        &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()],
+    );
+    assert!(event(dir, &wt, "CwdChanged").is_none());
+
+    // Normal command and worktree-only commit must not trigger PostToolUse.
+    fs::write(
+        wt.join("main.go"),
+        "package main
+func main() {}
+func leaked() {}
+",
+    )
+    .unwrap();
+    receipt(dir, "M main.go (+1/-0 L3)");
+    assert!(event(dir, &wt, "PostToolUse").is_none());
+    commit(&wt);
+    assert!(event(dir, &wt, "PostToolUse").is_none());
+
+    // Fast-forward merge into the primary checkout triggers immediately,
+    // even while cwd is still inside the worktree before CwdChanged.
+    git(&root, &["merge", "--ff-only", "-q", "feat"]);
+    let block = event(dir, &wt, "PostToolUse").unwrap();
+    assert_eq!(block["decision"], "block");
+    let reason = block["reason"].as_str().unwrap();
+    assert!(reason.contains("leaked"), "{reason}");
+
+    // Baseline advanced: neither another PostToolUse nor Stop after cleanup
+    // double-reports main.
+    assert!(event(dir, &wt, "PostToolUse").is_none());
+    assert!(event(dir, &root, "CwdChanged").is_none());
+    git(&root, &["worktree", "remove", wt.to_str().unwrap()]);
+    assert!(event(dir, &root, "Stop").is_none());
+}
+
+#[test]
+fn post_tool_use_checks_no_ff_merge_and_ignores_foreign_commits() {
+    let (state, root) = checkout(&[
+        (
+            "main.go",
+            "package main
+func main() {}
+",
+        ),
+        (
+            "other.go",
+            "package main
+",
+        ),
+    ]);
+    let dir = state.path();
+    assert!(event(dir, &root, "SessionStart").is_none());
+
+    let wt = root.join(".worktrees/feat");
+    git(
+        &root,
+        &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()],
+    );
+    assert!(event(dir, &wt, "CwdChanged").is_none());
+
+    // A foreign commit on main must not block, and must refresh main's HEAD.
+    fs::write(
+        root.join("other.go"),
+        "package main
+func foreign() {}
+",
+    )
+    .unwrap();
+    commit(&root);
+    assert!(event(dir, &wt, "PostToolUse").is_none());
+    assert!(event(dir, &wt, "PostToolUse").is_none());
+
+    // A --no-ff merge of our worktree branch still attributes the edit and blocks.
+    fs::write(
+        wt.join("main.go"),
+        "package main
+func main() {}
+func deadInMerge() {}
+",
+    )
+    .unwrap();
+    receipt(dir, "M main.go (+1/-0 L3)");
+    commit(&wt);
+    git(
+        &root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "merge",
+            "--no-ff",
+            "-q",
+            "-m",
+            "merge feat",
+            "feat",
+        ],
+    );
+    let block = event(dir, &wt, "PostToolUse").unwrap();
+    assert_eq!(block["decision"], "block");
+    let reason = block["reason"].as_str().unwrap();
+    assert!(reason.contains("deadInMerge"), "{reason}");
+    assert!(!reason.contains("foreign"), "{reason}");
+    assert!(event(dir, &root, "CwdChanged").is_none());
+    git(&root, &["worktree", "remove", wt.to_str().unwrap()]);
+    assert!(event(dir, &root, "Stop").is_none());
+}
+
+#[test]
+fn post_tool_use_preserves_other_root_visits_for_stop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("session.jsonl"), "").unwrap();
+    let one = dir.join("one");
+    let two = dir.join("two");
+    for root in [&one, &two] {
+        fs::create_dir(root).unwrap();
+        git(root, &["init", "-q"]);
+        fs::write(
+            root.join("main.go"),
+            "package main
+func main() {}
+",
+        )
+        .unwrap();
+        commit(root);
+    }
+    assert!(event(dir, &one, "SessionStart").is_none());
+    assert!(event(dir, &two, "CwdChanged").is_none());
+
+    // Uncommitted edit in two, then a direct commit in one.
+    fs::write(
+        two.join("main.go"),
+        "package main
+func main() {}
+func fromTwo() {}
+",
+    )
+    .unwrap();
+    receipt(dir, "M main.go (+1/-0 L3)");
+    assert!(event(dir, &one, "CwdChanged").is_none());
+    fs::write(
+        one.join("main.go"),
+        "package main
+func main() {}
+func fromOne() {}
+",
+    )
+    .unwrap();
+    receipt(dir, "M main.go (+1/-0 L3)");
+    commit(&one);
+
+    // PostToolUse reports one immediately without dropping two's visit.
+    let post = event(dir, &one, "PostToolUse").unwrap();
+    assert_eq!(post["decision"], "block");
+    let post_reason = post["reason"].as_str().unwrap();
+    assert!(post_reason.contains("fromOne"), "{post_reason}");
+    assert!(!post_reason.contains("fromTwo"), "{post_reason}");
+
+    // Stop still catches the uncommitted edit in two and does not repeat one.
+    let stop = event(dir, &one, "Stop").unwrap();
+    assert_eq!(stop["decision"], "block");
+    let stop_reason = stop["reason"].as_str().unwrap();
+    assert!(stop_reason.contains("fromTwo"), "{stop_reason}");
+    assert!(!stop_reason.contains("fromOne"), "{stop_reason}");
+    assert!(event(dir, &one, "Stop").is_none());
+}

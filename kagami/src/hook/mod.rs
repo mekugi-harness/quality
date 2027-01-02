@@ -211,10 +211,43 @@ fn atomic(path: &Path, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Resu
     Ok(())
 }
 
+fn baseline_path(dir: &Path, session: &str, root: &Path, build: &str) -> PathBuf {
+    let tool = if build.is_empty() { "kagami" } else { "togi" };
+    let key = digest(&[session, &root.to_string_lossy(), tool, build]);
+    dir.join(format!("{key}.json"))
+}
+
+fn moved_primary_roots(
+    dir: &Path,
+    session: &str,
+    roots: &BTreeSet<PathBuf>,
+    current: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut moved = Vec::new();
+    for root in roots.iter().map(PathBuf::as_path).chain(current) {
+        if !root.join(".git").is_dir() || moved.iter().any(|p| p == root) {
+            continue;
+        }
+        let path = baseline_path(dir, session, root, "");
+        let Some(prev) = load::<Baseline>(&path).filter(|b| b.version == SCHEMA && b.root == root)
+        else {
+            continue;
+        };
+        let Some(head) = git(root, &["rev-parse", "--verify", "HEAD"]) else {
+            continue;
+        };
+        if !head.is_empty() && head != prev.head {
+            moved.push(root.to_path_buf());
+        }
+    }
+    moved
+}
+
 struct Window<'a> {
     session: &'a str,
     dir: &'a Path,
     start: bool,
+    post_tool_use: bool,
     preserve: bool,
     from: u64,
     offset: Option<u64>,
@@ -229,9 +262,7 @@ struct Window<'a> {
 
 impl Window<'_> {
     fn baseline(&self, root: &Path, build: &str) -> PathBuf {
-        let tool = if build.is_empty() { "kagami" } else { "togi" };
-        let key = digest(&[self.session, &root.to_string_lossy(), tool, build]);
-        self.dir.join(format!("{key}.json"))
+        baseline_path(self.dir, self.session, root, build)
     }
 
     fn scan(
@@ -254,7 +285,7 @@ impl Window<'_> {
                     return Some(());
                 };
                 let from = old.transcript_offset.unwrap_or(end);
-                if from == end && old.pending_worktree.is_empty() {
+                if !self.post_tool_use && from == end && old.pending_worktree.is_empty() {
                     return Some(());
                 }
                 edits = Edits::collect(
@@ -266,6 +297,12 @@ impl Window<'_> {
                 );
                 if edits.empty() {
                     old.transcript_offset = self.offset;
+                    if self.post_tool_use
+                        && let Some(head) = git(root, &["rev-parse", "--verify", "HEAD"])
+                        && !head.is_empty()
+                    {
+                        old.head = head;
+                    }
                     self.refresh.push((path, prev?));
                     return Some(());
                 }
@@ -528,8 +565,16 @@ pub(super) fn run(capture: Option<String>, wait: bool) -> Result<()> {
         }
         return Ok(());
     }
-    if worker.is_none() && event.hook_event_name != "Stop" {
+    let post_tool_use = worker.is_none() && event.hook_event_name == "PostToolUse";
+    if worker.is_none() && !post_tool_use && event.hook_event_name != "Stop" {
         return Ok(());
+    }
+    if post_tool_use {
+        let preview: History = load(&file).unwrap_or_default();
+        if moved_primary_roots(&dir, &event.session_id, &preview.roots, root.as_deref()).is_empty()
+        {
+            return Ok(());
+        }
     }
     let _scan = lock(key.with_extension("lock"))?;
     let _route = if worker.is_none() {
@@ -538,6 +583,15 @@ pub(super) fn run(capture: Option<String>, wait: bool) -> Result<()> {
         None
     };
     let mut history: History = load(&file).unwrap_or_default();
+    let post_targets = if post_tool_use {
+        let moved = moved_primary_roots(&dir, &event.session_id, &history.roots, root.as_deref());
+        if moved.is_empty() {
+            return Ok(());
+        }
+        Some(moved)
+    } else {
+        None
+    };
     // An AGY session needs no transcript mount, including in containers.
     let offset = if antigravity {
         history.editor_offset.or(Some(0))
@@ -548,6 +602,7 @@ pub(super) fn run(capture: Option<String>, wait: bool) -> Result<()> {
         session: &event.session_id,
         dir: &dir,
         start: worker.is_some(),
+        post_tool_use,
         preserve: worker.is_some_and(|w| w.1),
         from: offset.unwrap_or_default(),
         offset,
@@ -599,11 +654,18 @@ pub(super) fn run(capture: Option<String>, wait: bool) -> Result<()> {
             .roots
             .extend(dirs.into_iter().filter_map(changes::root));
     }
-    let mut reasons: Vec<_> = history
-        .roots
-        .iter()
-        .filter_map(|root| window.check(root))
-        .collect();
+    let mut reasons: Vec<_> = if let Some(targets) = &post_targets {
+        targets
+            .iter()
+            .filter_map(|root| window.check(root))
+            .collect()
+    } else {
+        history
+            .roots
+            .iter()
+            .filter_map(|root| window.check(root))
+            .collect()
+    };
     // A verified defect can use the host's existing stop protocol. Never
     // manufacture an interruption just to deliver an advisory.
     if !reasons.is_empty() {
@@ -626,7 +688,7 @@ pub(super) fn run(capture: Option<String>, wait: bool) -> Result<()> {
     for (path, value) in window.refresh {
         save(&path, &value)?;
     }
-    if worker.is_none() && offset.is_some() && !window.retry {
+    if worker.is_none() && !post_tool_use && offset.is_some() && !window.retry {
         history.visits = vec![visit(offset)];
         history.edited.clear();
         save(&file, &history)?;

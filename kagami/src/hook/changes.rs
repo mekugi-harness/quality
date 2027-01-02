@@ -120,24 +120,26 @@ impl Edits {
         }
         let mut committed = BTreeSet::new();
         if !head.is_empty() && head != base {
-            let revision = if base.is_empty() {
-                head.to_owned()
+            let log = if base.is_empty() {
+                git(
+                    root,
+                    &[
+                        "log",
+                        "--first-parent",
+                        "--no-merges",
+                        "--name-only",
+                        "--no-renames",
+                        "--pretty=format:",
+                        "-z",
+                        head,
+                    ],
+                )
             } else {
-                format!("{base}..{head}")
-            };
-            let log = git(
-                root,
-                &[
-                    "log",
-                    "--first-parent",
-                    "--no-merges",
-                    "--name-only",
-                    "--no-renames",
-                    "--pretty=format:",
-                    "-z",
-                    &revision,
-                ],
-            )
+                git(
+                    root,
+                    &["diff", "--name-only", "--no-renames", "-z", base, head],
+                )
+            }
             .unwrap_or_default();
             for file in log
                 .split('\0')
